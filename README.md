@@ -19,3 +19,5 @@ For the best overall performance, it is recommended to use Chunking alongside So
 Chunking is compatible with all vanilla-compatible worldgen mods.Tested with Terralith, Biomes O' Plenty, Tectonic, Moog's Voyager Structures, and Dungeons & Taverns as fully functional. Any other worldgen mod should also be fully compatible.
 
 LOD Mods like Distant Horizons, Voxy are fully compatible.It also automatically reduces client worldgen workers to leave headroom for LOD generation.. 
+
+If you have decent PC to run games the use JVM arg ```-XX:+UseZGC``` to run minecraft. You can test whether deafault G1GC works better or ZGC on your pc. In my case ZGC showed much better performance.
