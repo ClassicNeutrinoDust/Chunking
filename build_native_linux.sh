@@ -28,7 +28,7 @@ case "$ARCH" in
         ;;
     aarch64|arm64)
         SRC="$ROOT_DIR/src/main/native/chunking_neon.cpp"
-        OUT="$ROOT_DIR/src/main/resources/natives/linux-arm64/libchunking_neon.so"
+        OUT="$ROOT_DIR/src/main/resources/natives/linux-aarch64/libchunking_neon.so"
         EXTRA=""
         ;;
     *)

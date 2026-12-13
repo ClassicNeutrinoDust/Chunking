@@ -20,7 +20,7 @@ mkdir -p "$(dirname "$X64_OUT")"
 strip -x "$X64_OUT" || true
 echo "[Chunking macOS] Built: $X64_OUT"
 
-ARM_OUT="$ROOT_DIR/src/main/resources/natives/macos-arm64/libchunking_neon.dylib"
+ARM_OUT="$ROOT_DIR/src/main/resources/natives/macos-aarch64/libchunking_neon.dylib"
 mkdir -p "$(dirname "$ARM_OUT")"
 # shellcheck disable=SC2086
 "$CXX" $FLAGS -arch arm64 -install_name "@rpath/libchunking_neon.dylib" "$ROOT_DIR/src/main/native/chunking_neon.cpp" -o "$ARM_OUT"
