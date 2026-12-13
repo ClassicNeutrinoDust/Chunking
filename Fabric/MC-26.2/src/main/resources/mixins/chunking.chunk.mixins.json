@@ -1,0 +1,41 @@
+{
+  "required": true,
+  "package": "com.chunking.engine.chunk.mixin",
+  "plugin": "com.chunking.engine.base.MixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "CarvingMaskMixin",
+    "ChunkAccessMixin",
+    "HashMapPaletteMixin",
+    "HeightmapMixin",
+    "LevelChunkPacketMixin",
+    "LevelChunkSectionMixin",
+    "PalettedContainerDataMixin",
+    "PalettedContainerLockMixin",
+    "PalettedContainerMixin",
+    "ProtoChunkMixin",
+    "WorldGenRegionMixin",
+    "accessor.HeightmapAccessor",
+    "accessor.PalettedContainerInvoker",
+    "accessor.StrategyAccessor",
+    "accessor.predicate.HolderSetNamedAccessor",
+    "block.BlockIdMixin",
+    "block.BlockShapeCacheMixin",
+    "block.LeavesBlockMixin",
+    "block.VoxelShapeFlagMixin",
+    "net.ClientboundLevelChunkPacketDataMixin",
+    "net.ClientboundLightUpdatePacketDataMixin",
+    "predicate.AllOfPredicateMixin",
+    "predicate.AnyOfPredicateMixin",
+    "predicate.CombiningPredicateMixin",
+    "predicate.HasSturdyFacePredicateMixin",
+    "predicate.HolderSetDirectMixin",
+    "predicate.HolderSetNamedMixin",
+    "predicate.MatchingBlocksPredicateMixin",
+    "predicate.StateTestingPredicateMixin",
+    "predicate.TagMatchTestMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

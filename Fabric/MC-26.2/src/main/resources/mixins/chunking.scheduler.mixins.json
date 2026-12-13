@@ -1,0 +1,32 @@
+{
+  "required": true,
+  "package": "com.chunking.engine.scheduler.mixin",
+  "plugin": "com.chunking.engine.base.MixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "BlockableEventLoopMixin",
+    "ChunkHolderMixin",
+    "ChunkMapDistanceMixin",
+    "DistanceManagerMixin",
+    "FullPromotionDrainMixin",
+    "MinecraftServerAutosaveMixin",
+    "MinecraftServerShutdownMixin",
+    "PlayerChunkSenderMixin",
+    "PlayerTicketTrackerMixin",
+    "PriorityQueueMixin",
+    "ServerChunkCacheGetChunkMixin",
+    "ServerChunkCacheMixin",
+    "ServerLevelMixin",
+    "StatusTasksMixin",
+    "TaskDispatcherMixin",
+    "accessor.BlockableEventLoopAccessor",
+    "accessor.ChunkMapAccessor",
+    "accessor.ChunkTaskDispatcherAccessor",
+    "accessor.DistanceManagerAccessor",
+    "accessor.FixedDistanceTrackerAccessor",
+    "accessor.LevelThreadAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

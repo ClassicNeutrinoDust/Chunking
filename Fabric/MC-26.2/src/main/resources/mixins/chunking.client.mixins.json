@@ -1,0 +1,33 @@
+{
+  "required": true,
+  "package": "com.chunking.engine.client.mixin",
+  "plugin": "com.chunking.engine.base.MixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "accessor.OptionInstanceAccessor",
+    "accessor.ParticlePositionAccessor",
+    "net.ClientPacketListenerMixin",
+    "net.ListenerAndPacketMixin",
+    "net.PacketProcessorMixin",
+    "render.AtmosphericFogMixin",
+    "render.BlockEntityRenderDispatcherMixin",
+    "render.LevelExtractorMixin",
+    "render.LevelRendererMixin",
+    "render.ParticleMixin",
+    "render.SectionCompilerMixin",
+    "render.SingleQuadParticleMixin",
+    "render.WeatherEffectRendererMixin",
+    "ui.MinecraftBenchWindowMixin",
+    "ui.OptionsMixin",
+    "ui.ScreenMixin",
+    "ui.SodiumConfigBuilderMixin",
+    "world.ClientChunkCacheMixin",
+    "world.ClientLevelAnimateMixin",
+    "world.ClientLevelMixin",
+    "world.IntegratedServerMixin",
+    "world.SoundEngineMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

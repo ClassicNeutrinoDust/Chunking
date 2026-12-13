@@ -7,6 +7,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -18,15 +19,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * Direct zero-DFU-Codec serializer/deserializer for {@link SavedTick} ({@code block_ticks} /
- * {@code fluid_ticks}) and {@link ChunkStatus} inside {@code SerializableChunkData}.
- *
- * <p>Eliminates ~28 GB of {@code DataResult}, {@code RecordBuilder}, {@code NbtOps}, and
- * {@code Enum.values().clone()} garbage per sustained worldgen run while falling back cleanly
- * ({@code null}) on any non-standard or unknown registry entry.
- */
+// Direct zero-DFU-Codec serializer/deserializer for SavedTick (block_ticks / fluid_ticks) and
+// ChunkStatus inside SerializableChunkData. Eliminates ~28 GB of DataResult, RecordBuilder, NbtOps,
+// and Enum.values().clone() garbage per sustained worldgen run while falling back cleanly (null) on
+// any non-standard or unknown registry entry.
 public final class TickNbt {
     private static final int MAX_ID_CACHE = 4096;
 
@@ -41,9 +39,13 @@ public final class TickNbt {
     };
 
     private static final ConcurrentHashMap<Block, StringTag> BLOCK_TO_TAG = new ConcurrentHashMap<>(512);
+    private static final AtomicInteger BLOCK_TO_TAG_SIZE = new AtomicInteger();
     private static final ConcurrentHashMap<String, Block> TAG_TO_BLOCK = new ConcurrentHashMap<>(512);
+    private static final AtomicInteger TAG_TO_BLOCK_SIZE = new AtomicInteger();
     private static final ConcurrentHashMap<Fluid, StringTag> FLUID_TO_TAG = new ConcurrentHashMap<>(32);
+    private static final AtomicInteger FLUID_TO_TAG_SIZE = new AtomicInteger();
     private static final ConcurrentHashMap<String, Fluid> TAG_TO_FLUID = new ConcurrentHashMap<>(32);
+    private static final AtomicInteger TAG_TO_FLUID_SIZE = new AtomicInteger();
     private static final ConcurrentHashMap<String, ChunkStatus> STATUS_BY_NAME = new ConcurrentHashMap<>(32);
 
     private TickNbt() {}
@@ -58,7 +60,12 @@ public final class TickNbt {
         return PRIORITY_BY_OFFSET[value + 3];
     }
 
-    private static <T> StringTag encodeKey(T value, DefaultedRegistry<T> registry, ConcurrentHashMap<T, StringTag> cache) {
+    private static <T> StringTag encodeKey(
+            T value,
+            DefaultedRegistry<T> registry,
+            ConcurrentHashMap<T, StringTag> cache,
+            AtomicInteger sizeCounter
+    ) {
         StringTag cached = cache.get(value);
         if (cached != null) {
             return cached;
@@ -68,13 +75,18 @@ public final class TickNbt {
             return null;
         }
         StringTag tag = StringTag.valueOf(id.toString());
-        if (cache.size() < MAX_ID_CACHE) {
-            cache.putIfAbsent(value, tag);
+        if (sizeCounter.get() < MAX_ID_CACHE && cache.putIfAbsent(value, tag) == null) {
+            sizeCounter.incrementAndGet();
         }
         return tag;
     }
 
-    private static <T> T decodeKey(String name, DefaultedRegistry<T> registry, ConcurrentHashMap<String, T> cache) {
+    private static <T> T decodeKey(
+            String name,
+            DefaultedRegistry<T> registry,
+            ConcurrentHashMap<String, T> cache,
+            AtomicInteger sizeCounter
+    ) {
         T cached = cache.get(name);
         if (cached != null) {
             return cached;
@@ -85,25 +97,26 @@ public final class TickNbt {
         }
         // Use getOptional (never getValue on DefaultedRegistry) so unknown IDs fall back to DFU.
         T value = registry.getOptional(id).orElse(null);
-        if (value != null && cache.size() < MAX_ID_CACHE) {
-            cache.putIfAbsent(name, value);
+        if (value != null && sizeCounter.get() < MAX_ID_CACHE && cache.putIfAbsent(name, value) == null) {
+            sizeCounter.incrementAndGet();
         }
         return value;
     }
 
     public static ListTag encodeBlockTicks(List<?> ticks) {
-        return encodeTicks(ticks, Block.class, BuiltInRegistries.BLOCK, BLOCK_TO_TAG);
+        return encodeTicks(ticks, Block.class, BuiltInRegistries.BLOCK, BLOCK_TO_TAG, BLOCK_TO_TAG_SIZE);
     }
 
     public static ListTag encodeFluidTicks(List<?> ticks) {
-        return encodeTicks(ticks, Fluid.class, BuiltInRegistries.FLUID, FLUID_TO_TAG);
+        return encodeTicks(ticks, Fluid.class, BuiltInRegistries.FLUID, FLUID_TO_TAG, FLUID_TO_TAG_SIZE);
     }
 
     private static <T> ListTag encodeTicks(
             List<?> ticks,
             Class<T> typeClass,
             DefaultedRegistry<T> registry,
-            ConcurrentHashMap<T, StringTag> cache
+            ConcurrentHashMap<T, StringTag> cache,
+            AtomicInteger sizeCounter
     ) {
         if (ticks == null) {
             return null;
@@ -116,7 +129,7 @@ public final class TickNbt {
             if (!(ticks.get(i) instanceof SavedTick<?> tick) || !typeClass.isInstance(tick.type())) {
                 return null;
             }
-            StringTag idTag = encodeKey(typeClass.cast(tick.type()), registry, cache);
+            StringTag idTag = encodeKey(typeClass.cast(tick.type()), registry, cache, sizeCounter);
             BlockPos pos = tick.pos();
             TickPriority priority = tick.priority();
             if (idTag == null || pos == null || priority == null) {
@@ -135,23 +148,28 @@ public final class TickNbt {
     }
 
     public static Optional<List<SavedTick<Block>>> decodeBlockTicks(CompoundTag chunkTag, String key) {
-        return decodeTicks(chunkTag, key, BuiltInRegistries.BLOCK, TAG_TO_BLOCK);
+        return decodeTicks(chunkTag, key, BuiltInRegistries.BLOCK, TAG_TO_BLOCK, TAG_TO_BLOCK_SIZE);
     }
 
     public static Optional<List<SavedTick<Fluid>>> decodeFluidTicks(CompoundTag chunkTag, String key) {
-        return decodeTicks(chunkTag, key, BuiltInRegistries.FLUID, TAG_TO_FLUID);
+        return decodeTicks(chunkTag, key, BuiltInRegistries.FLUID, TAG_TO_FLUID, TAG_TO_FLUID_SIZE);
     }
 
     private static <T> Optional<List<SavedTick<T>>> decodeTicks(
             CompoundTag chunkTag,
             String key,
             DefaultedRegistry<T> registry,
-            ConcurrentHashMap<String, T> cache
+            ConcurrentHashMap<String, T> cache,
+            AtomicInteger sizeCounter
     ) {
-        if (chunkTag == null || !chunkTag.contains(key)) {
+        if (chunkTag == null) {
             return Optional.empty();
         }
-        if (!(chunkTag.get(key) instanceof ListTag list)) {
+        Tag raw = chunkTag.get(key);
+        if (raw == null) {
+            return Optional.empty();
+        }
+        if (!(raw instanceof ListTag list)) {
             return null;
         }
         int n = list.size();
@@ -164,7 +182,7 @@ public final class TickNbt {
                 return null;
             }
             String name = entry.getStringOr("i", null);
-            T type = name != null ? decodeKey(name, registry, cache) : null;
+            T type = name != null ? decodeKey(name, registry, cache, sizeCounter) : null;
             if (type == null) {
                 return null;
             }
@@ -186,13 +204,17 @@ public final class TickNbt {
     }
 
     public static Optional<ChunkStatus> decodeChunkStatus(CompoundTag chunkTag, String key) {
-        if (chunkTag == null || !chunkTag.contains(key)) {
+        if (chunkTag == null) {
             return Optional.empty();
         }
-        String name = chunkTag.getStringOr(key, null);
-        if (name == null) {
+        Tag raw = chunkTag.get(key);
+        if (raw == null) {
+            return Optional.empty();
+        }
+        if (!(raw instanceof StringTag strTag)) {
             return null;
         }
+        String name = strTag.value();
         ChunkStatus cached = STATUS_BY_NAME.get(name);
         if (cached != null) {
             return Optional.of(cached);

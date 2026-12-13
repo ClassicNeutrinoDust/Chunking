@@ -1,8 +1,9 @@
 package com.chunking.engine;
 
-import com.chunking.engine.command.ChunkingCommand;
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
+import com.chunking.engine.base.command.ChunkingCommand;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
+import com.chunking.engine.base.core.CpuTopology;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -10,9 +11,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * Common entrypoint for the Chunking mod.
- */
+// Common entrypoint for the Chunking mod.
 public final class ChunkingMod implements ModInitializer {
     public static final String MOD_ID = "chunking";
     public static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
@@ -25,12 +24,13 @@ public final class ChunkingMod implements ModInitializer {
         com.chunking.engine.scheduler.TaskQueue.resetSession();
         com.chunking.engine.scheduler.LoadPacer.resetSession();
         com.chunking.engine.scheduler.TickBudget.resetSession();
-        com.chunking.engine.core.LiveStats.get().resetSession();
-        com.chunking.engine.world.ModCompat.resetSession();
-        com.chunking.engine.world.BlockTagBits.invalidateTagCache();
+        com.chunking.engine.base.core.LiveStats.get().resetSession();
+        com.chunking.engine.base.compat.ModCompat.resetSession();
+        com.chunking.engine.chunk.BlockTagBits.invalidateTagCache();
         com.chunking.engine.io.EncodedCache.clear();
         com.chunking.engine.io.SectionWriter.clearBiomeCache();
         com.chunking.engine.io.SectionReader.clearBiomeCache();
+        com.chunking.engine.noise.NoiseJit.clearSessionCaches();
     }
 
     @Override
@@ -48,7 +48,8 @@ public final class ChunkingMod implements ModInitializer {
         ServerLifecycleEvents.SERVER_STARTING.register(server -> resetSessionState());
         ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) -> {
             if (success) {
-                com.chunking.engine.world.BlockTagBits.invalidateTagCache();
+                com.chunking.engine.chunk.BlockTagBits.invalidateTagCache();
+                com.chunking.engine.noise.NoiseJit.clearSessionCaches();
             }
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
@@ -74,10 +75,12 @@ public final class ChunkingMod implements ModInitializer {
             }
         });
         LOGGER.info(
-                "Chunking 1.0.0 initialized: workers={}, fullChunkRadius={}, simd={}",
+                "Chunking 1.0.0 initialized: workers={}, fullChunkRadius={}, simd={}, preferPCores={}, topology={}",
                 engine.workerPool().parallelism(),
                 ModConfig.FULL_CHUNK_RADIUS,
-                ModConfig.SIMD_NOISE
+                ModConfig.SIMD_NOISE,
+                ModConfig.PREFER_P_CORES,
+                CpuTopology.get().summary()
         );
     }
 }

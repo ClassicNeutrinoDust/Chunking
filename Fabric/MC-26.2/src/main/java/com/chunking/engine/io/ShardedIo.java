@@ -1,8 +1,9 @@
 package com.chunking.engine.io;
 
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.access.RawFrameReadAccess;
-import com.chunking.engine.access.RegionStorageAccess;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ThreadHints;
+import com.chunking.engine.io.access.RawFrameReadAccess;
+import com.chunking.engine.io.access.RegionStorageAccess;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.StreamTagVisitor;
 import net.minecraft.util.thread.PriorityConsecutiveExecutor;
@@ -15,29 +16,32 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/**
- * Region-sharded parallel disk I/O engine for dedicated servers and high-core clients.
- * <p>
- * Routes each chunk {@code (rx, rz)} deterministically to one of {@code S} independent shards
- * ({@code Math.floorMod(rx * 31 + rz, S)}). Because each {@code .mca} region file belongs to
- * exactly one shard, region reads, writes, pending-write maps, and frame caches execute in
- * parallel across {@code Chunking-ShardedIO-*} threads with zero cross-shard lock contention.
- */
+// Region-sharded parallel disk I/O engine for dedicated servers and high-core clients. Routes each
+// chunk (rx, rz) deterministically to one of S (power-of-2) independent shards via a bit-mixed hash
+// masked with (S - 1). Because each .mca region file belongs to exactly one shard, region reads,
+// writes, pending-write maps, and frame caches execute in parallel across Chunking-ShardedIO-* threads
+// with zero cross-shard lock contention.
 public final class ShardedIo {
     private static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
     private static final int PRIO_FOREGROUND = 0;
     private static final int PRIO_BACKGROUND = 1;
     private static final int PRIO_SHUTDOWN = 2;
+    private static final int BG_DRAIN_BATCH = 8;
+    private static final int BG_DRAIN_BATCH_BACKPRESSURE = 16;
+    private static final int BG_BACKPRESSURE_THRESHOLD = 64;
 
     private static final AtomicInteger THREAD_IDS = new AtomicInteger(1);
     private static final Object POOL_LOCK = new Object();
@@ -68,10 +72,37 @@ public final class ShardedIo {
 
     private static final class PendingWrite {
         CompoundTag data;
-        final CompletableFuture<Void> result = new CompletableFuture<>();
+        final CompletableFuture<Void> result;
+        List<CompletableFuture<Void>> extras;
 
-        PendingWrite(CompoundTag data) {
+        PendingWrite(CompoundTag data, CompletableFuture<Void> result) {
             this.data = data;
+            this.result = result;
+        }
+
+        void addWaiter(CompletableFuture<Void> extra) {
+            if (this.extras == null) {
+                this.extras = new ArrayList<>(2);
+            }
+            this.extras.add(extra);
+        }
+
+        void complete() {
+            this.result.complete(null);
+            if (this.extras != null) {
+                for (int i = 0, n = this.extras.size(); i < n; i++) {
+                    this.extras.get(i).complete(null);
+                }
+            }
+        }
+
+        void completeExceptionally(Throwable t) {
+            this.result.completeExceptionally(t);
+            if (this.extras != null) {
+                for (int i = 0, n = this.extras.size(); i < n; i++) {
+                    this.extras.get(i).completeExceptionally(t);
+                }
+            }
         }
     }
 
@@ -79,9 +110,10 @@ public final class ShardedIo {
         final RegionFileStorage storage;
         final PriorityConsecutiveExecutor executor;
         final LinkedHashMap<ChunkPos, PendingWrite> pendingWrites = new LinkedHashMap<>();
+        final ConcurrentHashMap<Long, Boolean> knownRegions = new ConcurrentHashMap<>(64);
+        final AtomicInteger activeOps = new AtomicInteger();
         final FrameCache frameCache;
         boolean storeScheduled;
-        boolean drainingPending;
 
         Shard(RegionFileStorage storage, PriorityConsecutiveExecutor executor, int frameCacheCap) {
             this.storage = storage;
@@ -91,9 +123,14 @@ public final class ShardedIo {
     }
 
     private final Shard[] shards;
-    private final java.util.concurrent.locks.ReentrantReadWriteLock lifecycleLock =
-            new java.util.concurrent.locks.ReentrantReadWriteLock();
+    private final int shardMask;
+    private final AtomicBoolean closeStarted = new AtomicBoolean();
     private volatile boolean closed;
+
+    private static int roundDownPow2(int n) {
+        int bit = Integer.highestOneBit(n);
+        return bit > 0 ? bit : 1;
+    }
 
     public ShardedIo(
             RegionStorageInfo info,
@@ -106,13 +143,16 @@ public final class ShardedIo {
         boolean isClient = ModConfig.isClientEnvironment();
         boolean lowHeap = maxHeapMb <= 2560L;
         int maxShards = lowHeap ? 4 : 8;
-        int count = Math.max(2, Math.min(maxShards, cpus / 4));
+        int defaultShards = isClient ? 2 : Math.max(2, Math.min(maxShards, cpus / 4));
+        int requestedShards = Integer.getInteger("chunking.io_shards", defaultShards);
+        int count = roundDownPow2(Math.max(2, Math.min(maxShards, requestedShards)));
         int defaultFrameCap = isClient ? 128 : (lowHeap ? 512 : 2_048);
         int totalFrameCap = Integer.getInteger("chunking.io_frame_cache", defaultFrameCap);
         int minPerShardCap = (isClient || lowHeap) ? 32 : 128;
         int perShardCap = totalFrameCap > 0 ? Math.max(minPerShardCap, totalFrameCap / count) : 0;
         ExecutorService pool = sharedPool(count);
         this.shards = new Shard[count];
+        this.shardMask = count - 1;
         for (int i = 0; i < count; i++) {
             RegionFileStorage storage = (i == 0) ? primaryStorage : new RegionFileStorage(info, folder, sync);
             PriorityConsecutiveExecutor exec = new PriorityConsecutiveExecutor(3, pool, info.type() + "-S" + i);
@@ -126,12 +166,22 @@ public final class ShardedIo {
             synchronized (POOL_LOCK) {
                 exec = sharedIoPool;
                 if (exec == null) {
+                    boolean isClient = ModConfig.isClientEnvironment();
                     int cpus = Runtime.getRuntime().availableProcessors();
-                    int threads = Math.max(minThreads, Math.min(16, cpus / 4));
+                    int threads = isClient
+                            ? Math.max(2, Math.min(minThreads, 2))
+                            : Math.max(minThreads, Math.min(8, cpus / 4));
                     exec = Executors.newFixedThreadPool(threads, r -> {
-                        Thread t = new Thread(r, "Chunking-ShardedIO-" + THREAD_IDS.getAndIncrement());
+                        Thread t = new Thread(() -> {
+                            if (isClient) {
+                                ThreadHints.enableClientBackgroundEcoQos();
+                            } else {
+                                ThreadHints.preferBackgroundECoreCurrentThread();
+                            }
+                            r.run();
+                        }, "Chunking-ShardedIO-" + THREAD_IDS.getAndIncrement());
                         t.setDaemon(true);
-                        t.setPriority(Thread.NORM_PRIORITY);
+                        t.setPriority(isClient ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1) : Thread.NORM_PRIORITY);
                         return t;
                     });
                     sharedIoPool = exec;
@@ -146,8 +196,9 @@ public final class ShardedIo {
     }
 
     private Shard shardFor(int rx, int rz) {
-        int idx = Math.floorMod(rx * 31 + rz, this.shards.length);
-        return this.shards[idx];
+        int h = (rx * 0x9E3779B9) ^ (rz * 0x85EBCA6B);
+        h ^= (h >>> 16);
+        return this.shards[h & this.shardMask];
     }
 
     public CompletableFuture<Void> store(
@@ -155,74 +206,72 @@ public final class ShardedIo {
             Supplier<CompoundTag> dataSupplier,
             AtomicBoolean shutdownRequested
     ) {
-        Shard shard = shardFor(pos.getRegionX(), pos.getRegionZ());
+        if (this.closed || shutdownRequested.get()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        int rx = pos.getRegionX();
+        int rz = pos.getRegionZ();
+        Shard shard = shardFor(rx, rz);
+        Long regionKey = Long.valueOf(ChunkPos.pack(rx, rz));
+        if (shard.knownRegions.get(regionKey) != Boolean.TRUE) {
+            shard.knownRegions.put(regionKey, Boolean.TRUE);
+        }
         CompletableFuture<Void> outer = new CompletableFuture<>();
-        this.lifecycleLock.readLock().lock();
+        shard.activeOps.incrementAndGet();
         try {
             if (this.closed || shutdownRequested.get()) {
                 return CompletableFuture.completedFuture(null);
             }
             shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
-            // Do NOT drop already-accepted writes if shutdownRequested flips before this
-            // PRIO_FOREGROUND task executes; PRIO_SHUTDOWN drains after all PRIO_FOREGROUND tasks.
-            try {
-                CompoundTag tag = dataSupplier.get();
-                PendingWrite existing = shard.pendingWrites.get(pos);
-                if (existing != null) {
-                    existing.data = tag;
-                    existing.result.whenComplete((v, err) -> {
-                        if (err != null) {
-                            outer.completeExceptionally(err);
-                        } else {
-                            outer.complete(null);
-                        }
-                    });
-                } else {
-                    PendingWrite pw = new PendingWrite(tag);
-                    shard.pendingWrites.put(pos, pw);
-                    pw.result.whenComplete((v, err) -> {
-                        if (err != null) {
-                            outer.completeExceptionally(err);
-                        } else {
-                            outer.complete(null);
-                        }
-                    });
+                // Do NOT drop already-accepted writes if shutdownRequested flips before this
+                // PRIO_FOREGROUND task executes; PRIO_SHUTDOWN drains after all PRIO_FOREGROUND tasks.
+                try {
+                    CompoundTag tag = dataSupplier.get();
+                    PendingWrite existing = shard.pendingWrites.get(pos);
+                    if (existing != null) {
+                        existing.data = tag;
+                        existing.addWaiter(outer);
+                    } else {
+                        shard.pendingWrites.put(pos, new PendingWrite(tag, outer));
+                    }
+                    tellStorePending(shard, shutdownRequested);
+                } catch (Throwable t) {
+                    outer.completeExceptionally(t);
                 }
-                tellStorePending(shard, shutdownRequested);
-            } catch (Throwable t) {
-                outer.completeExceptionally(t);
-            }
-        }));
+            }));
         } finally {
-            this.lifecycleLock.readLock().unlock();
+            shard.activeOps.decrementAndGet();
         }
         return outer;
     }
 
     public CompletableFuture<RawReadResult> loadRawAsync(ChunkPos pos, AtomicBoolean shutdownRequested) {
+        if (this.closed || shutdownRequested.get()) {
+            return CompletableFuture.completedFuture(RawReadResult.EMPTY);
+        }
         Shard shard = shardFor(pos.getRegionX(), pos.getRegionZ());
         CompletableFuture<RawReadResult> future = new CompletableFuture<>();
-        this.lifecycleLock.readLock().lock();
+        shard.activeOps.incrementAndGet();
         try {
             if (this.closed || shutdownRequested.get()) {
                 return CompletableFuture.completedFuture(RawReadResult.EMPTY);
             }
             shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
-            if (shutdownRequested.get()) {
-                future.complete(RawReadResult.EMPTY);
-                return;
-            }
-            try {
-                future.complete(readRawOnShardThread(shard, pos));
-            } catch (Throwable t) {
-                LOGGER.warn("Failed to read chunk {} on sharded I/O", pos, t);
-                future.completeExceptionally(t);
-            } finally {
-                tellStorePending(shard, shutdownRequested);
-            }
-        }));
+                if (shutdownRequested.get()) {
+                    future.complete(RawReadResult.EMPTY);
+                    return;
+                }
+                try {
+                    future.complete(readRawOnShardThread(shard, pos));
+                } catch (Throwable t) {
+                    LOGGER.warn("Failed to read chunk {} on sharded I/O", pos, t);
+                    future.completeExceptionally(t);
+                } finally {
+                    tellStorePending(shard, shutdownRequested);
+                }
+            }));
         } finally {
-            this.lifecycleLock.readLock().unlock();
+            shard.activeOps.decrementAndGet();
         }
         return future;
     }
@@ -268,9 +317,12 @@ public final class ShardedIo {
             StreamTagVisitor visitor,
             AtomicBoolean shutdownRequested
     ) {
+        if (this.closed || shutdownRequested.get()) {
+            return CompletableFuture.completedFuture(null);
+        }
         Shard shard = shardFor(pos.getRegionX(), pos.getRegionZ());
         CompletableFuture<Void> future = new CompletableFuture<>();
-        this.lifecycleLock.readLock().lock();
+        shard.activeOps.incrementAndGet();
         try {
             if (this.closed || shutdownRequested.get()) {
                 return CompletableFuture.completedFuture(null);
@@ -296,39 +348,43 @@ public final class ShardedIo {
                 }
             }));
         } finally {
-            this.lifecycleLock.readLock().unlock();
+            shard.activeOps.decrementAndGet();
         }
         return future;
     }
 
     public CompletableFuture<Void> synchronize(boolean flush, AtomicBoolean shutdownRequested) {
+        if (this.closed || shutdownRequested.get()) {
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<?>[] shardFutures = new CompletableFuture<?>[this.shards.length];
-        this.lifecycleLock.readLock().lock();
-        try {
-            if (this.closed || shutdownRequested.get()) {
-                return CompletableFuture.completedFuture(null);
-            }
-            for (int i = 0; i < this.shards.length; i++) {
-                final Shard shard = this.shards[i];
-                CompletableFuture<Void> shardSync = new CompletableFuture<>();
-                shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
-                    while (!shard.pendingWrites.isEmpty()) {
-                        storeOnePending(shard);
-                    }
-                    if (flush) {
-                        try {
-                            shard.storage.flush();
-                        } catch (Throwable t) {
-                            shardSync.completeExceptionally(t);
-                            return;
-                        }
-                    }
+        for (int i = 0; i < this.shards.length; i++) {
+            final Shard shard = this.shards[i];
+            CompletableFuture<Void> shardSync = new CompletableFuture<>();
+            shard.activeOps.incrementAndGet();
+            try {
+                if (this.closed || shutdownRequested.get()) {
                     shardSync.complete(null);
-                }));
-                shardFutures[i] = shardSync;
+                } else {
+                    shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
+                        while (!shard.pendingWrites.isEmpty()) {
+                            storeOnePending(shard);
+                        }
+                        if (flush) {
+                            try {
+                                shard.storage.flush();
+                            } catch (Throwable t) {
+                                shardSync.completeExceptionally(t);
+                                return;
+                            }
+                        }
+                        shardSync.complete(null);
+                    }));
+                }
+            } finally {
+                shard.activeOps.decrementAndGet();
             }
-        } finally {
-            this.lifecycleLock.readLock().unlock();
+            shardFutures[i] = shardSync;
         }
         return CompletableFuture.allOf(shardFutures);
     }
@@ -341,29 +397,28 @@ public final class ShardedIo {
 
     public boolean hasRegionFileOnDisk(int regionX, int regionZ) {
         Shard shard = shardFor(regionX, regionZ);
+        if (shard.knownRegions.get(Long.valueOf(ChunkPos.pack(regionX, regionZ))) == Boolean.TRUE) {
+            return true;
+        }
         return (Object) shard.storage instanceof RegionStorageAccess access
                 && access.chunking$hasRegionFileOnDisk(regionX, regionZ);
     }
 
     private static void tellStorePending(Shard shard, AtomicBoolean shutdownRequested) {
-        if (!shard.drainingPending && shard.pendingWrites.size() > 32) {
-            shard.drainingPending = true;
-            try {
-                int maxDrain = 16;
-                while (maxDrain-- > 0 && shard.pendingWrites.size() > 8) {
-                    storeOnePending(shard);
-                }
-            } finally {
-                shard.drainingPending = false;
-            }
-        }
         if (!shard.storeScheduled && !shard.pendingWrites.isEmpty() && !shutdownRequested.get()) {
             shard.storeScheduled = true;
             shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_BACKGROUND, () -> {
                 shard.storeScheduled = false;
                 if (!shutdownRequested.get()) {
-                    storeOnePending(shard);
-                    if (!shard.pendingWrites.isEmpty()) {
+                    int batch = shard.pendingWrites.size() > BG_BACKPRESSURE_THRESHOLD
+                            ? BG_DRAIN_BATCH_BACKPRESSURE
+                            : BG_DRAIN_BATCH;
+                    int drained = 0;
+                    while (drained < batch && !shard.pendingWrites.isEmpty() && !shutdownRequested.get()) {
+                        storeOnePending(shard);
+                        drained++;
+                    }
+                    if (!shard.pendingWrites.isEmpty() && !shutdownRequested.get()) {
                         tellStorePending(shard, shutdownRequested);
                     }
                 }
@@ -397,44 +452,46 @@ public final class ShardedIo {
                     }
                 }
             }
-            pw.result.complete(null);
+            pw.complete();
         } catch (Throwable t) {
             LOGGER.error("Failed to store chunk {} on sharded I/O", pos, t);
-            pw.result.completeExceptionally(t);
+            pw.completeExceptionally(t);
         }
     }
 
     public void close() throws IOException {
+        if (!this.closeStarted.compareAndSet(false, true)) {
+            return;
+        }
+        this.closed = true;
+        // Dekker drain: wait for any caller that passed the `closed` check before it flipped
+        // to finish calling `shard.executor.schedule(...)` before we enqueue PRIO_SHUTDOWN.
+        for (Shard shard : this.shards) {
+            while (shard.activeOps.get() > 0) {
+                Thread.onSpinWait();
+            }
+        }
         CompletableFuture<?>[] barriers = new CompletableFuture<?>[this.shards.length];
         IOException[] flushErrors = new IOException[this.shards.length];
-        this.lifecycleLock.writeLock().lock();
-        try {
-            if (this.closed) {
-                return;
-            }
-            this.closed = true;
-            for (int i = 0; i < this.shards.length; i++) {
-                final int idx = i;
-                final Shard shard = this.shards[i];
-                CompletableFuture<Void> barrier = new CompletableFuture<>();
-                shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SHUTDOWN, () -> {
-                    try {
-                        while (!shard.pendingWrites.isEmpty()) {
-                            storeOnePending(shard);
-                        }
-                        try {
-                            shard.storage.flush();
-                        } catch (IOException e) {
-                            flushErrors[idx] = e;
-                        }
-                    } finally {
-                        barrier.complete(null);
+        for (int i = 0; i < this.shards.length; i++) {
+            final int idx = i;
+            final Shard shard = this.shards[i];
+            CompletableFuture<Void> barrier = new CompletableFuture<>();
+            shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SHUTDOWN, () -> {
+                try {
+                    while (!shard.pendingWrites.isEmpty()) {
+                        storeOnePending(shard);
                     }
-                }));
-                barriers[i] = barrier;
-            }
-        } finally {
-            this.lifecycleLock.writeLock().unlock();
+                    try {
+                        shard.storage.flush();
+                    } catch (IOException e) {
+                        flushErrors[idx] = e;
+                    }
+                } finally {
+                    barrier.complete(null);
+                }
+            }));
+            barriers[i] = barrier;
         }
         CompletableFuture.allOf(barriers).join();
 

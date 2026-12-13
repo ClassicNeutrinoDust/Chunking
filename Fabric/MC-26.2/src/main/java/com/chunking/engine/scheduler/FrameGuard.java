@@ -1,7 +1,7 @@
 package com.chunking.engine.scheduler;
 
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
@@ -13,17 +13,13 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
-/**
- * Closed-loop frame-time, server-tick, and GC-headroom governor.
- *
- * <p>On both dedicated servers and live clients ({@code minWorkers == maxWorkers}), all configured
- * worldgen worker threads stay active while in-flight task caps, chunk-send rates, and client packet
- * budgets adapt smoothly under frame, server-tick, or GC pressure so 1% and 0.1% low FPS stay smooth.
- *
- * <p>Server MSPT tracking combines an asymmetric EWMA (fast attack, smooth decay) with per-interval
- * peak-hold and Schmitt-trigger hysteresis, reacting immediately inside {@link #onServerTick(double)}
- * to any single &gt;35 ms tick spike while preventing full-throttle / hard-brake oscillation.
- */
+// Closed-loop frame-time, server-tick, and GC-headroom governor. On both dedicated servers and live
+// clients (minWorkers == maxWorkers), all configured worldgen worker threads stay active while
+// in-flight task caps, chunk-send rates, and client packet budgets adapt smoothly under frame,
+// server-tick, or GC pressure so 1% and 0.1% low FPS stay smooth. Server MSPT tracking combines an
+// asymmetric EWMA (fast attack, smooth decay) with per-interval peak-hold and Schmitt-trigger
+// hysteresis, reacting immediately inside onServerTick(double) to any single >35 ms tick spike while
+// preventing full-throttle / hard-brake oscillation.
 public final class FrameGuard {
     public enum Level { CALM, MILD, SEVERE }
 
@@ -31,7 +27,9 @@ public final class FrameGuard {
 
     public static FrameGuard get() { return INSTANCE; }
 
-        static final long INTERVAL_MS = 100L;
+        // Tuning constants & thresholds
+    
+    static final long INTERVAL_MS = 100L;
     static final float MIN_SEND_RATE = 6.0F;
     static final float LIVE_MIN_SEND_RATE = 24.0F;
     static final float MAX_LOCAL_SEND_RATE = 64.0F;
@@ -50,6 +48,7 @@ public final class FrameGuard {
     static final double ALLOC_SEVERE_MB_S = ALLOC_MILD_MB_S * 1.8D;
 
     private static final long FRAME_STALE_NS = 1_500_000_000L;
+    private static final double WINDOW_MS = 10_000.0D;
     private static final com.sun.management.ThreadMXBean THREAD_ALLOC_BEAN = resolveThreadAllocBean();
 
     private static com.sun.management.ThreadMXBean resolveThreadAllocBean() {
@@ -77,7 +76,9 @@ public final class FrameGuard {
         return Math.max(256.0D, Math.min(1024.0D, heapMb * 0.09D));
     }
 
-        private volatile long lastFrameNs;
+        // Client frame-timing state
+    
+    private volatile long lastFrameNs;
     private volatile long renderedFrameCount;
     private volatile double lastFrameDtMs = 16.7D;
     private volatile int initialWorldLoadFrames;
@@ -87,63 +88,90 @@ public final class FrameGuard {
     private volatile double frameEwmaMs = 16.7D;
     private volatile double baselineMs = 16.7D;
     private volatile double spikeRate;
-    private static final double WINDOW_MS = 10_000.0D;
+    private volatile int frameResetGen;
+    private int observedFrameResetGen;
     private double windowAccumMs;
-    private double windowMinMs = Double.MAX_VALUE;
-    private double prevWindowMinMs = Double.MAX_VALUE;
+    private double windowMinMs = Double.POSITIVE_INFINITY;
+    private double prevWindowMinMs = Double.POSITIVE_INFINITY;
     private int warmupFrames;
 
-        private volatile double serverTickMs;
+        // Server tick-time state
+    
+    private volatile double serverTickMs;
     private volatile double serverTickEwmaMs;
     private volatile double serverTickPeakMs;
     private volatile int serverHitchTicks;
     private volatile int clientWorldSections = 24;
+    private volatile boolean clientRenderPipelineBusy;
+    private volatile float clientRenderLoad;
 
-        private volatile float sendRate = MAX_LOCAL_SEND_RATE;
+        // Control outputs
+    
+    private volatile float sendRate = MAX_LOCAL_SEND_RATE;
     private volatile Level effective = Level.CALM;
     private volatile int targetWorkers;
 
-        private int maxWorkers;
-    private int minWorkers;
+        // Governor internals (guarded by controlLock unless volatile)
+    
+    private int maxWorkers;
     private float minSendRateFloor = MIN_SEND_RATE;
     private int calmIntervals;
     private int mildIntervals;
     private long lastGcPauseMs;
-    private long lastGcWallNs;
+    private volatile long lastGcWallNs;
     private volatile double lastGcFraction;
     private volatile double allocRateMbPerSec;
     private volatile double allocEwmaMbPerSec;
     private long[] lastAllocThreadIds;
     private long lastAllocTotalBytes = -1L;
     private long lastAllocWallNs;
+    private volatile boolean integratedGpu;
     private volatile boolean running;
     private volatile boolean testCapOverride;
     private ScheduledExecutorService executor;
     private Consumer<String> log;
     private long lastLogNs;
-    private final List<GarbageCollectorMXBean> gcBeans = new ArrayList<>();
+    private volatile GarbageCollectorMXBean[] gcBeans = new GarbageCollectorMXBean[0];
     private final Object controlLock = new Object();
 
     private FrameGuard() {}
 
-    /** Render thread, once per rendered frame. O(1), allocation-free. */
+        // Frame & server-tick inputs
+    
+    // Render thread, once per rendered frame. O(1), allocation-free.
     public void onFrame() {
-        long now = System.nanoTime();
+        onFrame(System.nanoTime());
+    }
+
+    // Render thread overload reusing a caller-captured timestamp to avoid extra nanoTime() calls.
+    public void onFrame(long nowNs) {
         long prev = this.lastFrameNs;
-        this.lastFrameNs = now;
+        this.lastFrameNs = nowNs;
         this.renderedFrameCount++;
         if (prev == 0L) {
             return;
         }
-        double dtMs = (now - prev) / 1_000_000.0D;
+        double dtMs = (nowNs - prev) / 1_000_000.0D;
         if (dtMs <= 0.0D) {
             return;
         }
-        recordFrameMs(dtMs);
+        recordFrameMs(dtMs, nowNs);
     }
 
-    /** Visible for tests: feed a frame duration directly. */
+    // Visible for tests: feed a frame duration directly.
     void recordFrameMs(double dtMs) {
+        recordFrameMs(dtMs, System.nanoTime());
+    }
+
+    private void recordFrameMs(double dtMs, long nowNs) {
+        int gen = this.frameResetGen;
+        if (gen != this.observedFrameResetGen) {
+            this.observedFrameResetGen = gen;
+            this.windowAccumMs = 0.0D;
+            this.windowMinMs = Double.POSITIVE_INFINITY;
+            this.prevWindowMinMs = Double.POSITIVE_INFINITY;
+            this.warmupFrames = 0;
+        }
         this.lastFrameDtMs = dtMs;
         double clamped = Math.min(dtMs, 250.0D);
         double ewma = this.frameEwmaMs + 0.15D * (clamped - this.frameEwmaMs);
@@ -152,26 +180,28 @@ public final class FrameGuard {
             this.initialWorldLoadFrames--;
         }
 
+        double baseFloor = ModConfig.CLIENT_FPS_OPTIMIZATIONS ? 1.0D : 4.0D;
         if (this.warmupFrames < 30) {
             this.warmupFrames++;
-            this.baselineMs = Math.max(4.0D, ewma);
+            this.baselineMs = Math.max(baseFloor, ewma);
         } else {
             this.windowMinMs = Math.min(this.windowMinMs, ewma);
             this.windowAccumMs += clamped;
             if (this.windowAccumMs >= WINDOW_MS) {
                 this.prevWindowMinMs = this.windowMinMs;
-                this.windowMinMs = Double.MAX_VALUE;
+                this.windowMinMs = Double.POSITIVE_INFINITY;
                 this.windowAccumMs = 0.0D;
             }
-            this.baselineMs = Math.max(4.0D, Math.min(this.windowMinMs, this.prevWindowMinMs));
-            if (this.baselineMs == Double.MAX_VALUE) {
-                this.baselineMs = Math.max(4.0D, ewma);
-            }
+            double minWindow = Math.min(this.windowMinMs, this.prevWindowMinMs);
+            this.baselineMs = Double.isFinite(minWindow) ? Math.max(baseFloor, minWindow) : Math.max(baseFloor, ewma);
         }
 
-        if (this.warmupFrames >= 10 && dtMs > Math.max(20.0D, this.baselineMs * 1.65D + 3.0D)) {
+        double hitchThreshold = ModConfig.CLIENT_FPS_OPTIMIZATIONS
+                ? Math.max(20.0D, this.baselineMs * 1.8D + 4.0D)
+                : Math.max(20.0D, this.baselineMs * 1.65D + 3.0D);
+        if (this.warmupFrames >= 10 && dtMs > hitchThreshold) {
             this.hitchCooldownFrames = 6;
-            this.hitchCooldownUntilNs = System.nanoTime() + 140_000_000L;
+            this.hitchCooldownUntilNs = nowNs + 140_000_000L;
         } else if (this.hitchCooldownFrames > 0) {
             this.hitchCooldownFrames--;
         }
@@ -181,7 +211,7 @@ public final class FrameGuard {
         this.spikeRate += 0.03D * (hit - this.spikeRate);
     }
 
-    /** Server thread, once per level tick. Reacts immediately to any single &gt;35 ms spike. */
+    // Server thread, once per level tick. Reacts immediately to any single >35 ms spike.
     public void onServerTick(double effectiveTickMs) {
         double clamped = Math.max(0.0D, Math.min(effectiveTickMs, 250.0D));
         synchronized (this.controlLock) {
@@ -215,10 +245,8 @@ public final class FrameGuard {
         }
     }
 
-    /**
-     * Mid-tick fast spike check from {@code ServerChunkCache.tick} so a sudden chunk-tick spike
-     * escalates pressure before the full server tick completes.
-     */
+    // Mid-tick fast spike check from ServerChunkCache.tick so a sudden chunk-tick spike escalates pressure
+    // before the full server tick completes.
     public void onServerTickSpikeCheck(double tickMs) {
         if (tickMs > TICK_SEVERE_MS) {
             onServerTick(tickMs);
@@ -239,6 +267,22 @@ public final class FrameGuard {
         return this.serverHitchTicks > 0
                 || this.serverTickMs > 38.0D
                 || this.serverTickEwmaMs > 36.0D;
+    }
+
+    public void setClientRenderPipelineBusy(boolean busy) {
+        this.clientRenderPipelineBusy = busy;
+    }
+
+    public boolean isClientRenderPipelineBusy() {
+        return hasActiveClientFrames() && this.clientRenderPipelineBusy;
+    }
+
+    public void setClientRenderLoad(float load) {
+        this.clientRenderLoad = Math.max(0.0F, Math.min(1.0F, load));
+    }
+
+    public float clientRenderLoad() {
+        return hasActiveClientFrames() ? this.clientRenderLoad : 0.0F;
     }
 
     public double serverTickMs() { return this.serverTickMs; }
@@ -265,6 +309,17 @@ public final class FrameGuard {
     public Level level() { return effective; }
 
     public long packetBudgetNs() {
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+            if (isInitialWorldLoadWindow()) {
+                return 450_000L;
+            }
+            long prop = Math.max(800_000L, Math.min(1_500_000L, (long) (Math.max(1.0D, this.baselineMs) * 250_000.0D)));
+            return switch (effective) {
+                case CALM -> (isInFrameHitch() || isServerTickPressured()) ? Math.min(prop, 600_000L) : prop;
+                case MILD -> Math.min(prop, 600_000L);
+                case SEVERE -> Math.min(prop, 450_000L);
+            };
+        }
         if (isInitialWorldLoadWindow()) {
             return 450_000L;
         }
@@ -298,7 +353,7 @@ public final class FrameGuard {
 
     public int targetWorkers() { return targetWorkers; }
 
-    /** Signals the start of a new client world load to smooth initial spawn mesh/light/packet pressure. */
+    // Signals the start of a new client world load to smooth initial spawn mesh/light/packet pressure.
     public void notifyWorldLoadStart() {
         this.initialWorldLoadFrames = 180;
         this.initialWorldLoadUntilNs = System.nanoTime() + 3_500_000_000L;
@@ -336,6 +391,15 @@ public final class FrameGuard {
     }
 
     public boolean isFramePressured() {
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+            double pressureThreshold = Math.max(25.0D, this.baselineMs * 2.0D + 4.0D);
+            double ewmaThreshold = Math.max(22.0D, this.baselineMs * 1.6D + 3.0D);
+            return hasActiveClientFrames()
+                    && (this.effective != Level.CALM
+                    || isInFrameHitch()
+                    || this.lastFrameDtMs > pressureThreshold
+                    || this.frameEwmaMs > ewmaThreshold);
+        }
         return hasActiveClientFrames()
                 && (this.effective != Level.CALM
                 || isInFrameHitch()
@@ -343,18 +407,50 @@ public final class FrameGuard {
                 || this.frameEwmaMs > Math.max(24.0D, this.baselineMs * 1.35D));
     }
 
-    /**
-     * Bounds concurrently dispatched tasks across {@link TaskQueue} and
-     * {@link AreaLock}. In headless/dedicated-server mode, keeps full saturation
-     * across 1-16+ workers; in live singleplayer client mode, backs off concurrency smoothly on
-     * frame hitches and initial world load to protect 1% and 0.1% low FPS.
-     */
+    // Bounds concurrently dispatched tasks across TaskQueue and AreaLock. In headless/dedicated-server
+    // mode, keeps full saturation across 1-16+ workers; in live singleplayer client mode, backs off
+    // concurrency smoothly on frame hitches and initial world load to protect 1% and 0.1% low FPS.
     public int inFlightCap(int configuredWorkers) {
         if (this.testCapOverride) {
             return Math.max(3, this.targetWorkers + 2);
         }
         int w = Math.max(1, configuredWorkers);
         if (hasActiveClientFrames()) {
+            if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+                if (this.integratedGpu) {
+                    int igpuCap = Math.max(2, Math.min(4, (w + 1) / 2));
+                    if (this.effective == Level.SEVERE
+                            || this.lastGcFraction > 0.10D
+                            || isAllocationSevere()
+                            || this.clientRenderLoad >= 0.70F) {
+                        return Math.max(1, Math.min(2, igpuCap));
+                    }
+                    if (this.effective == Level.MILD
+                            || isInitialWorldLoadWindow()
+                            || isInFrameHitch()
+                            || isServerTickPressured()
+                            || this.clientRenderPipelineBusy) {
+                        return Math.max(2, igpuCap - 1);
+                    }
+                    return igpuCap;
+                }
+                if (this.effective == Level.SEVERE
+                        || this.lastGcFraction > 0.10D
+                        || isAllocationSevere()
+                        || this.clientRenderLoad >= 0.80F) {
+                    return Math.max(2, w / 2);
+                }
+                if (this.effective == Level.MILD
+                        || isInitialWorldLoadWindow()
+                        || isInFrameHitch()
+                        || isServerTickPressured()
+                        || isAllocationPressured()
+                        || this.clientRenderPipelineBusy
+                        || this.clientRenderLoad >= 0.45F) {
+                    return Math.max(2, w - 1);
+                }
+                return w + 1;
+            }
             if (this.effective == Level.SEVERE || this.lastGcFraction > 0.10D || isAllocationSevere()) {
                 return Math.max(2, (w * 2) / 3);
             }
@@ -391,6 +487,62 @@ public final class FrameGuard {
         return w * 3;
     }
 
+    public boolean isIntegratedGpu() {
+        return this.integratedGpu;
+    }
+
+    public void setIntegratedGpu(boolean igpu) {
+        this.integratedGpu = igpu;
+    }
+
+    public static boolean classifyIntegratedGpu(
+            String vendor,
+            String renderer,
+            boolean typeIsIntegrated,
+            boolean typeIsDiscrete
+    ) {
+        String override = System.getProperty("chunking.force_igpu");
+        if ("true".equalsIgnoreCase(override)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(override)) {
+            return false;
+        }
+        if (typeIsDiscrete) {
+            return false;
+        }
+        if (typeIsIntegrated) {
+            return true;
+        }
+        String v = vendor != null ? vendor.toLowerCase(java.util.Locale.ROOT) : "";
+        String r = renderer != null ? renderer.toLowerCase(java.util.Locale.ROOT) : "";
+        if (v.contains("nvidia") || r.contains("nvidia") || r.contains("geforce")
+                || r.contains("rtx") || r.contains("gtx") || r.contains("quadro")) {
+            return false;
+        }
+        if (r.contains("microsoft basic") || r.contains("llvmpipe") || r.contains("swiftshader")) {
+            return true;
+        }
+        if (v.contains("intel") || r.contains("intel")) {
+            String norm = r.replace("(tm)", "").replace("(r)", "").replace("  ", " ");
+            boolean discreteArc = norm.contains("arc a") || norm.contains("arc b") || norm.contains("arc pro");
+            return !discreteArc;
+        }
+        if (v.contains("amd") || v.contains("ati") || r.contains("radeon")) {
+            if (r.contains(" rx ") || r.contains("radeon pro") || r.contains("firepro")) {
+                return false;
+            }
+            return r.contains("radeon(tm) graphics")
+                    || r.contains("vega")
+                    || r.contains("680m")
+                    || r.contains("780m")
+                    || r.contains("880m")
+                    || r.contains("890m")
+                    || r.contains("apu");
+        }
+        return false;
+    }
+
     public double frameBaselineMs() { return baselineMs; }
     public double frameMs() { return frameEwmaMs; }
     public double spikeRate() { return spikeRate; }
@@ -408,7 +560,8 @@ public final class FrameGuard {
                 && this.allocEwmaMbPerSec > ALLOC_SEVERE_MB_S;
     }
 
-    /** Records an allocation-rate observation (MB/s); ignored when headless so Chunky pregen is never affected. */
+    // Records an allocation-rate observation (MB/s); ignored when headless so Chunky pregen is never
+    // affected.
     public void recordAllocationRateMbPerSec(double mbPerSec) {
         if (!hasActiveClientFrames() && !TickBudget.hasOnlinePlayers()) {
             return;
@@ -424,17 +577,20 @@ public final class FrameGuard {
         synchronized (this.controlLock) {
             if (running) {
                 this.maxWorkers = Math.max(1, maxWorkers);
-                this.minWorkers = this.maxWorkers;
                 this.targetWorkers = this.maxWorkers;
                 return;
             }
             init(maxWorkers, logSink);
-            // Never throttle worldgen worker count below configured workers
-            this.minWorkers = this.maxWorkers;
             this.minSendRateFloor = LIVE_MIN_SEND_RATE;
             this.testCapOverride = false;
             this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "Chunking-Governor");
+                boolean isClient = ModConfig.isClientEnvironment();
+                Thread t = new Thread(() -> {
+                    if (isClient) {
+                        com.chunking.engine.base.core.ThreadHints.enableClientBackgroundEcoQos();
+                    }
+                    r.run();
+                }, "Chunking-Governor");
                 t.setDaemon(true);
                 t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
                 return t;
@@ -447,7 +603,6 @@ public final class FrameGuard {
     public void updateMaxWorkers(int newMaxWorkers) {
         synchronized (this.controlLock) {
             this.maxWorkers = Math.max(1, newMaxWorkers);
-            this.minWorkers = this.maxWorkers;
             this.targetWorkers = this.maxWorkers;
         }
     }
@@ -455,23 +610,23 @@ public final class FrameGuard {
     void init(int maxWorkers, Consumer<String> logSink) {
         synchronized (this.controlLock) {
             this.maxWorkers = Math.max(1, maxWorkers);
-            this.minWorkers = logSink != null ? this.maxWorkers : Math.max(1, Math.min(this.maxWorkers, Math.max(4, this.maxWorkers / 4)));
             this.minSendRateFloor = logSink != null ? LIVE_MIN_SEND_RATE : MIN_SEND_RATE;
             this.targetWorkers = this.maxWorkers;
             this.testCapOverride = false;
             this.log = logSink;
             resetSessionLocked();
-            this.gcBeans.clear();
+            List<GarbageCollectorMXBean> beans = new ArrayList<>();
             try {
                 for (GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
                     String n = bean.getName();
                     if (!n.contains("Concurrent") && !n.contains("Cycles")) {
-                        gcBeans.add(bean);
+                        beans.add(bean);
                     }
                 }
             } catch (Throwable ignored) {
-                gcBeans.clear();
+                beans.clear();
             }
+            this.gcBeans = beans.toArray(new GarbageCollectorMXBean[0]);
             this.lastGcPauseMs = totalGcPauseMs();
             this.lastGcWallNs = System.nanoTime();
         }
@@ -489,9 +644,11 @@ public final class FrameGuard {
         this.frameEwmaMs = 16.7D;
         this.baselineMs = 16.7D;
         this.spikeRate = 0.0D;
+        this.windowAccumMs = 0.0D;
         this.windowMinMs = Double.POSITIVE_INFINITY;
         this.prevWindowMinMs = Double.POSITIVE_INFINITY;
         this.warmupFrames = 0;
+        this.frameResetGen++;
         this.hitchCooldownFrames = 0;
         this.hitchCooldownUntilNs = 0L;
         this.initialWorldLoadFrames = 0;
@@ -501,12 +658,18 @@ public final class FrameGuard {
         this.serverTickPeakMs = 0.0D;
         this.serverHitchTicks = 0;
         this.clientWorldSections = 24;
+        this.clientRenderPipelineBusy = false;
         this.allocRateMbPerSec = 0.0D;
         this.allocEwmaMbPerSec = 0.0D;
+        this.lastGcPauseMs = 0L;
+        this.lastGcWallNs = 0L;
+        this.lastGcFraction = 0.0D;
         this.lastAllocThreadIds = null;
         this.lastAllocTotalBytes = -1L;
         this.lastAllocWallNs = 0L;
         this.effective = Level.CALM;
+        this.clientRenderLoad = 0.0F;
+        this.clientRenderPipelineBusy = false;
         this.sendRate = MAX_LOCAL_SEND_RATE;
         this.targetWorkers = Math.max(1, this.maxWorkers);
     }
@@ -588,33 +751,44 @@ public final class FrameGuard {
             double ewma = this.frameEwmaMs;
             double base = this.baselineMs;
             double spikes = this.spikeRate;
-            if (ewma > base * 2.0D + 4.0D || spikes > SPIKE_SEVERE) {
+            double sevEwma = ModConfig.CLIENT_FPS_OPTIMIZATIONS
+                    ? Math.max(24.0D, base * 2.2D + 6.0D)
+                    : base * 2.0D + 4.0D;
+            double mildEwma = ModConfig.CLIENT_FPS_OPTIMIZATIONS
+                    ? Math.max(18.0D, base * 1.6D + 4.0D)
+                    : base * 1.4D + 2.0D;
+            if (ewma > sevEwma || spikes > SPIKE_SEVERE) {
                 level = Level.SEVERE;
-            } else if (ewma > base * 1.4D + 2.0D || spikes > SPIKE_MILD) {
+            } else if (ewma > mildEwma || spikes > SPIKE_MILD) {
                 level = max(level, Level.MILD);
             }
         }
 
         long nowNs = System.nanoTime();
-        long pauseMs = totalGcPauseMs();
-        double wallMs = (nowNs - lastGcWallNs) / 1_000_000.0D;
-        if (wallMs > 0.0D) {
-            double frac = Math.max(0L, pauseMs - lastGcPauseMs) / wallMs;
-            this.lastGcFraction = frac;
-            if (frac > GC_SEVERE) {
+        boolean liveGameplay = framesValid || TickBudget.hasOnlinePlayers();
+        if (ModConfig.isClientEnvironment() || liveGameplay) {
+            double gcFrac = sampleGcFraction(nowNs);
+            if (gcFrac > GC_SEVERE) {
                 level = Level.SEVERE;
-            } else if (frac > GC_MILD) {
+            } else if (gcFrac > GC_MILD) {
                 level = max(level, Level.MILD);
             }
+        } else {
+            synchronized (this.controlLock) {
+                this.lastGcWallNs = 0L;
+                this.lastGcFraction = 0.0D;
+            }
         }
-        lastGcPauseMs = pauseMs;
-        lastGcWallNs = nowNs;
 
-        boolean liveGameplay = framesValid || TickBudget.hasOnlinePlayers();
         if (!liveGameplay) {
             // Stay 100% inactive during headless pregeneration to avoid ThreadMXBean overhead and throttling.
             this.allocRateMbPerSec = 0.0D;
             this.allocEwmaMbPerSec = 0.0D;
+            this.lastAllocThreadIds = null;
+            this.lastAllocTotalBytes = -1L;
+            this.lastAllocWallNs = 0L;
+        } else if (framesValid || ModConfig.isClientEnvironment()) {
+            // Avoid HotSpot Threads_lock polling via ThreadMXBean on live singleplayer clients.
             this.lastAllocThreadIds = null;
             this.lastAllocTotalBytes = -1L;
             this.lastAllocWallNs = 0L;
@@ -630,8 +804,41 @@ public final class FrameGuard {
         return level;
     }
 
+    private double sampleGcFraction(long nowNs) {
+        long prevWall = this.lastGcWallNs;
+        if (prevWall != 0L
+                && TaskQueue.inFlightCount() == 0
+                && !isServerTickPressured()
+                && this.effective == Level.CALM
+                && (nowNs - prevWall) < 500_000_000L) {
+            return this.lastGcFraction;
+        }
+        long pauseMs = totalGcPauseMs();
+        synchronized (this.controlLock) {
+            long prevWallNs = this.lastGcWallNs;
+            double frac = 0.0D;
+            if (prevWallNs != 0L) {
+                double wallMs = (nowNs - prevWallNs) / 1_000_000.0D;
+                if (wallMs > 0.0D) {
+                    frac = Math.max(0L, pauseMs - this.lastGcPauseMs) / wallMs;
+                }
+            }
+            this.lastGcFraction = frac;
+            this.lastGcPauseMs = pauseMs;
+            this.lastGcWallNs = nowNs;
+            return frac;
+        }
+    }
+
     private void sampleWorkerAllocationRate(long nowNs) {
         if (THREAD_ALLOC_BEAN == null) {
+            return;
+        }
+        if (TaskQueue.inFlightCount() == 0) {
+            double decayed = this.allocEwmaMbPerSec * 0.85D;
+            this.allocEwmaMbPerSec = decayed < 0.1D ? 0.0D : decayed;
+            this.allocRateMbPerSec = 0.0D;
+            this.lastAllocWallNs = 0L;
             return;
         }
         long[] ids = ChunkEngine.get().workerPool().activeWorkerThreadIds();
@@ -641,7 +848,7 @@ public final class FrameGuard {
             this.lastAllocWallNs = 0L;
             return;
         }
-        if (this.lastAllocWallNs != 0L && (nowNs - this.lastAllocWallNs) < 20_000_000L) {
+        if (this.lastAllocWallNs != 0L && (nowNs - this.lastAllocWallNs) < 500_000_000L) {
             return;
         }
         long[] bytes = THREAD_ALLOC_BEAN.getThreadAllocatedBytes(ids);
@@ -669,7 +876,6 @@ public final class FrameGuard {
     private void applyControl(Level level) {
         synchronized (this.controlLock) {
             float rate = this.sendRate;
-            int workers = this.targetWorkers;
             boolean serverPressured = isServerTickPressured();
             float activeFloor = serverPressured ? MIN_SEND_RATE : this.minSendRateFloor;
 
@@ -678,7 +884,6 @@ public final class FrameGuard {
                     calmIntervals = 0;
                     mildIntervals = 0;
                     rate = Math.max(activeFloor, rate * 0.75F);
-                    workers = Math.max(minWorkers, workers - 2);
                     effective = Level.SEVERE;
                 }
                 case MILD -> {
@@ -686,9 +891,6 @@ public final class FrameGuard {
                     mildIntervals++;
                     float mildFloor = serverPressured ? Math.max(MIN_SEND_RATE, 12.0F) : activeFloor;
                     rate = Math.max(mildFloor, rate * 0.90F);
-                    if (mildIntervals % 3 == 0) {
-                        workers = Math.max(minWorkers, workers - 1);
-                    }
                     if (effective == Level.CALM) {
                         effective = Level.MILD;
                     }
@@ -698,9 +900,6 @@ public final class FrameGuard {
                     calmIntervals++;
                     if (calmIntervals >= 4) {
                         rate = Math.min(MAX_LOCAL_SEND_RATE, rate + 2.0F);
-                        if (calmIntervals % 3 == 0) {
-                            workers = Math.min(maxWorkers, workers + 1);
-                        }
                     }
                     if (calmIntervals % 4 == 0) {
                         if (effective == Level.SEVERE) {
@@ -713,17 +912,15 @@ public final class FrameGuard {
             }
 
             this.sendRate = rate;
-            if (workers != this.targetWorkers) {
-                this.targetWorkers = workers;
-            }
             maybeLog(level);
         }
     }
 
     private long totalGcPauseMs() {
+        GarbageCollectorMXBean[] beans = this.gcBeans;
         long total = 0L;
-        for (int i = 0; i < gcBeans.size(); i++) {
-            long t = gcBeans.get(i).getCollectionTime();
+        for (int i = 0; i < beans.length; i++) {
+            long t = beans[i].getCollectionTime();
             if (t > 0L) {
                 total += t;
             }

@@ -1,8 +1,9 @@
 package com.chunking.engine.io;
 
-import com.chunking.engine.mixin.accessor.StrategyAccessor;
-import com.chunking.engine.access.PalettedContainerAccess;
-import com.chunking.engine.access.PalettedDataAccess;
+import com.chunking.engine.chunk.mixin.accessor.StrategyAccessor;
+import com.chunking.engine.chunk.access.PalettedContainerAccess;
+import com.chunking.engine.chunk.access.PalettedDataAccess;
+import com.chunking.engine.base.compat.ModCompat;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import net.minecraft.core.Holder;
 import net.minecraft.nbt.CompoundTag;
@@ -18,22 +19,20 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.Configuration;
 import net.minecraft.world.level.chunk.GlobalPalette;
-import net.minecraft.world.level.chunk.HashMapPalette;
-import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.Strategy;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * Direct zero-DFU-Codec NBT encoder for {@code SerializableChunkData.write()} section
- * {@code "block_states"} and {@code "biomes"} {@link PalettedContainer}s, including
- * {@link GlobalPalette} sections with {@code >256} unique entries.
- */
+// Direct zero-DFU-Codec NBT encoder for SerializableChunkData.write() section "block_states" and
+// "biomes" PalettedContainers, including GlobalPalette sections with >256 unique entries.
 public final class SectionWriter {
     private static final class Scratch {
         int[] packBuf = new int[4096];
@@ -52,11 +51,12 @@ public final class SectionWriter {
     private static final ThreadLocal<Scratch> SCRATCH_TL = ThreadLocal.withInitial(Scratch::new);
 
     private static final Object STATE_CACHE_GROW_LOCK = new Object();
-    private static final java.lang.invoke.VarHandle STATE_CACHE_ELEM =
-            java.lang.invoke.MethodHandles.arrayElementVarHandle(CompoundTag[].class);
+    private static final VarHandle STATE_CACHE_ELEM =
+            MethodHandles.arrayElementVarHandle(CompoundTag[].class);
     private static volatile CompoundTag[] stateTagCache = new CompoundTag[initialStateCacheSize()];
     private static final int MAX_BIOME_TAG_CACHE = 8_192;
     private static final ConcurrentHashMap<Holder<Biome>, StringTag> BIOME_TAG_CACHE = new ConcurrentHashMap<>(128);
+    private static final AtomicInteger BIOME_TAG_CACHE_SIZE = new AtomicInteger();
 
     private SectionWriter() {}
 
@@ -98,13 +98,18 @@ public final class SectionWriter {
         }
         Tag encoded = BlockState.CODEC.encodeStart(NbtOps.INSTANCE, state).result().orElse(null);
         if (encoded instanceof CompoundTag ct) {
-            synchronized (STATE_CACHE_GROW_LOCK) {
-                cache = stateTagCache;
-                if (id >= cache.length) {
-                    int target = Math.max(Math.max(cache.length << 1, id + 1024), registryBlockStateCount() + 1024);
-                    cache = Arrays.copyOf(cache, target);
-                    stateTagCache = cache;
+            cache = stateTagCache;
+            if (id >= cache.length) {
+                synchronized (STATE_CACHE_GROW_LOCK) {
+                    cache = stateTagCache;
+                    if (id >= cache.length) {
+                        int target = Math.max(Math.max(cache.length << 1, id + 1024), registryBlockStateCount() + 1024);
+                        cache = Arrays.copyOf(cache, target);
+                        stateTagCache = cache;
+                    }
+                    STATE_CACHE_ELEM.setRelease(cache, id, ct);
                 }
+            } else {
                 STATE_CACHE_ELEM.setRelease(cache, id, ct);
             }
             return ct;
@@ -123,10 +128,13 @@ public final class SectionWriter {
         var keyOpt = biome.unwrapKey();
         if (keyOpt.isPresent()) {
             StringTag tag = StringTag.valueOf(keyOpt.get().identifier().toString());
-            if (BIOME_TAG_CACHE.size() >= MAX_BIOME_TAG_CACHE) {
+            if (BIOME_TAG_CACHE_SIZE.get() >= MAX_BIOME_TAG_CACHE) {
                 BIOME_TAG_CACHE.clear();
+                BIOME_TAG_CACHE_SIZE.set(0);
             }
-            BIOME_TAG_CACHE.putIfAbsent(biome, tag);
+            if (BIOME_TAG_CACHE.putIfAbsent(biome, tag) == null) {
+                BIOME_TAG_CACHE_SIZE.incrementAndGet();
+            }
             return tag;
         }
         return null;
@@ -134,6 +142,7 @@ public final class SectionWriter {
 
     public static void clearBiomeCache() {
         BIOME_TAG_CACHE.clear();
+        BIOME_TAG_CACHE_SIZE.set(0);
     }
 
     public static CompoundTag encodeBlockStates(PalettedContainer<BlockState> container) {
@@ -208,12 +217,70 @@ public final class SectionWriter {
             return out;
         }
 
-        if (!(oldPal instanceof LinearPalette || oldPal instanceof HashMapPalette || oldPal instanceof GlobalPalette)) {
+        boolean isDenseLocal = ModCompat.isDenseLocalPalette(oldPal);
+        boolean isGlobal = oldPal instanceof GlobalPalette;
+        if (!isDenseLocal && !isGlobal) {
             return null;
         }
 
         Scratch scratch = SCRATCH_TL.get();
         int entryCount = strategy.entryCount();
+        if (oldSize <= 64
+                && storage instanceof SimpleBitStorage sbs
+                && isDenseLocal) {
+            int bits = sbs.getBits();
+            if (bits > 0 && bits <= 64) {
+                long[] raw = sbs.getRaw();
+                int valuesPerLong = 64 / bits;
+                long valueMask = bits == 64 ? -1L : ((1L << bits) - 1L);
+                long fullMask = oldSize == 64 ? -1L : ((1L << oldSize) - 1L);
+                long usedMask = 0L;
+                int remaining = entryCount;
+                for (int word = 0, nWords = raw.length; word < nWords && remaining > 0; word++) {
+                    long v = raw[word];
+                    int limit = Math.min(valuesPerLong, remaining);
+                    for (int k = 0; k < limit; k++) {
+                        int oldId = (int) (v & valueMask);
+                        if (oldId < 0 || oldId >= oldSize) {
+                            return null;
+                        }
+                        usedMask |= (1L << oldId);
+                        v >>>= bits;
+                    }
+                    remaining -= limit;
+                    if (usedMask == fullMask) {
+                        break;
+                    }
+                }
+                if (usedMask == fullMask) {
+                    Configuration cfg = (useStrategyAccessor && (Object) strategy instanceof StrategyAccessor sAcc)
+                            ? sAcc.chunking$getConfigForPaletteSize(oldSize)
+                            : ReflectFallback.getConfigForPaletteSize(strategy, oldSize);
+                    if (bits == cfg.bitsInStorage()) {
+                        Tag[] entryTags = scratch.entryTags;
+                        int writtenTags = 0;
+                        for (int id = 0; id < oldSize; id++) {
+                            Tag t = encodeEntry(oldPal.valueFor(id), isBlockState);
+                            if (t == null) {
+                                Arrays.fill(entryTags, 0, writtenTags, null);
+                                return null;
+                            }
+                            entryTags[writtenTags++] = t;
+                        }
+                        ListTag paletteNbt = new ListTag();
+                        for (int i = 0; i < oldSize; i++) {
+                            paletteNbt.add(entryTags[i]);
+                            entryTags[i] = null;
+                        }
+                        CompoundTag out = new CompoundTag();
+                        out.put("palette", paletteNbt);
+                        out.putLongArray("data", raw.clone());
+                        return out;
+                    }
+                }
+            }
+        }
+
         int[] buf = scratch.packBuf;
         if (buf.length < entryCount) {
             buf = new int[entryCount];
@@ -382,7 +449,7 @@ public final class SectionWriter {
         return out;
     }
 
-    /** Packs non-spanning {@code bits}-wide values into a raw {@code long[]} matching {@link SimpleBitStorage}. */
+    // Packs non-spanning bits-wide values into a raw long[] matching SimpleBitStorage.
     private static long[] packBitsDirect(int bits, int entryCount, int[] values) {
         int valuesPerLong = 64 / bits;
         int len = (entryCount + valuesPerLong - 1) / valuesPerLong;

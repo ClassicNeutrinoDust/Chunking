@@ -1,9 +1,10 @@
 package com.chunking.engine.client;
 
 import com.chunking.engine.ChunkingMod;
+import com.chunking.engine.client.bench.ClientBenchDriver;
 import com.chunking.engine.client.config.SettingsScreen;
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.LiveStats;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.LiveStats;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -18,15 +19,14 @@ import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
-/**
- * Client entrypoint for settings UI, rebindable keybinds, and the live debug HUD.
- */
+// Client entrypoint for settings UI, rebindable keybinds, and the live debug HUD.
 public final class ChunkingClientMod implements ClientModInitializer {
     private static final KeyMapping.Category KEY_CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath("chunking", "general"));
 
     @Override
     public void onInitializeClient() {
+        ClientBenchDriver.register();
         if (Boolean.getBoolean("chunking.passive")) {
             return;
         }

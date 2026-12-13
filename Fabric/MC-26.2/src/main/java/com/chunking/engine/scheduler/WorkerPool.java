@@ -1,6 +1,6 @@
 package com.chunking.engine.scheduler;
 
-import com.chunking.engine.config.ModConfig;
+import com.chunking.engine.base.config.ModConfig;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -11,26 +11,34 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
-/**
- * ForkJoinPool for parallel worldgen workers, prioritized below the server and render threads.
- */
+// ForkJoinPool for parallel worldgen workers, prioritized below the server and render threads.
 public final class WorkerPool implements AutoCloseable {
     private static final long[] EMPTY_THREAD_IDS = new long[0];
 
     public static int workerThreadPriority(boolean clientEnvironment) {
-        // Server Tick Thread already runs at NORM_PRIORITY + 2; keeping dedicated workers at NORM_PRIORITY
-        // prevents Windows 11 Intel Thread Director from steering BELOW_NORMAL workers onto E-cores.
+        // Dedicated workers stay at NORM_PRIORITY (below Server Tick Thread at NORM_PRIORITY + 2);
+        // client workers run at NORM_PRIORITY - 1 (Win32 BELOW_NORMAL) to avoid EcoQoS TTSP stalls.
         return clientEnvironment
-                ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2)
+                ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)
                 : Thread.NORM_PRIORITY;
     }
 
     private static final class ChunkingForkJoinWorkerThread extends ForkJoinWorkerThread {
         final WorkerPool owner;
+        final int slotIndex;
+        final int poolParallelism;
 
-        ChunkingForkJoinWorkerThread(ForkJoinPool pool, WorkerPool owner, int index) {
+        ChunkingForkJoinWorkerThread(
+                ForkJoinPool pool,
+                WorkerPool owner,
+                int index,
+                int slotIndex,
+                int poolParallelism
+        ) {
             super(pool);
             this.owner = owner;
+            this.slotIndex = slotIndex;
+            this.poolParallelism = poolParallelism;
             setName("Chunking-Worker-" + index);
             setPriority(workerThreadPriority(ModConfig.isClientEnvironment()));
             setDaemon(true);
@@ -40,15 +48,36 @@ public final class WorkerPool implements AutoCloseable {
         protected void onStart() {
             super.onStart();
             owner.registerWorkerThread(threadId());
-            if (!ModConfig.isClientEnvironment()) {
-                com.chunking.engine.core.ThreadHints.preferHighPerformanceCurrentThread();
-            }
+            com.chunking.engine.base.core.ThreadHints.applyWorkerCoreAffinity(this.slotIndex, this.poolParallelism);
         }
 
         @Override
         protected void onTermination(Throwable exception) {
             owner.unregisterWorkerThread(threadId());
             super.onTermination(exception);
+        }
+    }
+
+    // Gates submittedTasks/completedTasks LongAdder accounting and task wrapping. Defaults to false so hot
+    // dispatches submit raw Runnables with zero wrapper allocation.
+    public static volatile boolean TRACK_STATS = false;
+
+    private static final class TrackedTask implements Runnable {
+        private final Runnable command;
+        private final LongAdder completed;
+
+        TrackedTask(Runnable command, LongAdder completed) {
+            this.command = command;
+            this.completed = completed;
+        }
+
+        @Override
+        public void run() {
+            try {
+                this.command.run();
+            } finally {
+                this.completed.increment();
+            }
         }
     }
 
@@ -63,37 +92,32 @@ public final class WorkerPool implements AutoCloseable {
     private volatile long[] activeWorkerThreadIdsSnapshot = EMPTY_THREAD_IDS;
 
     private final Executor cachedExecutor = command -> {
+        boolean track = TRACK_STATS;
+        Runnable task = command;
+        if (track) {
+            this.submittedTasks.increment();
+            task = new TrackedTask(command, this.completedTasks);
+        }
         ForkJoinPool targetPool = this.pool;
+        if (!this.closed.get() && (targetPool == null || targetPool.isShutdown())) {
+            targetPool = this.pool;
+        }
         if (this.closed.get() || targetPool == null || targetPool.isShutdown()) {
-            command.run();
+            task.run();
             return;
         }
-        this.submittedTasks.increment();
         try {
-            targetPool.execute(() -> {
-                try {
-                    command.run();
-                } finally {
-                    this.completedTasks.increment();
-                }
-            });
+            targetPool.execute(task);
         } catch (java.util.concurrent.RejectedExecutionException rejected) {
             ForkJoinPool retryPool = this.pool;
             if (!this.closed.get() && retryPool != null && retryPool != targetPool && !retryPool.isShutdown()) {
                 try {
-                    retryPool.execute(() -> {
-                        try {
-                            command.run();
-                        } finally {
-                            this.completedTasks.increment();
-                        }
-                    });
+                    retryPool.execute(task);
                     return;
                 } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 }
             }
-            command.run();
-            this.completedTasks.increment();
+            task.run();
         }
     };
 
@@ -118,8 +142,12 @@ public final class WorkerPool implements AutoCloseable {
 
     private ForkJoinPool createPool(int targetWorkers) {
         int threads = Math.max(1, Math.min(256, targetWorkers));
-        ForkJoinPool.ForkJoinWorkerThreadFactory factory =
-                fjp -> new ChunkingForkJoinWorkerThread(fjp, this, this.threadIds.getAndIncrement());
+        AtomicInteger poolSlotCounter = new AtomicInteger(0);
+        ForkJoinPool.ForkJoinWorkerThreadFactory factory = fjp -> {
+            int slotIndex = Math.floorMod(poolSlotCounter.getAndIncrement(), threads);
+            return new ChunkingForkJoinWorkerThread(
+                    fjp, this, this.threadIds.getAndIncrement(), slotIndex, threads);
+        };
         return new ForkJoinPool(threads, factory, null, true);
     }
 
@@ -143,11 +171,9 @@ public final class WorkerPool implements AutoCloseable {
         return this.cachedExecutor;
     }
 
-    /**
-     * When already inside a stage task dispatched onto a ChunkingForkJoinWorkerThread, executes
-     * createBiomes / fillFromNoise directly on that worker thread without allocating a second async task
-     * or holding extra NoiseChunks in flight.
-     */
+    // When already inside a stage task dispatched onto a ChunkingForkJoinWorkerThread, executes
+    // createBiomes / fillFromNoise directly on that worker thread without allocating a second async task
+    // or holding extra NoiseChunks in flight.
     public Executor inlineIfWorkerExecutor() {
         return this.cachedInlineExecutor;
     }
@@ -158,7 +184,7 @@ public final class WorkerPool implements AutoCloseable {
     public long completed() { return completedTasks.sum(); }
     public long queueDepth() { return pool.getQueuedSubmissionCount() + pool.getQueuedTaskCount(); }
 
-    /** Cached snapshot of currently live worker thread IDs (rebuilt only on thread start/exit). */
+    // Cached snapshot of currently live worker thread IDs (rebuilt only on thread start/exit).
     public long[] activeWorkerThreadIds() {
         return this.activeWorkerThreadIdsSnapshot;
     }

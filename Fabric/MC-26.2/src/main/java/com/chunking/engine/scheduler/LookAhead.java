@@ -1,10 +1,8 @@
 package com.chunking.engine.scheduler;
 
-/**
- * Computes smooth radial + camera-biased distance scores for chunk generation and packet dispatch.
- * Guarantees the inner 5x5 circle around the player loads first, smoothly leads ahead of the camera
- * during both fast flight and stationary horizon loading, and never drops rear or side chunks.
- */
+// Computes smooth radial + camera-biased distance scores for chunk generation and packet dispatch.
+// Guarantees the inner 5x5 circle around the player loads first, smoothly leads ahead of the camera
+// during both fast flight and stationary horizon loading, and never drops rear or side chunks.
 public final class LookAhead {
     public static final double HIGH_SPEED_THRESHOLD = 0.22D; // blocks/tick (~4.4 blocks/sec)
     private static final double HIGH_SPEED_THRESHOLD_SQ = HIGH_SPEED_THRESHOLD * HIGH_SPEED_THRESHOLD;

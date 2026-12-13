@@ -1,8 +1,8 @@
 package com.chunking.engine.io;
 
-import com.chunking.engine.mixin.accessor.PalettedContainerInvoker;
-import com.chunking.engine.mixin.accessor.StrategyAccessor;
-import com.chunking.engine.access.PalettedContainerAccess;
+import com.chunking.engine.chunk.mixin.accessor.PalettedContainerInvoker;
+import com.chunking.engine.chunk.mixin.accessor.StrategyAccessor;
+import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -32,21 +32,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * Direct zero-DFU-Codec NBT decoder for {@code SerializableChunkData.parse()} section
- * {@code "block_states"} and {@code "biomes"} {@link PalettedContainer}s.
- *
- * <p>Scales blockstate cache bounds dynamically from {@link Block#BLOCK_STATE_REGISTRY} and
- * handles repacked {@code GlobalPalette} sections without falling back to DFU {@code Codec.parse}.
- */
+// Direct zero-DFU-Codec NBT decoder for SerializableChunkData.parse() section "block_states" and
+// "biomes" PalettedContainers. Scales blockstate cache bounds dynamically from
+// Block.BLOCK_STATE_REGISTRY and handles repacked GlobalPalette sections without falling back to DFU
+// Codec.parse.
 public final class SectionReader {
     private static final int MIN_SIMPLE_CACHE = 16_384;
     private static final int MIN_PROPS_CACHE = 32_768;
     private static final int MAX_SOFT_CACHE = 262_144;
     private static final boolean MIXIN_ACTIVE = PalettedContainerAccess.class.isAssignableFrom(PalettedContainer.class);
     private static final ConcurrentHashMap<String, BlockState> SIMPLE_BLOCK_CACHE = new ConcurrentHashMap<>(1024);
+    private static final AtomicInteger SIMPLE_BLOCK_CACHE_SIZE = new AtomicInteger();
     private static final ConcurrentHashMap<CompoundTag, BlockState> PROPS_BLOCK_CACHE = new ConcurrentHashMap<>(2048);
+    private static final AtomicInteger PROPS_BLOCK_CACHE_SIZE = new AtomicInteger();
     private static final ThreadLocal<ArrayList<Object>> PALETTE_SCRATCH_TL =
             ThreadLocal.withInitial(() -> new ArrayList<>(32));
     private static final ThreadLocal<int[]> REPACK_SCRATCH_TL = ThreadLocal.withInitial(() -> new int[4096]);
@@ -104,8 +104,8 @@ public final class SectionReader {
                 return null;
             }
             BlockState def = block.defaultBlockState();
-            if (SIMPLE_BLOCK_CACHE.size() < simpleCacheLimit()) {
-                SIMPLE_BLOCK_CACHE.putIfAbsent(name, def);
+            if (SIMPLE_BLOCK_CACHE_SIZE.get() < simpleCacheLimit() && SIMPLE_BLOCK_CACHE.putIfAbsent(name, def) == null) {
+                SIMPLE_BLOCK_CACHE_SIZE.incrementAndGet();
             }
             return def;
         }
@@ -114,8 +114,9 @@ public final class SectionReader {
             return cached;
         }
         BlockState parsed = BlockState.CODEC.parse(NbtOps.INSTANCE, entry).result().orElse(null);
-        if (parsed != null && PROPS_BLOCK_CACHE.size() < propsCacheLimit()) {
-            PROPS_BLOCK_CACHE.putIfAbsent(entry.copy(), parsed);
+        if (parsed != null && PROPS_BLOCK_CACHE_SIZE.get() < propsCacheLimit()
+                && PROPS_BLOCK_CACHE.putIfAbsent(entry.copy(), parsed) == null) {
+            PROPS_BLOCK_CACHE_SIZE.incrementAndGet();
         }
         return parsed;
     }

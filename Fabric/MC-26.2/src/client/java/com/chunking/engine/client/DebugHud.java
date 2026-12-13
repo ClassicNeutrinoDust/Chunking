@@ -1,19 +1,20 @@
 package com.chunking.engine.client;
 
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
-import com.chunking.engine.core.LiveStats;
-import com.chunking.engine.core.StageTimer;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
+import com.chunking.engine.base.core.LiveStats;
+import com.chunking.engine.base.core.StageTimer;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.network.chat.Style;
+import net.minecraft.util.FormattedCharSequence;
 
-/**
- * Live in-game benchmark HUD (toggled with F7, moving-benchmark reset with F9).
- * Displays FPS, 1% low, 0.1% low, MSPT, live CPS across client loads / server sends / features / noise / surface / biomes,
- * and moving-only average + peak CPS using a reusable {@link StringBuilder} for near-zero render-thread allocation.
- */
+// Live in-game benchmark HUD (toggled with F7, moving-benchmark reset with F9). Displays FPS, 1% low,
+// 0.1% low, MSPT, live CPS across client loads / server sends / features / noise / surface / biomes,
+// and moving-only average + peak CPS using a reusable StringBuilder for near-zero render-thread
+// allocation.
 public final class DebugHud {
     private static final long HUD_FORMAT_INTERVAL_NS = 250_000_000L;
     private static final StringBuilder SB = new StringBuilder(160);
@@ -21,7 +22,13 @@ public final class DebugHud {
     private static net.minecraft.client.KeyMapping toggleKeyMapping;
     private static net.minecraft.client.KeyMapping resetKeyMapping;
     private static long lastHudFormatNs = 0L;
-    private static String l1 = "", l2 = "", l3 = "", l4 = "", l5 = "", l6 = "", l7 = "";
+    private static FormattedCharSequence f1 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f2 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f3 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f4 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f5 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f6 = FormattedCharSequence.EMPTY;
+    private static FormattedCharSequence f7 = FormattedCharSequence.EMPTY;
     private static int cachedMaxW = 0;
     private static boolean lastHighMspt = false;
 
@@ -77,7 +84,7 @@ public final class DebugHud {
             sb.append("Chunking Live Bench [").append(s.workers).append("W | ")
                     .append(s.govLevel).append("]  (").append(hideKey).append(": Hide  ")
                     .append(resetKey).append(": Reset)");
-            l1 = sb.toString();
+            String l1 = sb.toString();
 
             sb.setLength(0);
             sb.append("FPS: ");
@@ -91,7 +98,7 @@ public final class DebugHud {
             sb.append("  (p99: ");
             appendFixed1(sb, s.frameP99Ms);
             sb.append("ms)");
-            l2 = sb.toString();
+            String l2 = sb.toString();
 
             sb.setLength(0);
             sb.append("MSPT: ");
@@ -101,7 +108,7 @@ public final class DebugHud {
             sb.append(") | Speed: ");
             appendFixed1(sb, s.speedBlocksPerSec);
             sb.append(" blk/s ").append(s.isMoving ? "[MOVING]" : "[IDLE]");
-            l3 = sb.toString();
+            String l3 = sb.toString();
 
             sb.setLength(0);
             sb.append("Live CPS -> Load: ");
@@ -113,7 +120,7 @@ public final class DebugHud {
             sb.append("/s | Noise: ");
             appendRoundedInt(sb, s.noiseCps);
             sb.append("/s");
-            l4 = sb.toString();
+            String l4 = sb.toString();
 
             sb.setLength(0);
             sb.append("Stage CPS -> Surf: ");
@@ -123,7 +130,7 @@ public final class DebugHud {
             sb.append("/s | Struct: ");
             appendRoundedInt(sb, s.structureCps);
             sb.append("/s");
-            l5 = sb.toString();
+            String l5 = sb.toString();
 
             sb.setLength(0);
             sb.append("Moving CPS -> Load Avg: ");
@@ -135,7 +142,7 @@ public final class DebugHud {
             sb.append(" (Peak ");
             appendRoundedInt(sb, s.movingPeakNoiseCps);
             sb.append(')');
-            l6 = sb.toString();
+            String l6 = sb.toString();
 
             sb.setLength(0);
             sb.append("Stage ms -> Bio: ");
@@ -149,7 +156,15 @@ public final class DebugHud {
             sb.append(" | Active: ").append(s.activeUpstream).append('U')
                     .append('+').append(s.activeFeatures).append("F (Q:")
                     .append(s.pendingFeatures + s.poolQueueDepth).append(')');
-            l7 = sb.toString();
+            String l7 = sb.toString();
+
+            f1 = FormattedCharSequence.forward(l1, Style.EMPTY);
+            f2 = FormattedCharSequence.forward(l2, Style.EMPTY);
+            f3 = FormattedCharSequence.forward(l3, Style.EMPTY);
+            f4 = FormattedCharSequence.forward(l4, Style.EMPTY);
+            f5 = FormattedCharSequence.forward(l5, Style.EMPTY);
+            f6 = FormattedCharSequence.forward(l6, Style.EMPTY);
+            f7 = FormattedCharSequence.forward(l7, Style.EMPTY);
 
             cachedMaxW = Math.max(font.width(l1),
                     Math.max(font.width(l2),
@@ -171,13 +186,13 @@ public final class DebugHud {
 
         int tx = x + pad;
         int ty = y + pad;
-        graphics.text(font, l1, tx, ty, 0xFF38BDF8, true);
-        graphics.text(font, l2, tx, ty + lineH, 0xFF4ADE80, true);
-        graphics.text(font, l3, tx, ty + lineH * 2, lastHighMspt ? 0xFFFACC15 : 0xFFE2E8F0, true);
-        graphics.text(font, l4, tx, ty + lineH * 3, 0xFFFDE047, true);
-        graphics.text(font, l5, tx, ty + lineH * 4, 0xFFCBD5E1, true);
-        graphics.text(font, l6, tx, ty + lineH * 5, 0xFF7DD3FC, true);
-        graphics.text(font, l7, tx, ty + lineH * 6, 0xFF94A3B8, true);
+        graphics.text(font, f1, tx, ty, 0xFF38BDF8, true);
+        graphics.text(font, f2, tx, ty + lineH, 0xFF4ADE80, true);
+        graphics.text(font, f3, tx, ty + lineH * 2, lastHighMspt ? 0xFFFACC15 : 0xFFE2E8F0, true);
+        graphics.text(font, f4, tx, ty + lineH * 3, 0xFFFDE047, true);
+        graphics.text(font, f5, tx, ty + lineH * 4, 0xFFCBD5E1, true);
+        graphics.text(font, f6, tx, ty + lineH * 5, 0xFF7DD3FC, true);
+        graphics.text(font, f7, tx, ty + lineH * 6, 0xFF94A3B8, true);
     }
 
     private static void appendRoundedInt(StringBuilder sb, double value) {

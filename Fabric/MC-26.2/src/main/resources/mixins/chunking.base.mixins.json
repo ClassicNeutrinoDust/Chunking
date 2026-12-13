@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "com.chunking.engine.base.mixin",
+  "plugin": "com.chunking.engine.base.MixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "IdentifierMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

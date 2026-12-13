@@ -3,9 +3,9 @@ package com.chunking.engine.client.config;
 import com.chunking.engine.ChunkingMod;
 import com.chunking.engine.client.ClientRuntime;
 import com.chunking.engine.client.DebugHud;
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
-import com.chunking.engine.mixin.MixinPlugin;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
+import com.chunking.engine.base.MixinPlugin;
 import com.chunking.engine.scheduler.FrameGuard;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -13,10 +13,8 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/**
- * Entry point for Chunking's settings screen. Uses Cloth Config when installed and falls back
- * cleanly to a built-in vanilla screen when Cloth Config is absent.
- */
+// Entry point for Chunking's settings screen. Uses Cloth Config when installed and falls back cleanly
+// to a built-in vanilla screen when Cloth Config is absent.
 public final class SettingsScreen extends Screen {
     private static final int[] RENDER_DISTANCE_STEPS = {0, 32, 40, 48, 56, 64};
 

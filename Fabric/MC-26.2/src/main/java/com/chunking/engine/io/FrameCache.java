@@ -1,16 +1,15 @@
 package com.chunking.engine.io;
 
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.scheduler.FrameGuard;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 
-/**
- * Bounded LRU cache of pre-encoded deflate region frames ({@code [4B len][1B version=2][zlib]}).
- * Each entry is a compact ~4-6 KB {@code byte[]} with zero GC reference graph traversal cost,
- * enabling 16,384 cached perimeter chunk frames in ~75 MB on dedicated servers while dynamically
- * capping retention on active 4 GB client heaps to prevent Old Gen pressure.
- *
- * <p>Supports both thread-safe (default) and unsynchronized shard-local modes so single-thread
- * shard-owned instances skip redundant monitor acquisition.
- */
+// Bounded LRU cache of pre-encoded deflate region frames ([4B len][1B version=2][zlib]). Each entry is
+// a compact ~4-6 KB byte[] with zero GC reference graph traversal cost, enabling 16,384 cached
+// perimeter chunk frames in ~75 MB on dedicated servers while dynamically capping retention on active
+// 4 GB client heaps to prevent Old Gen pressure. Supports both thread-safe (default) and
+// unsynchronized shard-local modes so single-thread shard-owned instances skip redundant monitor
+// acquisition.
 public final class FrameCache {
     private static final int CLIENT_MAX_ENTRIES_CAP = 2048;
 
@@ -38,8 +37,8 @@ public final class FrameCache {
     }
 
     private int currentCap() {
-        if ((++this.clientCheckCounter & 63) == 0) {
-            boolean clientActive = com.chunking.engine.scheduler.FrameGuard.get().hasActiveClientFrames();
+        if (ModConfig.isClientEnvironment() && (++this.clientCheckCounter & 63) == 0) {
+            boolean clientActive = FrameGuard.get().hasActiveClientFrames();
             this.effectiveMaxEntries = clientActive
                     ? Math.min(this.maxEntries, CLIENT_MAX_ENTRIES_CAP)
                     : this.maxEntries;

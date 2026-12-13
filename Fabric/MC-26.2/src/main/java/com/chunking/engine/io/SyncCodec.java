@@ -7,7 +7,7 @@ import com.mojang.serialization.DynamicOps;
 
 import java.util.concurrent.locks.ReentrantLock;
 
-/** Serializes decode/encode calls on shared non-thread-safe codecs. */
+// Serializes decode/encode calls on shared non-thread-safe codecs.
 public final class SyncCodec<A> implements Codec<A> {
     private final ReentrantLock lock = new ReentrantLock(false);
     private final Codec<A> delegate;

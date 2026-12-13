@@ -1,7 +1,7 @@
 package com.chunking.engine.scheduler;
 
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -13,14 +13,68 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-/**
- * 64-Bucket lock-free priority scheduler for parallel worldgen stages with
- * full-bucket dynamic position/velocity/camera-frustum re-bucketing, stage-completion bias,
- * and coordinated worker-slot sharing with {@link AreaLock} for 2-8+ workers.
- */
+// 64-Bucket lock-free priority scheduler for parallel worldgen stages with full-bucket dynamic
+// position/velocity/camera-frustum re-bucketing, stage-completion bias, and coordinated worker-slot
+// sharing with AreaLock for 2-8+ workers.
 public final class TaskQueue {
     private static final int BUCKET_COUNT = 64;
     private static final ThreadLocal<CompletableFuture<?>> CAPTURED_STAGE_FUTURE = new ThreadLocal<>();
+
+    private static final class PaddedAtomicLong extends AtomicLong {
+        @SuppressWarnings("unused")
+        private long p1, p2, p3, p4, p5, p6, p7;
+
+        PaddedAtomicLong(long initial) {
+            super(initial);
+        }
+    }
+
+    private static final class PaddedAtomicInteger extends AtomicInteger {
+        @SuppressWarnings("unused")
+        private long p1, p2, p3, p4, p5, p6, p7;
+    }
+
+    private static final class PaddedAtomicBoolean extends AtomicBoolean {
+        @SuppressWarnings("unused")
+        private long p1, p2, p3, p4, p5, p6, p7;
+
+        PaddedAtomicBoolean(boolean initial) {
+            super(initial);
+        }
+    }
+
+    private static final class HeadlessTask<T> implements Runnable {
+        final Supplier<T> work;
+        final CompletableFuture<T> future;
+        final Executor pool;
+
+        HeadlessTask(Supplier<T> work, CompletableFuture<T> future, Executor pool) {
+            this.work = work;
+            this.future = future;
+            this.pool = pool;
+        }
+
+        @Override
+        public void run() {
+            T result = null;
+            Throwable error = null;
+            try {
+                result = this.work.get();
+            } catch (Throwable t) {
+                error = t;
+            } finally {
+                IN_FLIGHT.decrementAndGet();
+            }
+            if (error != null) {
+                this.future.completeExceptionally(error);
+            } else {
+                this.future.complete(result);
+            }
+            if (NON_EMPTY_MASK.get() != 0L && this.pool != null) {
+                pump(this.pool);
+            }
+        }
+    }
 
     private static final class PrioritizedTask<T> implements Runnable {
         final int chunkX;
@@ -42,16 +96,22 @@ public final class TaskQueue {
         public void run() {
             Executor exec = this.pool;
             this.pool = null;
+            T result = null;
+            Throwable error = null;
             try {
-                T result = this.work.get();
-                this.future.complete(result);
+                result = this.work.get();
             } catch (Throwable t) {
-                this.future.completeExceptionally(t);
+                error = t;
             } finally {
                 IN_FLIGHT.decrementAndGet();
-                if (exec != null) {
-                    pump(exec);
-                }
+            }
+            if (error != null) {
+                this.future.completeExceptionally(error);
+            } else {
+                this.future.complete(result);
+            }
+            if (exec != null) {
+                pump(exec);
             }
         }
     }
@@ -59,11 +119,11 @@ public final class TaskQueue {
     @SuppressWarnings("unchecked")
     private static final ConcurrentLinkedQueue<PrioritizedTask<?>>[] BUCKETS =
             new ConcurrentLinkedQueue[BUCKET_COUNT];
-    private static final AtomicLong NON_EMPTY_MASK = new AtomicLong(0L);
-    private static final AtomicInteger IN_FLIGHT = new AtomicInteger();
-    private static final AtomicInteger QUEUED_COUNT = new AtomicInteger();
-    private static final AtomicInteger PUMP_WIP = new AtomicInteger();
-    private static final AtomicBoolean REBALANCING = new AtomicBoolean(false);
+    private static final AtomicLong NON_EMPTY_MASK = new PaddedAtomicLong(0L);
+    private static final AtomicInteger IN_FLIGHT = new PaddedAtomicInteger();
+    private static final AtomicInteger QUEUED_COUNT = new PaddedAtomicInteger();
+    private static final AtomicInteger PUMP_WIP = new PaddedAtomicInteger();
+    private static final AtomicBoolean REBALANCING = new PaddedAtomicBoolean(false);
 
     // Single-owner scratch buffers guarded exclusively by REBALANCING CAS
     private static final ArrayList<PrioritizedTask<?>> REBALANCE_STAY = new ArrayList<>(64);
@@ -118,16 +178,13 @@ public final class TaskQueue {
         if (workers <= 1) {
             return 0;
         }
-        if (workers <= 4) {
+        if (workers <= 7) {
             return 1;
         }
-        if (workers <= 8) {
+        if (workers <= 16) {
             return 2;
         }
-        if (workers <= 14) {
-            return 3;
-        }
-        return Math.max(4, workers / 4);
+        return Math.max(2, workers / 8);
     }
 
     private static void setBucketBit(int idx) {
@@ -153,20 +210,19 @@ public final class TaskQueue {
     }
 
     private static void decrementQueuedCount() {
-        while (true) {
-            int cur = QUEUED_COUNT.get();
-            if (cur <= 0) {
-                return;
-            }
-            if (QUEUED_COUNT.compareAndSet(cur, cur - 1)) {
-                return;
-            }
-        }
+        QUEUED_COUNT.getAndDecrement();
     }
 
     public static int computeBucket(int chunkX, int chunkZ, int statusRank) {
-        MoveTracker.PlayerMotion[] motions =
-                ChunkEngine.get().velocityTracker().getAnyActiveMotions();
+        return computeBucket(chunkX, chunkZ, statusRank, ChunkEngine.get().velocityTracker().getAnyActiveMotions());
+    }
+
+    private static int computeBucket(
+            int chunkX,
+            int chunkZ,
+            int statusRank,
+            MoveTracker.PlayerMotion[] motions
+    ) {
         double bestEff = 63.0D;
         if (motions == null || motions.length == 0) {
             int ax = spawnAnchorX;
@@ -201,7 +257,7 @@ public final class TaskQueue {
         return Math.max(0, Math.min(BUCKET_COUNT - 1, bucket));
     }
 
-    /** Re-evaluates queued tasks off the server thread with a 400 ms / 2-chunk debounce. */
+    // Re-evaluates queued tasks off the server thread with a 400 ms / 2-chunk debounce.
     public static void onPlayerMotionsUpdated(MoveTracker.PlayerMotion[] motions) {
         if (motions == null || motions.length == 0 || NON_EMPTY_MASK.get() == 0L || QUEUED_COUNT.get() < 8) {
             return;
@@ -345,36 +401,45 @@ public final class TaskQueue {
             Supplier<T> work,
             Executor pool
     ) {
+        MoveTracker.PlayerMotion[] motions =
+                ChunkEngine.get().velocityTracker().getAnyActiveMotions();
+        boolean headless = (motions == null || motions.length == 0);
+
         if (NON_EMPTY_MASK.get() == 0L) {
             int cap = effectiveUpstreamCap();
-            int cur = IN_FLIGHT.get();
-            if (cur < cap && IN_FLIGHT.compareAndSet(cur, cur + 1)) {
-                CompletableFuture<T> future = new CompletableFuture<>();
-                try {
-                    pool.execute(() -> {
-                        try {
-                            T result = work.get();
-                            future.complete(result);
-                        } catch (Throwable t) {
-                            future.completeExceptionally(t);
-                        } finally {
-                            IN_FLIGHT.decrementAndGet();
-                            pump(pool);
-                        }
-                    });
-                } catch (Throwable submitError) {
-                    IN_FLIGHT.decrementAndGet();
-                    future.completeExceptionally(submitError);
+            if (headless) {
+                if (IN_FLIGHT.incrementAndGet() <= cap) {
+                    return dispatchHeadless(work, pool);
                 }
-                return future;
+                IN_FLIGHT.decrementAndGet();
+            } else {
+                int cur = IN_FLIGHT.get();
+                if (cur < cap && IN_FLIGHT.compareAndSet(cur, cur + 1)) {
+                    return dispatchHeadless(work, pool);
+                }
             }
         }
-        int bucket = computeBucket(chunkX, chunkZ, statusRank);
+
+        // Headless fallback bypasses computeBucket and spawnAnchorX/Z churn while keeping stage-completion bias.
+        int bucket = headless
+                ? Math.max(0, Math.min(BUCKET_COUNT - 1, 7 - statusRank))
+                : computeBucket(chunkX, chunkZ, statusRank, motions);
         CompletableFuture<T> future = new CompletableFuture<>();
         QUEUED_COUNT.incrementAndGet();
         BUCKETS[bucket].offer(new PrioritizedTask<>(chunkX, chunkZ, statusRank, work, future));
         setBucketBit(bucket);
         pump(pool);
+        return future;
+    }
+
+    private static <T> CompletableFuture<T> dispatchHeadless(Supplier<T> work, Executor pool) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        try {
+            pool.execute(new HeadlessTask<>(work, future, pool));
+        } catch (Throwable submitError) {
+            IN_FLIGHT.decrementAndGet();
+            future.completeExceptionally(submitError);
+        }
         return future;
     }
 
@@ -407,6 +472,10 @@ public final class TaskQueue {
             return govCap;
         }
         int reserved = Math.max(1, reservedUpstreamWorkers(workers));
+        if (!gov.hasActiveClientFrames() && !TickBudget.hasOnlinePlayers()) {
+            int headroom = Math.max(4, workers / 2);
+            return Math.max(reserved, workers - activeFeatures + headroom);
+        }
         int cap = Math.max(reserved, workers - activeFeatures + reserved);
         return gov.level() == FrameGuard.Level.SEVERE ? Math.min(govCap, cap) : cap;
     }

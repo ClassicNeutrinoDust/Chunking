@@ -22,7 +22,14 @@
     ]
   },
   "mixins": [
-    "chunking.mixins.json"
+    "mixins/chunking.base.mixins.json",
+    "mixins/chunking.scheduler.mixins.json",
+    "mixins/chunking.io.mixins.json",
+    "mixins/chunking.lighting.mixins.json",
+    "mixins/chunking.noise.mixins.json",
+    "mixins/chunking.worldgen.mixins.json",
+    "mixins/chunking.chunk.mixins.json",
+    "mixins/chunking.client.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=0.19.5",

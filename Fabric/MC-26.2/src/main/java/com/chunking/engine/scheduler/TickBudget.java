@@ -1,13 +1,14 @@
 package com.chunking.engine.scheduler;
 
+import com.chunking.engine.base.config.ModConfig;
 import net.minecraft.server.MinecraftServer;
 
-/**
- * Pure, unit-testable tick-time budgeting utilities used by {@code PlayerChunkSenderMixin}
- * and {@code ServerChunkCacheMixin}. Paces local chunk streaming up to 36 chunks/tick
- * (720 chunks/sec continuous stream) while preventing client render-thread packet bursts and
- * protecting 20.0 TPS when players are online under heavy chunk generation.
- */
+import java.util.Arrays;
+
+// Pure, unit-testable tick-time budgeting utilities used by PlayerChunkSenderMixin and
+// ServerChunkCacheMixin. Paces local chunk streaming up to 36 chunks/tick (720 chunks/sec continuous
+// stream) while preventing client render-thread packet bursts and protecting 20.0 TPS when players are
+// online under heavy chunk generation.
 public final class TickBudget {
     public static final float MAX_LOCAL_CHUNKS_PER_TICK = 64.0F;
     public static final float MAX_REMOTE_CHUNKS_PER_TICK = 48.0F;
@@ -16,6 +17,7 @@ public final class TickBudget {
 
     private static volatile double lastInstantTickMs = 5.0D;
     private static final int MSPT_WINDOW = 20;
+    private static final Object RING_LOCK = new Object();
     private static final double[] TICK_MS_RING = new double[MSPT_WINDOW];
     private static int tickRingIdx = 0;
     private static int tickRingCount = 0;
@@ -49,8 +51,11 @@ public final class TickBudget {
 
     public static void resetSession() {
         lastInstantTickMs = 5.0D;
-        tickRingIdx = 0;
-        tickRingCount = 0;
+        synchronized (RING_LOCK) {
+            Arrays.fill(TICK_MS_RING, 0.0D);
+            tickRingIdx = 0;
+            tickRingCount = 0;
+        }
         smoothedTickMs = 5.0D;
         recentPeakTickMs = 5.0D;
         lastAccumTickCount = -1;
@@ -74,21 +79,25 @@ public final class TickBudget {
         }
         lastFullTickCount = tickCount;
         lastInstantTickMs = fullMs;
-        TICK_MS_RING[tickRingIdx] = fullMs;
-        tickRingIdx = (tickRingIdx + 1) % MSPT_WINDOW;
-        if (tickRingCount < MSPT_WINDOW) {
-            tickRingCount++;
-        }
-        double sum = 0.0D;
+        double avg;
         double max = 0.0D;
-        for (int i = 0; i < tickRingCount; i++) {
-            double v = TICK_MS_RING[i];
-            sum += v;
-            if (v > max) {
-                max = v;
+        synchronized (RING_LOCK) {
+            TICK_MS_RING[tickRingIdx] = fullMs;
+            tickRingIdx = (tickRingIdx + 1) % MSPT_WINDOW;
+            if (tickRingCount < MSPT_WINDOW) {
+                tickRingCount++;
             }
+            double sum = 0.0D;
+            for (int i = 0; i < tickRingCount; i++) {
+                double v = TICK_MS_RING[i];
+                sum += v;
+                if (v > max) {
+                    max = v;
+                }
+            }
+            avg = sum / tickRingCount;
         }
-        smoothedTickMs = sum / tickRingCount;
+        smoothedTickMs = avg;
         recentPeakTickMs = max;
     }
 
@@ -112,7 +121,9 @@ public final class TickBudget {
         onlinePlayerCount = Math.max(0, count);
     }
 
-    /** Accumulates player count across dimensions within the same server tick without flickering to 0 mid-tick. */
+    // Accumulates player count across dimensions within the same server tick without flickering to 0
+    // mid-tick.
+    @Deprecated
     public static void recordDimensionPlayers(int tickCount, int dimensionPlayers) {
         int clamped = Math.max(0, dimensionPlayers);
         if (tickCount != lastPlayerTickCount) {
@@ -164,12 +175,9 @@ public final class TickBudget {
         return Math.max(avgMs, lastInstantTickMs);
     }
 
-    /**
-     * Computes the per-tick main-thread {@code pollTask()} drain time budget (in nanoseconds)
-     * when players are online or client frames are active. Returns {@link Long#MAX_VALUE} when
-     * no players are online or when MSPT is healthy (&lt; 25 ms and unpressured) so dedicated-server
-     * Chunky pregeneration is never throttled.
-     */
+    // Computes the per-tick main-thread pollTask() drain time budget (in nanoseconds) when players are
+    // online or client frames are active. Returns Long.MAX_VALUE when no players are online or when MSPT
+    // is healthy (< 25 ms and unpressured) so dedicated-server Chunky pregeneration is never throttled.
     public static long computePollDrainBudgetNs(
             boolean playersOrClientActive,
             double effectiveTickMs,
@@ -178,6 +186,15 @@ public final class TickBudget {
     ) {
         if (!playersOrClientActive) {
             return Long.MAX_VALUE;
+        }
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && FrameGuard.get().hasActiveClientFrames()) {
+            if (effectiveTickMs >= 35.0D) {
+                return 2_000_000L;
+            }
+            if (effectiveTickMs >= 24.0D || serverPressured) {
+                return 4_000_000L;
+            }
+            return 8_000_000L;
         }
         // Only throttle server main-thread pollTask() drain when ACTUAL server MSPT is high;
         // never let client render-frame jitter starve integrated-server chunk promotion!

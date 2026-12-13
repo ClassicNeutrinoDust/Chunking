@@ -3,9 +3,9 @@ package com.chunking.engine.client.config;
 import com.chunking.engine.ChunkingMod;
 import com.chunking.engine.client.ClientRuntime;
 import com.chunking.engine.client.DebugHud;
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
-import com.chunking.engine.mixin.MixinPlugin;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
+import com.chunking.engine.base.MixinPlugin;
 import com.chunking.engine.scheduler.FrameGuard;
 import me.shedaniel.clothconfig2.api.ConfigBuilder;
 import me.shedaniel.clothconfig2.api.ConfigCategory;
@@ -13,10 +13,8 @@ import me.shedaniel.clothconfig2.api.ConfigEntryBuilder;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/**
- * Cloth Config GUI kept in its own class so {@link SettingsScreen} never loads Cloth Config
- * bytecode when the optional dependency is absent.
- */
+// Cloth Config GUI kept in its own class so SettingsScreen never loads Cloth Config bytecode when the
+// optional dependency is absent.
 final class ClothSettingsScreen {
     private ClothSettingsScreen() {}
 

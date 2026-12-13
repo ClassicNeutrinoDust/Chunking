@@ -1,32 +1,28 @@
 package com.chunking.engine.io;
 
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.scheduler.FrameGuard;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
-import it.unimi.dsi.fastutil.shorts.ShortArrayList;
-import it.unimi.dsi.fastutil.shorts.ShortList;
-import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
-import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
 import java.lang.management.MemoryUsage;
-import java.util.ArrayList;
-import java.util.EnumMap;
-import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongArray;
 
-/**
- * 3-tier bounded per-dimension cache of recently serialized {@link SerializableChunkData} snapshots.
- * Separates tiny early-status {@code ProtoChunk} snapshots ({@code lightProtoMap}, {@code <= STRUCTURE_REFERENCES}),
- * heavier partial {@code ProtoChunk} snapshots ({@code heavyProtoMap}, {@code BIOMES..INITIALIZE_LIGHT}), and completed
- * {@code FULL} chunk snapshots ({@code fullMap}) under independent locks using primitive-key FastUtil LRU maps.
- * Dynamically tightens cache bounds and Old Gen eviction thresholds when active client rendering is detected
- * (4 GB {@code runClient} heaps) while preserving full capacities on dedicated servers.
- */
+// 3-tier bounded per-dimension cache of recently serialized SerializableChunkData snapshots. Separates
+// tiny early-status ProtoChunk snapshots (lightProtoMap, <= STRUCTURE_REFERENCES), heavier partial
+// ProtoChunk snapshots (heavyProtoMap, BIOMES..INITIALIZE_LIGHT), and completed FULL chunk snapshots
+// (fullMap) under independent locks using primitive-key FastUtil LRU maps. Dynamically tightens cache
+// bounds and Old Gen eviction thresholds when active client rendering is detected (4 GB runClient
+// heaps) while preserving full capacities on dedicated servers.
 public final class RecentChunks {
     public record Entry(SerializableChunkData data, CompletableFuture<Void> serializeDone) {}
 
@@ -55,6 +51,92 @@ public final class RecentChunks {
     private final Long2ObjectLinkedOpenHashMap<Entry> lightProtoMap;
     private final Long2ObjectLinkedOpenHashMap<Entry> heavyProtoMap;
     private final Long2ObjectLinkedOpenHashMap<Entry> fullMap;
+    private static final int TIER_NONE = 0;
+    private static final int TIER_LIGHT = 1;
+    private static final int TIER_HEAVY = 2;
+    private static final int TIER_FULL = 3;
+    private static final int PRESSURE_CHECK_MASK = 31;
+    private static final ThreadLocal<int[]> PRESSURE_TICK_TL = ThreadLocal.withInitial(() -> new int[1]);
+
+    private static final class TierHints {
+        private static final int LONGS_PER_REGION = 32;
+        private static final java.util.concurrent.atomic.AtomicLong INSTANCE_SEQ =
+                new java.util.concurrent.atomic.AtomicLong();
+        private static final ThreadLocal<LastRegion> LAST_TL = ThreadLocal.withInitial(LastRegion::new);
+        private final long instanceId = INSTANCE_SEQ.incrementAndGet();
+        private final ConcurrentHashMap<Long, AtomicLongArray> regions = new ConcurrentHashMap<>(64);
+        private volatile int clearEpoch;
+
+        private static final class LastRegion {
+            long ownerId;
+            long key = Long.MIN_VALUE;
+            int epoch;
+            AtomicLongArray arr;
+        }
+
+        private AtomicLongArray region(int rx, int rz, boolean create) {
+            long rk = (((long) rx) << 32) | (rz & 0xFFFFFFFFL);
+            int epoch = this.clearEpoch;
+            LastRegion last = LAST_TL.get();
+            if (last.arr != null && last.ownerId == this.instanceId && last.key == rk && last.epoch == epoch) {
+                return last.arr;
+            }
+            Long key = Long.valueOf(rk);
+            AtomicLongArray arr = this.regions.get(key);
+            if (arr == null && create) {
+                arr = this.regions.computeIfAbsent(key, k -> new AtomicLongArray(LONGS_PER_REGION));
+            }
+            if (arr != null) {
+                last.ownerId = this.instanceId;
+                last.key = rk;
+                last.epoch = epoch;
+                last.arr = arr;
+            }
+            return arr;
+        }
+
+        int get(long packedPos) {
+            int cx = ChunkPos.getX(packedPos);
+            int cz = ChunkPos.getZ(packedPos);
+            AtomicLongArray arr = region(cx >> 5, cz >> 5, false);
+            if (arr == null) {
+                return TIER_NONE;
+            }
+            int idx = ((cz & 31) << 5) | (cx & 31);
+            long word = arr.get(idx >>> 5);
+            return (int) ((word >>> ((idx & 31) << 1)) & 3L);
+        }
+
+        int getAndSet(long packedPos, int newTier) {
+            int cx = ChunkPos.getX(packedPos);
+            int cz = ChunkPos.getZ(packedPos);
+            AtomicLongArray arr = region(cx >> 5, cz >> 5, true);
+            int idx = ((cz & 31) << 5) | (cx & 31);
+            int wordIdx = idx >>> 5;
+            int shift = (idx & 31) << 1;
+            long clearMask = ~(3L << shift);
+            long setBits = ((long) (newTier & 3)) << shift;
+            while (true) {
+                long cur = arr.get(wordIdx);
+                int prev = (int) ((cur >>> shift) & 3L);
+                if (prev == newTier) {
+                    return prev;
+                }
+                long next = (cur & clearMask) | setBits;
+                if (arr.compareAndSet(wordIdx, cur, next)) {
+                    return prev;
+                }
+            }
+        }
+
+        void clear() {
+            this.regions.clear();
+            this.clearEpoch++;
+        }
+    }
+
+    private final TierHints tierHints = new TierHints();
+    private final AtomicBoolean checkingPressure = new AtomicBoolean();
     private volatile long lastPressureCheckNs;
     private volatile long lastEvictNs;
     private volatile int pressureLevel;
@@ -138,24 +220,79 @@ public final class RecentChunks {
     }
 
     private void checkMemoryPressure() {
+        int[] tick = PRESSURE_TICK_TL.get();
+        if ((++tick[0] & PRESSURE_CHECK_MASK) != 0) {
+            return;
+        }
         long now = System.nanoTime();
         if (now - this.lastPressureCheckNs < 50_000_000L) {
             return;
         }
-        this.lastPressureCheckNs = now;
-        boolean clientActive = com.chunking.engine.scheduler.FrameGuard.get().hasActiveClientFrames();
-        updateEffectiveCaps(clientActive);
-        long maxHeap = Runtime.getRuntime().maxMemory();
-        MemoryPoolMXBean oldPool = OLD_GEN_POOL;
-        if (oldPool != null) {
-            MemoryUsage usage = oldPool.getUsage();
-            long oldUsed = usage != null ? usage.getUsed() : 0L;
-            long oldMax = (usage != null && usage.getMax() > 0L) ? Math.min(maxHeap, usage.getMax()) : maxHeap;
-            boolean isZgc = oldPool.getName().toLowerCase(java.util.Locale.ROOT).contains("zgc");
-            long critPct = isZgc ? 90L : (clientActive ? 70L : 82L);
-            long highPct = isZgc ? 84L : (clientActive ? 60L : 72L);
-            long warnPct = isZgc ? 78L : (clientActive ? 48L : 60L);
-            if (oldUsed > (oldMax * critPct) / 100L) {
+        if (!this.checkingPressure.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            if (now - this.lastPressureCheckNs < 50_000_000L) {
+                return;
+            }
+            this.lastPressureCheckNs = now;
+            boolean clientActive = ModConfig.isClientEnvironment()
+                    && FrameGuard.get().hasActiveClientFrames();
+            updateEffectiveCaps(clientActive);
+            long maxHeap = Runtime.getRuntime().maxMemory();
+            MemoryPoolMXBean oldPool = OLD_GEN_POOL;
+            if (oldPool != null) {
+                MemoryUsage usage = oldPool.getUsage();
+                long oldUsed = usage != null ? usage.getUsed() : 0L;
+                long oldMax = (usage != null && usage.getMax() > 0L) ? Math.min(maxHeap, usage.getMax()) : maxHeap;
+                boolean isZgc = oldPool.getName().toLowerCase(Locale.ROOT).contains("zgc");
+                long critPct = isZgc ? 90L : (clientActive ? 70L : 82L);
+                long highPct = isZgc ? 84L : (clientActive ? 60L : 72L);
+                long warnPct = isZgc ? 78L : (clientActive ? 48L : 60L);
+                if (oldUsed > (oldMax * critPct) / 100L) {
+                    this.pressureLevel = 2;
+                    if (now - this.lastEvictNs >= 250_000_000L) {
+                        this.lastEvictNs = now;
+                        synchronized (this.fullLock) {
+                            evictFraction(this.fullMap, 4);
+                        }
+                        synchronized (this.protoLock) {
+                            evictFraction(this.heavyProtoMap, 4);
+                        }
+                        synchronized (this.lightProtoLock) {
+                            evictFraction(this.lightProtoMap, 4);
+                        }
+                    }
+                } else if (oldUsed > (oldMax * highPct) / 100L) {
+                    this.pressureLevel = 1;
+                    if (now - this.lastEvictNs >= 250_000_000L) {
+                        this.lastEvictNs = now;
+                        synchronized (this.fullLock) {
+                            evictFraction(this.fullMap, 4);
+                        }
+                        synchronized (this.protoLock) {
+                            evictFraction(this.heavyProtoMap, 6);
+                        }
+                    }
+                } else if (oldUsed > (oldMax * warnPct) / 100L) {
+                    this.pressureLevel = 0;
+                    if (now - this.lastEvictNs >= 250_000_000L) {
+                        this.lastEvictNs = now;
+                        synchronized (this.fullLock) {
+                            evictFraction(this.fullMap, 6);
+                        }
+                    }
+                } else {
+                    this.pressureLevel = 0;
+                }
+                return;
+            }
+
+            Runtime rt = Runtime.getRuntime();
+            long used = rt.totalMemory() - rt.freeMemory();
+            long critPct = clientActive ? 78L : 88L;
+            long highPct = clientActive ? 68L : 80L;
+            if (used > (maxHeap * critPct) / 100L) {
                 this.pressureLevel = 2;
                 if (now - this.lastEvictNs >= 250_000_000L) {
                     this.lastEvictNs = now;
@@ -169,59 +306,46 @@ public final class RecentChunks {
                         evictFraction(this.lightProtoMap, 4);
                     }
                 }
-            } else if (oldUsed > (oldMax * highPct) / 100L) {
+            } else if (used > (maxHeap * highPct) / 100L) {
                 this.pressureLevel = 1;
                 if (now - this.lastEvictNs >= 250_000_000L) {
                     this.lastEvictNs = now;
                     synchronized (this.fullLock) {
                         evictFraction(this.fullMap, 4);
                     }
-                    synchronized (this.protoLock) {
-                        evictFraction(this.heavyProtoMap, 6);
-                    }
-                }
-            } else if (oldUsed > (oldMax * warnPct) / 100L) {
-                this.pressureLevel = 0;
-                if (now - this.lastEvictNs >= 250_000_000L) {
-                    this.lastEvictNs = now;
-                    synchronized (this.fullLock) {
-                        evictFraction(this.fullMap, 6);
-                    }
                 }
             } else {
                 this.pressureLevel = 0;
             }
-            return;
+        } finally {
+            this.checkingPressure.set(false);
         }
+    }
 
-        Runtime rt = Runtime.getRuntime();
-        long used = rt.totalMemory() - rt.freeMemory();
-        long critPct = clientActive ? 78L : 88L;
-        long highPct = clientActive ? 68L : 80L;
-        if (used > (maxHeap * critPct) / 100L) {
-            this.pressureLevel = 2;
-            if (now - this.lastEvictNs >= 250_000_000L) {
-                this.lastEvictNs = now;
-                synchronized (this.fullLock) {
-                    evictFraction(this.fullMap, 4);
-                }
-                synchronized (this.protoLock) {
-                    evictFraction(this.heavyProtoMap, 4);
-                }
-                synchronized (this.lightProtoLock) {
-                    evictFraction(this.lightProtoMap, 4);
+    private void removeFromTier(int tier, long packedPos) {
+        switch (tier) {
+            case TIER_LIGHT -> {
+                if (this.lightProtoMap != null) {
+                    synchronized (this.lightProtoLock) {
+                        this.lightProtoMap.remove(packedPos);
+                    }
                 }
             }
-        } else if (used > (maxHeap * highPct) / 100L) {
-            this.pressureLevel = 1;
-            if (now - this.lastEvictNs >= 250_000_000L) {
-                this.lastEvictNs = now;
-                synchronized (this.fullLock) {
-                    evictFraction(this.fullMap, 4);
+            case TIER_HEAVY -> {
+                if (this.heavyProtoMap != null) {
+                    synchronized (this.protoLock) {
+                        this.heavyProtoMap.remove(packedPos);
+                    }
                 }
             }
-        } else {
-            this.pressureLevel = 0;
+            case TIER_FULL -> {
+                if (this.fullMap != null) {
+                    synchronized (this.fullLock) {
+                        this.fullMap.remove(packedPos);
+                    }
+                }
+            }
+            default -> {}
         }
     }
 
@@ -239,18 +363,16 @@ public final class RecentChunks {
             return;
         }
 
+        int newTier = isFull
+                ? TIER_FULL
+                : (status.isOrBefore(ChunkStatus.STRUCTURE_REFERENCES) ? TIER_LIGHT : TIER_HEAVY);
+        int prevTier = this.tierHints.getAndSet(packedPos, newTier);
+        if (prevTier != TIER_NONE && prevTier != newTier) {
+            removeFromTier(prevTier, packedPos);
+        }
+
         Entry entry = new Entry(data, serializeDone);
-        if (isFull) {
-            if (this.lightProtoMap != null) {
-                synchronized (this.lightProtoLock) {
-                    this.lightProtoMap.remove(packedPos);
-                }
-            }
-            if (this.heavyProtoMap != null) {
-                synchronized (this.protoLock) {
-                    this.heavyProtoMap.remove(packedPos);
-                }
-            }
+        if (newTier == TIER_FULL) {
             if (this.fullMap != null) {
                 int cap = this.effectiveFullCap;
                 synchronized (this.fullLock) {
@@ -260,17 +382,7 @@ public final class RecentChunks {
                     }
                 }
             }
-        } else if (status.isOrBefore(ChunkStatus.STRUCTURE_REFERENCES)) {
-            if (this.fullMap != null) {
-                synchronized (this.fullLock) {
-                    this.fullMap.remove(packedPos);
-                }
-            }
-            if (this.heavyProtoMap != null) {
-                synchronized (this.protoLock) {
-                    this.heavyProtoMap.remove(packedPos);
-                }
-            }
+        } else if (newTier == TIER_LIGHT) {
             if (this.lightProtoMap != null) {
                 int cap = this.effectiveLightProtoCap;
                 synchronized (this.lightProtoLock) {
@@ -281,16 +393,6 @@ public final class RecentChunks {
                 }
             }
         } else {
-            if (this.fullMap != null) {
-                synchronized (this.fullLock) {
-                    this.fullMap.remove(packedPos);
-                }
-            }
-            if (this.lightProtoMap != null) {
-                synchronized (this.lightProtoLock) {
-                    this.lightProtoMap.remove(packedPos);
-                }
-            }
             if (this.heavyProtoMap != null) {
                 int cap = this.effectiveHeavyProtoCap;
                 synchronized (this.protoLock) {
@@ -313,7 +415,7 @@ public final class RecentChunks {
         }
     }
 
-    /** Returns 1 if cached as FULL, -1 if cached as partial ProtoChunk, 0 if absent. */
+    // Returns 1 if cached as FULL, -1 if cached as partial ProtoChunk, 0 if absent.
     public int peekChunkType(long packedPos) {
         if (this.lightProtoMap == null && this.heavyProtoMap == null && this.fullMap == null) {
             return 0;
@@ -342,7 +444,7 @@ public final class RecentChunks {
         return 0;
     }
 
-    /** Atomically moves a cached snapshot out on load (one-shot ownership). */
+    // Atomically moves a cached snapshot out on load (one-shot ownership).
     public LoadResult acquireForLoad(long packedPos) {
         if (this.lightProtoMap == null && this.heavyProtoMap == null && this.fullMap == null) {
             return null;
@@ -375,24 +477,14 @@ public final class RecentChunks {
     }
 
     public void invalidate(long packedPos) {
-        if (this.lightProtoMap != null) {
-            synchronized (this.lightProtoLock) {
-                this.lightProtoMap.remove(packedPos);
-            }
-        }
-        if (this.heavyProtoMap != null) {
-            synchronized (this.protoLock) {
-                this.heavyProtoMap.remove(packedPos);
-            }
-        }
-        if (this.fullMap != null) {
-            synchronized (this.fullLock) {
-                this.fullMap.remove(packedPos);
-            }
+        int prevTier = this.tierHints.getAndSet(packedPos, TIER_NONE);
+        if (prevTier != TIER_NONE) {
+            removeFromTier(prevTier, packedPos);
         }
     }
 
     public void clear() {
+        this.tierHints.clear();
         if (this.lightProtoMap != null) {
             synchronized (this.lightProtoLock) {
                 this.lightProtoMap.clear();

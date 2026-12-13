@@ -1,7 +1,7 @@
 package com.chunking.engine.benchmark;
 
-import com.chunking.engine.config.ModConfig;
-import com.chunking.engine.core.ChunkEngine;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;

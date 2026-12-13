@@ -17,14 +17,11 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-/**
- * Offloads NBT binary encoding and single-shot RFC-1950 zlib compression/decompression
- * ({@link Deflater#BEST_SPEED} / reused {@link Inflater}) onto parallel serializer/parser threads
- * without per-chunk {@code DeflaterOutputStream} / {@code InflaterInputStream} stream allocations
- * or per-call locking, and wraps the ~5 KB compressed frame inside a single-entry carrier {@link CompoundTag}
- * so the ~300 KB multi-node {@link CompoundTag} tree dies immediately in young-gen Eden instead of
- * accumulating in {@code IOWorker.pendingWrites}.
- */
+// Offloads NBT binary encoding and single-shot RFC-1950 zlib compression/decompression
+// (Deflater.BEST_SPEED / reused Inflater) onto parallel serializer/parser threads without per-chunk
+// DeflaterOutputStream / InflaterInputStream stream allocations or per-call locking, and wraps the ~5
+// KB compressed frame inside a single-entry carrier CompoundTag so the ~300 KB multi-node CompoundTag
+// tree dies immediately in young-gen Eden instead of accumulating in IOWorker.pendingWrites.
 public final class EncodedCache {
     public static final String PRE_ENCODED_KEY = "__chunking_frame__";
     private static final boolean COMPACT_HEAP = Runtime.getRuntime().maxMemory() <= (4608L * 1024L * 1024L);
@@ -247,6 +244,28 @@ public final class EncodedCache {
     public static final java.util.concurrent.ConcurrentHashMap<java.nio.file.Path, Boolean> FOLDER_HAS_MCC =
             new java.util.concurrent.ConcurrentHashMap<>(16);
 
+    @FunctionalInterface
+    interface DirectNbtWriter {
+        boolean write(DataOutputStream dos) throws IOException;
+    }
+
+    static byte[] encodeDirectDeflateFrame(DirectNbtWriter writer) {
+        if (writer == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
+            return null;
+        }
+        EncoderScratch s = acquireEncoderScratch();
+        s.rawNbt.resetEmpty(32768);
+        try {
+            if (!writer.write(s.rawDos)) {
+                return null;
+            }
+            s.rawDos.flush();
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return deflateScratchToFrame(s);
+    }
+
     public static byte[] encodeDeflateFrame(CompoundTag tag) {
         if (tag == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
             return null;
@@ -264,6 +283,10 @@ public final class EncodedCache {
         } catch (IOException ignored) {
             return null;
         }
+        return deflateScratchToFrame(s);
+    }
+
+    private static byte[] deflateScratchToFrame(EncoderScratch s) {
         s.out.resetForFrame(RegionFileVersion.VERSION_DEFLATE.getId());
         s.deflater.reset();
         try {

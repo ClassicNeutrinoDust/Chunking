@@ -1,30 +1,195 @@
 package com.chunking.engine.scheduler;
 
-import com.chunking.engine.config.ModConfig;
+import com.chunking.engine.base.config.ModConfig;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
-/**
- * Lock-free zero-domino per-cell async area coordinator for {@code blockStateWriteRadius >= 1}
- * chunk stages with dynamic {@code mod (2*r + 1)} chromatic wave draining.
- *
- * <p>Radius-1 tasks use a dedicated zero-overhead 9-color ring; modded stages with
- * {@code writeRadius >= 2} lazily allocate their own {@code (2*r + 1)^2}-color band so tasks
- * drained from the same wave never collide on shared cells.
- */
+// Striped primitive-keyed async area coordinator for blockStateWriteRadius >= 1 chunk stages with
+// dynamic mod (2*r + 1) chromatic wave draining. Cell ownership is tracked in 256 cache-line-padded
+// stripes backed by open-addressed primitive long tables with backward-shift deletion. Each
+// acquire/release step holds at most one stripe monitor at a time (eliminating multi-lock convoying at
+// high thread counts) with zero Long boxing, zero per-call compute() lambdas, and zero key-array
+// allocations on the hot radius-1 path. Radius-1 tasks use a dedicated 9-color ring tracked by a 9-bit
+// non-empty bitmask; modded stages with writeRadius >= 2 lazily allocate their own (2*r + 1)^2-color
+// band so tasks drained from the same wave never collide on shared cells.
 public final class AreaLock {
     private static final int R1_COLOR_COUNT = 9;
+    private static final int R1_ALL_BITS_MASK = (1 << R1_COLOR_COUNT) - 1;
     private static final int MAX_CHROMATIC_RADIUS = 16;
+    private static final int MAX_ACQUIRE_ATTEMPTS = 8;
+
+    private static final int STRIPE_SHIFT = 8;
+    private static final int STRIPE_COUNT = 1 << STRIPE_SHIFT; // 256
+    private static final int STRIPE_RIGHT_SHIFT = 64 - STRIPE_SHIFT;
+
+    private static final ThreadLocal<AcquireScratch> ACQUIRE_SCRATCH =
+            ThreadLocal.withInitial(AcquireScratch::new);
+
+    private static final class PaddedAtomicInteger extends AtomicInteger {
+        @SuppressWarnings("unused")
+        private long p1, p2, p3, p4, p5, p6, p7;
+    }
+
+    private static final class AcquireScratch {
+        long[] keys = new long[16];
+        int[] stripes = new int[16];
+
+        void ensureCapacity(int needed) {
+            if (this.keys.length < needed) {
+                int next = Math.max(needed, this.keys.length << 1);
+                this.keys = new long[next];
+                this.stripes = new int[next];
+            }
+        }
+    }
+
+    private static final class CellStripe {
+        private static final int INITIAL_CAPACITY = 16;
+
+        @SuppressWarnings("unused")
+        private long p0, p1, p2, p3, p4, p5, p6, p7;
+
+        private long[] keys = new long[INITIAL_CAPACITY];
+        private AreaRequest<?>[] owners = new AreaRequest<?>[INITIAL_CAPACITY];
+        @SuppressWarnings("unchecked")
+        private ArrayDeque<AreaRequest<?>>[] waiters = new ArrayDeque[INITIAL_CAPACITY];
+        private int mask = INITIAL_CAPACITY - 1;
+        private int resizeThreshold = (INITIAL_CAPACITY * 2) / 3;
+        private volatile int size;
+
+        private static int slotIndex(long key, int mask) {
+            long h = key ^ (key >>> 30);
+            h *= 0xbf58476d1ce4e5b9L;
+            return ((int) (h ^ (h >>> 27))) & mask;
+        }
+
+        int findSlot(long key) {
+            final long[] ks = this.keys;
+            final AreaRequest<?>[] os = this.owners;
+            final int m = this.mask;
+            int idx = slotIndex(key, m);
+            while (true) {
+                if (os[idx] == null) {
+                    return -1;
+                }
+                if (ks[idx] == key) {
+                    return idx;
+                }
+                idx = (idx + 1) & m;
+            }
+        }
+
+        void addWaiter(int slot, AreaRequest<?> req) {
+            ArrayDeque<AreaRequest<?>> q = this.waiters[slot];
+            if (q == null) {
+                q = new ArrayDeque<>(4);
+                this.waiters[slot] = q;
+            }
+            q.addLast(req);
+        }
+
+        void insertOwned(long key, AreaRequest<?> req) {
+            if (this.size >= this.resizeThreshold) {
+                rehash(this.keys.length << 1);
+            }
+            final long[] ks = this.keys;
+            final AreaRequest<?>[] os = this.owners;
+            final int m = this.mask;
+            int idx = slotIndex(key, m);
+            while (os[idx] != null) {
+                idx = (idx + 1) & m;
+            }
+            ks[idx] = key;
+            os[idx] = req;
+            this.size++;
+        }
+
+        ArrayDeque<AreaRequest<?>> releaseIfOwner(long key, AreaRequest<?> req) {
+            int idx = findSlot(key);
+            if (idx < 0 || this.owners[idx] != req) {
+                return null;
+            }
+            ArrayDeque<AreaRequest<?>> drained = this.waiters[idx];
+            removeAt(idx);
+            return drained;
+        }
+
+        private void removeAt(int idx) {
+            final long[] ks = this.keys;
+            final AreaRequest<?>[] os = this.owners;
+            final ArrayDeque<AreaRequest<?>>[] ws = this.waiters;
+            final int m = this.mask;
+
+            int empty = idx;
+            int scan = (idx + 1) & m;
+            while (true) {
+                AreaRequest<?> owner = os[scan];
+                if (owner == null) {
+                    break;
+                }
+                int ideal = slotIndex(ks[scan], m);
+                boolean shouldMove = (empty < scan)
+                        ? (ideal <= empty || ideal > scan)
+                        : (ideal <= empty && ideal > scan);
+                if (shouldMove) {
+                    ks[empty] = ks[scan];
+                    os[empty] = owner;
+                    ws[empty] = ws[scan];
+                    empty = scan;
+                }
+                scan = (scan + 1) & m;
+            }
+            ks[empty] = 0L;
+            os[empty] = null;
+            ws[empty] = null;
+            this.size--;
+        }
+
+        @SuppressWarnings("unchecked")
+        private void rehash(int newCap) {
+            final long[] oldKs = this.keys;
+            final AreaRequest<?>[] oldOs = this.owners;
+            final ArrayDeque<AreaRequest<?>>[] oldWs = this.waiters;
+
+            final long[] newKs = new long[newCap];
+            final AreaRequest<?>[] newOs = new AreaRequest<?>[newCap];
+            final ArrayDeque<AreaRequest<?>>[] newWs = new ArrayDeque[newCap];
+            final int newMask = newCap - 1;
+
+            for (int i = 0; i < oldOs.length; i++) {
+                AreaRequest<?> owner = oldOs[i];
+                if (owner == null) {
+                    continue;
+                }
+                long key = oldKs[i];
+                int idx = slotIndex(key, newMask);
+                while (newOs[idx] != null) {
+                    idx = (idx + 1) & newMask;
+                }
+                newKs[idx] = key;
+                newOs[idx] = owner;
+                newWs[idx] = oldWs[i];
+            }
+            this.keys = newKs;
+            this.owners = newOs;
+            this.waiters = newWs;
+            this.mask = newMask;
+            this.resizeThreshold = (newCap * 2) / 3;
+        }
+
+        int ownedCount() {
+            return this.size;
+        }
+    }
 
     private static final class RadiusBand {
         final int radius;
@@ -47,64 +212,89 @@ public final class AreaLock {
         }
     }
 
-    private static final class AreaRequest<T> {
-        final Long[] keys;
+    private static final class AreaRequest<T> implements Runnable {
+        final AreaLock owner;
+        final int chunkX;
+        final int chunkZ;
+        final int writeRadius;
         final int color;
         final RadiusBand band;
         final Supplier<T> work;
         final Executor executor;
         final CompletableFuture<T> future;
         final AtomicBoolean wasPending = new AtomicBoolean(false);
-        // Accessed exclusively by the single thread currently acquiring, parking, or releasing req.
-        boolean scratchFlag;
-        ArrayDeque<AreaRequest<?>> scratchWaiters;
 
         AreaRequest(
-                Long[] keys,
+                AreaLock owner,
+                int chunkX,
+                int chunkZ,
+                int writeRadius,
                 int color,
                 RadiusBand band,
                 Supplier<T> work,
                 Executor executor,
                 CompletableFuture<T> future
         ) {
-            this.keys = keys;
+            this.owner = owner;
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+            this.writeRadius = writeRadius;
             this.color = color;
             this.band = band;
             this.work = work;
             this.executor = executor;
             this.future = future;
         }
-    }
 
-    private static final class CellSlot {
-        final AreaRequest<?> owner;
-        ArrayDeque<AreaRequest<?>> waiters;
-
-        CellSlot(AreaRequest<?> owner) {
-            this.owner = owner;
+        @Override
+        public void run() {
+            AreaLock lock = this.owner;
+            try {
+                T result = this.work.get();
+                lock.completedTasks.increment();
+                lock.releaseCellsAndPump(this);
+                this.future.complete(result);
+            } catch (Throwable t) {
+                lock.completedTasks.increment();
+                lock.releaseCellsAndPump(this);
+                this.future.completeExceptionally(t);
+            }
         }
     }
 
-    private final ConcurrentHashMap<Long, CellSlot> cellLocks = new ConcurrentHashMap<>(512);
+    private final CellStripe[] stripes;
     private final ConcurrentLinkedQueue<AreaRequest<?>>[] r1Queues;
+    private final PaddedAtomicInteger r1NonEmptyMask = new PaddedAtomicInteger();
     private volatile int activeR1Color;
     private volatile RadiusBand[] extraBands;
     private volatile int activeBandIdx;
     private final Object bandLock = new Object();
-    private final AtomicInteger activeDispatched = new AtomicInteger();
-    private final AtomicInteger pendingTasks = new AtomicInteger();
-    private final AtomicInteger pumpWip = new AtomicInteger();
-    private final AtomicLong immediateAdmits = new AtomicLong();
-    private final AtomicLong deferredAdmits = new AtomicLong();
-    private final AtomicLong completedTasks = new AtomicLong();
+
+    private final PaddedAtomicInteger activeDispatched = new PaddedAtomicInteger();
+    private final PaddedAtomicInteger pendingTasks = new PaddedAtomicInteger();
+    private final PaddedAtomicInteger pumpWip = new PaddedAtomicInteger();
+    private final LongAdder immediateAdmits = new LongAdder();
+    private final LongAdder deferredAdmits = new LongAdder();
+    private final LongAdder completedTasks = new LongAdder();
 
     @SuppressWarnings("unchecked")
     public AreaLock() {
+        CellStripe[] table = new CellStripe[STRIPE_COUNT];
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            table[i] = new CellStripe();
+        }
+        this.stripes = table;
+
         ConcurrentLinkedQueue<AreaRequest<?>>[] queues = new ConcurrentLinkedQueue[R1_COLOR_COUNT];
         for (int i = 0; i < R1_COLOR_COUNT; i++) {
             queues[i] = new ConcurrentLinkedQueue<>();
         }
         this.r1Queues = queues;
+    }
+
+    private static int stripeIndex(long key) {
+        long h = (key ^ (key >>> 32)) * 0x9E3779B97F4A7C15L;
+        return (int) (h >>> STRIPE_RIGHT_SHIFT);
     }
 
     public static int chromaticColor(int cx, int cz) {
@@ -156,9 +346,16 @@ public final class AreaLock {
 
     private static int maxConcurrentFeatures() {
         int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
-        int limit = TaskQueue.hasQueuedWork()
-                ? Math.max(1, workers - TaskQueue.reservedUpstreamWorkers(workers))
-                : workers;
+        int limit = workers;
+        if (TaskQueue.hasQueuedWork()) {
+            int reserved = TaskQueue.reservedUpstreamWorkers(workers);
+            // Soften upstream reservation on wide pools (e.g. 16T) so features aren't
+            // needlessly capped to 12/16 workers when upstream queues are shallow.
+            int softReserved = (workers >= 12)
+                    ? Math.min(reserved, Math.max(1, (TaskQueue.inFlightCount() >= reserved) ? reserved - 1 : reserved / 2))
+                    : reserved;
+            limit = Math.max(1, workers - softReserved);
+        }
         FrameGuard gov = FrameGuard.get();
         if (gov.isRunning() && gov.hasActiveClientFrames()) {
             limit = Math.min(limit, Math.max(1, gov.inFlightCap(workers)));
@@ -166,10 +363,41 @@ public final class AreaLock {
         return limit;
     }
 
+    private void setR1Bit(int color) {
+        int bit = 1 << color;
+        int cur = this.r1NonEmptyMask.get();
+        if ((cur & bit) != 0) {
+            return;
+        }
+        while (true) {
+            int next = cur | bit;
+            if (cur == next || this.r1NonEmptyMask.compareAndSet(cur, next)) {
+                return;
+            }
+            cur = this.r1NonEmptyMask.get();
+        }
+    }
+
+    private void clearR1BitIfEmpty(int color, ConcurrentLinkedQueue<AreaRequest<?>> q) {
+        int bit = 1 << color;
+        while (true) {
+            int cur = this.r1NonEmptyMask.get();
+            int next = cur & ~bit;
+            if (cur == next || this.r1NonEmptyMask.compareAndSet(cur, next)) {
+                break;
+            }
+        }
+        if (!q.isEmpty()) {
+            setR1Bit(color);
+        }
+    }
+
     private void enqueueReady(AreaRequest<?> req) {
         RadiusBand band = req.band;
         if (band == null) {
-            this.r1Queues[req.color].offer(req);
+            int c = req.color;
+            this.r1Queues[c].offer(req);
+            setR1Bit(c);
             return;
         }
         band.queues[req.color].offer(req);
@@ -177,10 +405,8 @@ public final class AreaLock {
     }
 
     private boolean hasAnyReady() {
-        for (int i = 0; i < R1_COLOR_COUNT; i++) {
-            if (!this.r1Queues[i].isEmpty()) {
-                return true;
-            }
+        if (this.r1NonEmptyMask.get() != 0) {
+            return true;
         }
         RadiusBand[] extras = this.extraBands;
         if (extras != null) {
@@ -194,14 +420,29 @@ public final class AreaLock {
     }
 
     private AreaRequest<?> pollR1() {
+        int mask = this.r1NonEmptyMask.get();
+        if (mask == 0) {
+            return null;
+        }
         int start = this.activeR1Color;
-        for (int offset = 0; offset < R1_COLOR_COUNT; offset++) {
-            int c = (start + offset) % R1_COLOR_COUNT;
-            AreaRequest<?> req = this.r1Queues[c].poll();
+        int rotated = ((mask >>> start) | (mask << (R1_COLOR_COUNT - start))) & R1_ALL_BITS_MASK;
+        while (rotated != 0) {
+            int offset = Integer.numberOfTrailingZeros(rotated);
+            rotated &= rotated - 1;
+            int c = start + offset;
+            if (c >= R1_COLOR_COUNT) {
+                c -= R1_COLOR_COUNT;
+            }
+            ConcurrentLinkedQueue<AreaRequest<?>> q = this.r1Queues[c];
+            AreaRequest<?> req = q.poll();
             if (req != null) {
                 this.activeR1Color = c;
+                if (q.isEmpty()) {
+                    clearR1BitIfEmpty(c, q);
+                }
                 return req;
             }
+            clearR1BitIfEmpty(c, q);
         }
         return null;
     }
@@ -255,20 +496,6 @@ public final class AreaLock {
         }
     }
 
-    // Box keys once per request so containsKey, acquire, park, and release reuse the same Long instances.
-    private static Long[] buildCanonicalAreaKeys(int cx, int cz, int r) {
-        int side = (r << 1) + 1;
-        Long[] keys = new Long[side * side];
-        int k = 0;
-        for (int x = cx - r; x <= cx + r; x++) {
-            long hi = ((long) x) << 32;
-            for (int z = cz - r; z <= cz + r; z++) {
-                keys[k++] = Long.valueOf(hi | (z & 0xFFFFFFFFL));
-            }
-        }
-        return keys;
-    }
-
     public <T> CompletableFuture<T> executeAsync(int chunkX, int chunkZ, Supplier<T> work, Executor executor) {
         return executeAsync(chunkX, chunkZ, 1, work, executor);
     }
@@ -284,26 +511,22 @@ public final class AreaLock {
         RadiusBand band = (r == 1) ? null : getOrCreateBand(r);
         int color = (r == 1) ? chromaticColor(chunkX, chunkZ) : chromaticColor(chunkX, chunkZ, r);
         CompletableFuture<T> future = new CompletableFuture<>();
-        AreaRequest<T> req = new AreaRequest<>(
-                buildCanonicalAreaKeys(chunkX, chunkZ, r),
-                color,
-                band,
-                work,
-                executor,
-                future
-        );
+        AreaRequest<T> req = new AreaRequest<>(this, chunkX, chunkZ, r, color, band, work, executor, future);
+
         if (tryClaimPermit()) {
             if (tryAcquireAllOrPark(req)) {
-                this.immediateAdmits.incrementAndGet();
+                this.immediateAdmits.increment();
                 dispatchOwned(req);
             } else {
                 this.activeDispatched.decrementAndGet();
-                triggerPump();
+                if (hasAnyReady()) {
+                    triggerPump();
+                }
             }
         } else {
             if (req.wasPending.compareAndSet(false, true)) {
                 this.pendingTasks.incrementAndGet();
-                this.deferredAdmits.incrementAndGet();
+                this.deferredAdmits.increment();
             }
             enqueueReady(req);
             triggerPump();
@@ -312,88 +535,99 @@ public final class AreaLock {
     }
 
     private boolean tryAcquireAllOrPark(AreaRequest<?> req) {
-        Long[] keys = req.keys;
-        for (int attempt = 0; attempt < 8; attempt++) {
-            Long preBlocker = null;
-            for (int i = 0; i < keys.length; i++) {
-                if (this.cellLocks.containsKey(keys[i])) {
-                    preBlocker = keys[i];
-                    break;
-                }
+        AcquireScratch scratch = ACQUIRE_SCRATCH.get();
+        int cx = req.chunkX;
+        int cz = req.chunkZ;
+        int r = req.writeRadius;
+        int side = (r << 1) + 1;
+        int cellCount = side * side;
+        scratch.ensureCapacity(cellCount);
+
+        long[] keys = scratch.keys;
+        int[] stripeIds = scratch.stripes;
+        int k = 0;
+        for (int x = cx - r; x <= cx + r; x++) {
+            long hi = ((long) x) << 32;
+            for (int z = cz - r; z <= cz + r; z++) {
+                long key = hi | (z & 0xFFFFFFFFL);
+                keys[k] = key;
+                stripeIds[k] = stripeIndex(key);
+                k++;
             }
-            if (preBlocker != null) {
-                if (parkOnBlocker(req, preBlocker)) {
-                    return false;
+        }
+
+        // Acquire one stripe monitor at a time to eliminate multi-lock convoying at 8-16T.
+        for (int attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
+            int acquiredCount = 0;
+            long blockerKey = 0L;
+            CellStripe blockerStripe = null;
+
+            for (int i = 0; i < cellCount; i++) {
+                long key = keys[i];
+                CellStripe stripe = this.stripes[stripeIds[i]];
+                synchronized (stripe) {
+                    int slot = stripe.findSlot(key);
+                    if (slot < 0) {
+                        stripe.insertOwned(key, req);
+                        acquiredCount++;
+                    } else if (acquiredCount == 0) {
+                        if (req.wasPending.compareAndSet(false, true)) {
+                            this.pendingTasks.incrementAndGet();
+                            this.deferredAdmits.increment();
+                        }
+                        stripe.addWaiter(slot, req);
+                        return false;
+                    } else {
+                        blockerKey = key;
+                        blockerStripe = stripe;
+                        break;
+                    }
                 }
-                continue;
             }
 
-            int acquiredCount = 0;
-            Long blockerKey = null;
-            for (int i = 0; i < keys.length; i++) {
-                Long key = keys[i];
-                req.scratchFlag = false;
-                this.cellLocks.compute(key, (k, slot) -> {
-                    if (slot == null) {
-                        req.scratchFlag = true;
-                        return new CellSlot(req);
-                    }
-                    return slot;
-                });
-                if (req.scratchFlag) {
-                    acquiredCount++;
-                } else {
-                    blockerKey = key;
-                    break;
-                }
-            }
-            if (blockerKey == null) {
+            if (blockerStripe == null) {
                 return true;
             }
-            if (acquiredCount > 0) {
-                releaseCells(req, acquiredCount);
-            }
-            if (parkOnBlocker(req, blockerKey)) {
+
+            releaseKeys(req, keys, stripeIds, acquiredCount);
+            if (parkOnBlocker(req, blockerKey, blockerStripe)) {
                 return false;
             }
         }
 
         if (req.wasPending.compareAndSet(false, true)) {
             this.pendingTasks.incrementAndGet();
-            this.deferredAdmits.incrementAndGet();
+            this.deferredAdmits.increment();
         }
         enqueueReady(req);
         return false;
     }
 
-    private boolean parkOnBlocker(AreaRequest<?> req, Long blockerKey) {
-        return this.cellLocks.computeIfPresent(blockerKey, (k, slot) -> {
-            if (slot.waiters == null) {
-                slot.waiters = new ArrayDeque<>(4);
+    private boolean parkOnBlocker(AreaRequest<?> req, long blockerKey, CellStripe stripe) {
+        synchronized (stripe) {
+            int slot = stripe.findSlot(blockerKey);
+            if (slot < 0) {
+                return false;
             }
             if (req.wasPending.compareAndSet(false, true)) {
                 this.pendingTasks.incrementAndGet();
-                this.deferredAdmits.incrementAndGet();
+                this.deferredAdmits.increment();
             }
-            slot.waiters.addLast(req);
-            return slot;
-        }) != null;
+            stripe.addWaiter(slot, req);
+            return true;
+        }
     }
 
-    private void releaseCells(AreaRequest<?> req, int count) {
-        Long[] keys = req.keys;
+    private void releaseKeys(AreaRequest<?> req, long[] keys, int[] stripeIds, int count) {
         ArrayDeque<AreaRequest<?>> firstDrained = null;
         ArrayList<AreaRequest<?>> extraWoken = null;
+
         for (int i = 0; i < count; i++) {
-            req.scratchWaiters = null;
-            this.cellLocks.compute(keys[i], (k, slot) -> {
-                if (slot == null || slot.owner != req) {
-                    return slot;
-                }
-                req.scratchWaiters = slot.waiters;
-                return null;
-            });
-            ArrayDeque<AreaRequest<?>> drained = req.scratchWaiters;
+            CellStripe stripe = this.stripes[stripeIds[i]];
+            ArrayDeque<AreaRequest<?>> drained;
+            synchronized (stripe) {
+                drained = stripe.releaseIfOwner(keys[i], req);
+            }
             if (drained != null && !drained.isEmpty()) {
                 if (firstDrained == null) {
                     firstDrained = drained;
@@ -407,7 +641,44 @@ public final class AreaLock {
                 }
             }
         }
-        req.scratchWaiters = null;
+        wakeWaiters(firstDrained, extraWoken);
+    }
+
+    private void releaseCells(AreaRequest<?> req) {
+        int cx = req.chunkX;
+        int cz = req.chunkZ;
+        int r = req.writeRadius;
+        ArrayDeque<AreaRequest<?>> firstDrained = null;
+        ArrayList<AreaRequest<?>> extraWoken = null;
+
+        for (int x = cx - r; x <= cx + r; x++) {
+            long hi = ((long) x) << 32;
+            for (int z = cz - r; z <= cz + r; z++) {
+                long key = hi | (z & 0xFFFFFFFFL);
+                CellStripe stripe = this.stripes[stripeIndex(key)];
+                ArrayDeque<AreaRequest<?>> drained;
+                synchronized (stripe) {
+                    drained = stripe.releaseIfOwner(key, req);
+                }
+                if (drained != null && !drained.isEmpty()) {
+                    if (firstDrained == null) {
+                        firstDrained = drained;
+                    } else {
+                        if (extraWoken == null) {
+                            extraWoken = new ArrayList<>(drained.size());
+                        }
+                        while (!drained.isEmpty()) {
+                            extraWoken.add(drained.pollFirst());
+                        }
+                    }
+                }
+            }
+        }
+        wakeWaiters(firstDrained, extraWoken);
+    }
+
+    private void wakeWaiters(ArrayDeque<AreaRequest<?>> firstDrained, ArrayList<AreaRequest<?>> extraWoken) {
+        // Re-enqueue woken waiters only after every cell of req has been released.
         if (firstDrained != null) {
             while (!firstDrained.isEmpty()) {
                 enqueueReady(firstDrained.pollFirst());
@@ -420,22 +691,11 @@ public final class AreaLock {
         }
     }
 
-    private <T> void dispatchOwned(AreaRequest<T> req) {
+    private void dispatchOwned(AreaRequest<?> req) {
         try {
-            req.executor.execute(() -> {
-                try {
-                    T result = req.work.get();
-                    this.completedTasks.incrementAndGet();
-                    releaseCellsAndPump(req);
-                    req.future.complete(result);
-                } catch (Throwable t) {
-                    this.completedTasks.incrementAndGet();
-                    releaseCellsAndPump(req);
-                    req.future.completeExceptionally(t);
-                }
-            });
+            req.executor.execute(req);
         } catch (Throwable submitError) {
-            this.completedTasks.incrementAndGet();
+            this.completedTasks.increment();
             releaseCellsAndPump(req);
             req.future.completeExceptionally(submitError);
         }
@@ -489,14 +749,22 @@ public final class AreaLock {
     }
 
     private void releaseCellsAndPump(AreaRequest<?> req) {
-        releaseCells(req, req.keys.length);
+        releaseCells(req);
         this.activeDispatched.decrementAndGet();
-        triggerPump();
-        TaskQueue.onFeatureReleased(req.executor);
+        if (hasAnyReady()) {
+            triggerPump();
+        }
+        if (req.executor != null && TaskQueue.hasQueuedWork()) {
+            TaskQueue.onFeatureReleased(req.executor);
+        }
     }
 
     public int activeOwnedChunkCells() {
-        return this.cellLocks.size();
+        int total = 0;
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            total += this.stripes[i].ownedCount();
+        }
+        return total;
     }
 
     public int pendingCount() {
@@ -504,14 +772,14 @@ public final class AreaLock {
     }
 
     public long immediateAdmits() {
-        return this.immediateAdmits.get();
+        return this.immediateAdmits.sum();
     }
 
     public long deferredAdmits() {
-        return this.deferredAdmits.get();
+        return this.deferredAdmits.sum();
     }
 
     public long completedTasks() {
-        return this.completedTasks.get();
+        return this.completedTasks.sum();
     }
 }

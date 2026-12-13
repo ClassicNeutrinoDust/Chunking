@@ -1,8 +1,10 @@
 package com.chunking.engine.scheduler;
 
-import com.chunking.engine.core.ChunkEngine;
+import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 
@@ -15,18 +17,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/**
- * Bounded-budget main-thread pacer for {@code ChunkStatusTasks.full} chunk promotions.
- *
- * <p>Bypassed completely during headless pregeneration (0 players and no active client frames),
- * synchronous {@code managedBlock} waits, and chunks within Chebyshev distance 2 of any player
- * so raw Chunky throughput stays uncapped and players never stall or fall through unloaded terrain.
- */
+// Bounded-budget main-thread pacer for ChunkStatusTasks.full chunk promotions. Bypassed completely
+// during headless pregeneration (0 players and no active client frames), synchronous managedBlock
+// waits, and chunks within Chebyshev distance 2 of any player so raw Chunky throughput stays uncapped
+// and players never stall or fall through unloaded terrain.
 public final class LoadPacer {
     public static final int PLAYER_BYPASS_RADIUS = 2;
     public static final long CALM_BUDGET_NS = 10_000_000L;
     public static final long MILD_BUDGET_NS = 7_500_000L;
     public static final long SEVERE_BUDGET_NS = 6_000_000L;
+    public static final long CLIENT_CALM_BUDGET_NS = 4_500_000L;
+    public static final long CLIENT_MILD_BUDGET_NS = 3_000_000L;
+    public static final long CLIENT_SEVERE_BUDGET_NS = 1_500_000L;
     private static final long STARVATION_SLICE_NS = 2_000_000L;
     private static final long FALLBACK_TICK_WINDOW_NS = 50_000_000L;
 
@@ -72,11 +74,26 @@ public final class LoadPacer {
     }
 
     private static final ConcurrentHashMap<Executor, PacerQueue> QUEUES = new ConcurrentHashMap<>(4);
+    private static final ConcurrentHashMap<ResourceKey<?>, String> DIMENSION_KEY_CACHE = new ConcurrentHashMap<>(8);
     private static final AtomicInteger GLOBAL_PENDING = new AtomicInteger();
     private static final AtomicBoolean HOOKS_REGISTERED = new AtomicBoolean();
     private static volatile boolean stopping;
 
     private LoadPacer() {}
+
+    private static String dimensionKey(ServerLevel level) {
+        if (level == null) {
+            return null;
+        }
+        ResourceKey<?> key = level.dimension();
+        String cached = DIMENSION_KEY_CACHE.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        String computed = key.identifier().toString();
+        DIMENSION_KEY_CACHE.putIfAbsent(key, computed);
+        return computed;
+    }
 
     public static boolean isLiveGameplay() {
         return TickBudget.hasOnlinePlayers() || FrameGuard.get().hasActiveClientFrames();
@@ -99,13 +116,14 @@ public final class LoadPacer {
         if (!liveGameplay) {
             return Long.MAX_VALUE;
         }
+        boolean clientPaced = ModConfig.CLIENT_FPS_OPTIMIZATIONS && FrameGuard.get().hasActiveClientFrames();
         if (level == FrameGuard.Level.SEVERE || effectiveTickMs >= 38.0D) {
-            return SEVERE_BUDGET_NS;
+            return clientPaced ? CLIENT_SEVERE_BUDGET_NS : SEVERE_BUDGET_NS;
         }
         if (level == FrameGuard.Level.MILD || serverPressured || effectiveTickMs >= 28.0D) {
-            return MILD_BUDGET_NS;
+            return clientPaced ? CLIENT_MILD_BUDGET_NS : MILD_BUDGET_NS;
         }
-        return CALM_BUDGET_NS;
+        return clientPaced ? CLIENT_CALM_BUDGET_NS : CALM_BUDGET_NS;
     }
 
     public static boolean shouldPace(ServerLevel level, int chunkX, int chunkZ) {
@@ -118,8 +136,7 @@ public final class LoadPacer {
                 return false;
             }
         }
-        String dimKey = level != null ? level.dimension().identifier().toString() : null;
-        return !isNearAnyPlayer(dimKey, chunkX, chunkZ);
+        return !isNearAnyPlayer(dimensionKey(level), chunkX, chunkZ);
     }
 
     public static boolean shouldPace(String dimensionKey, int chunkX, int chunkZ) {
@@ -140,8 +157,7 @@ public final class LoadPacer {
             throw new IllegalArgumentException("work and mainThreadExecutor must be non-null");
         }
         ensureHooksRegistered();
-        String dimKey = level != null ? level.dimension().identifier().toString() : null;
-        return enqueueInternal(level, dimKey, chunkX, chunkZ, work, mainThreadExecutor);
+        return enqueueInternal(level, dimensionKey(level), chunkX, chunkZ, work, mainThreadExecutor);
     }
 
     public static <T> CompletableFuture<T> enqueue(
@@ -178,10 +194,8 @@ public final class LoadPacer {
         return future;
     }
 
-    /**
-     * Executes at most one highest-priority queued promotion for {@code mainThreadExecutor} if
-     * budget remains or an immediate bypass condition holds. Must be called on the server main thread.
-     */
+    // Executes at most one highest-priority queued promotion for mainThreadExecutor if budget remains or
+    // an immediate bypass condition holds. Must be called on the server main thread.
     public static boolean pollOne(Executor mainThreadExecutor) {
         if (mainThreadExecutor == null || GLOBAL_PENDING.get() <= 0) {
             return false;
@@ -210,10 +224,8 @@ public final class LoadPacer {
         return runBestIfAllowed(queue, budgetNs, forceBypass);
     }
 
-    /**
-     * Drains queued promotions for {@code mainThreadExecutor} up to {@code budgetNs} (or completely
-     * when {@code forceBypass} is true). Intended for deterministic testing and tick-start safety drains.
-     */
+    // Drains queued promotions for mainThreadExecutor up to budgetNs (or completely when forceBypass is
+    // true). Intended for deterministic testing and tick-start safety drains.
     public static int drainBudgeted(Executor mainThreadExecutor, long budgetNs, boolean forceBypass) {
         if (mainThreadExecutor == null) {
             return 0;
@@ -344,8 +356,36 @@ public final class LoadPacer {
         }
         PendingPromotion<?> best = queue.ready.get(bestIdx);
         boolean nearPlayer = !forceBypass && isNearMotions(best.chunkX, best.chunkZ, motions);
-        if (!forceBypass && !nearPlayer && queue.drainedThisTick > 0 && queue.spentNsThisTick >= budgetNs) {
-            return false;
+        if (!forceBypass && !nearPlayer && queue.drainedThisTick > 0) {
+            if (queue.spentNsThisTick >= budgetNs) {
+                return false;
+            }
+            if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && FrameGuard.get().hasActiveClientFrames()) {
+                FrameGuard gov = FrameGuard.get();
+                boolean fastMoving = false;
+                for (int i = 0; i < motions.length; i++) {
+                    MoveTracker.PlayerMotion m = motions[i];
+                    if (m != null && m.speedXZ >= 0.8D) {
+                        fastMoving = true;
+                        break;
+                    }
+                }
+                int maxPerTick;
+                if (gov.level() == FrameGuard.Level.SEVERE || TickBudget.lastRecordedTickMs() >= 38.0D) {
+                    maxPerTick = 4;
+                } else if (gov.level() == FrameGuard.Level.MILD
+                        || gov.isServerTickPressured()
+                        || gov.isInFrameHitch()) {
+                    maxPerTick = 6;
+                } else if (fastMoving) {
+                    maxPerTick = (gov.isClientRenderPipelineBusy() || gov.clientRenderLoad() >= 0.45F) ? 8 : 16;
+                } else {
+                    maxPerTick = 8;
+                }
+                if (queue.drainedThisTick >= maxPerTick) {
+                    return false;
+                }
+            }
         }
         removeSwapLast(queue.ready, bestIdx);
         long t0 = System.nanoTime();
@@ -400,8 +440,7 @@ public final class LoadPacer {
         MoveTracker tracker = ChunkEngine.get().velocityTracker();
         ServerLevel level = queue.level;
         if (level != null) {
-            MoveTracker.PlayerMotion[] dimMotions =
-                    tracker.getMotions(level.dimension().identifier().toString());
+            MoveTracker.PlayerMotion[] dimMotions = tracker.getMotions(dimensionKey(level));
             if (dimMotions.length > 0) {
                 return dimMotions;
             }

@@ -1,0 +1,33 @@
+{
+  "required": true,
+  "package": "com.chunking.engine.noise.mixin",
+  "plugin": "com.chunking.engine.base.MixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "BeardifierMixin",
+    "BlendedNoiseMixin",
+    "CubicSplineMultipointMixin",
+    "DensityRecursiveVisitorMixin",
+    "DensitySplineMixin",
+    "DisabledAquiferMixin",
+    "EndIslandDensityMixin",
+    "ImprovedNoiseMixin",
+    "NoiseBasedAquiferMixin",
+    "NoiseCache2DMixin",
+    "NoiseCacheAllInCellMixin",
+    "NoiseChunkMixin",
+    "NoiseChunkOreInitMixin",
+    "NoiseFlatCacheMixin",
+    "NoiseGeneratorMixin",
+    "NoiseInterpolatorMixin",
+    "NoiseSliceProviderMixin",
+    "NormalNoiseMixin",
+    "OreVeinifierMixin",
+    "PerlinNoiseMixin",
+    "RandomStateMixin",
+    "accessor.NoiseChunkAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

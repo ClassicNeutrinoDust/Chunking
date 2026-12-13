@@ -5,14 +5,20 @@ import net.minecraft.world.level.ChunkPos;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 
-/**
- * Lock-free, region-paged bitset tracking saved or written chunk coordinates using 128 bytes
- * per 32x32 region (~128 KB per 1,000,000 chunks) with zero per-chunk boxed {@link Long} keys.
- */
+// Lock-free, region-paged bitset tracking saved or written chunk coordinates using 128 bytes per 32x32
+// region (~128 KB per 1,000,000 chunks) with zero per-chunk boxed Long keys.
 public final class RegionMask {
     private static final int LONGS_PER_REGION = 16;
 
+    private static final class LastRegion {
+        long key = Long.MIN_VALUE;
+        int epoch;
+        AtomicLongArray arr;
+    }
+
     private final ConcurrentHashMap<Long, AtomicLongArray> regions;
+    private final ThreadLocal<LastRegion> lastRegionTl = ThreadLocal.withInitial(LastRegion::new);
+    private volatile int clearEpoch;
 
     public RegionMask(int expectedRegions) {
         this.regions = new ConcurrentHashMap<>(Math.max(16, expectedRegions));
@@ -26,16 +32,32 @@ public final class RegionMask {
         return ((cz & 31) << 5) | (cx & 31);
     }
 
+    private AtomicLongArray getRegion(int rx, int rz, boolean create) {
+        long rk = regionKey(rx, rz);
+        int epoch = this.clearEpoch;
+        LastRegion last = this.lastRegionTl.get();
+        if (last.arr != null && last.key == rk && last.epoch == epoch) {
+            return last.arr;
+        }
+        Long key = Long.valueOf(rk);
+        AtomicLongArray arr = this.regions.get(key);
+        if (arr == null && create) {
+            arr = this.regions.computeIfAbsent(key, k -> new AtomicLongArray(LONGS_PER_REGION));
+        }
+        if (arr != null) {
+            last.key = rk;
+            last.epoch = epoch;
+            last.arr = arr;
+        }
+        return arr;
+    }
+
     public void add(long packedChunkPos) {
         add(ChunkPos.getX(packedChunkPos), ChunkPos.getZ(packedChunkPos));
     }
 
     public void add(int cx, int cz) {
-        Long key = Long.valueOf(regionKey(cx >> 5, cz >> 5));
-        AtomicLongArray arr = this.regions.get(key);
-        if (arr == null) {
-            arr = this.regions.computeIfAbsent(key, k -> new AtomicLongArray(LONGS_PER_REGION));
-        }
+        AtomicLongArray arr = getRegion(cx >> 5, cz >> 5, true);
         int idx = bitIndex(cx, cz);
         int word = idx >>> 6;
         long bit = 1L << (idx & 63);
@@ -53,7 +75,7 @@ public final class RegionMask {
     }
 
     public boolean contains(int cx, int cz) {
-        AtomicLongArray arr = this.regions.get(Long.valueOf(regionKey(cx >> 5, cz >> 5)));
+        AtomicLongArray arr = getRegion(cx >> 5, cz >> 5, false);
         if (arr == null) {
             return false;
         }
@@ -64,5 +86,6 @@ public final class RegionMask {
 
     public void clear() {
         this.regions.clear();
+        this.clearEpoch++;
     }
 }

@@ -8,12 +8,10 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.Arrays;
 
-/**
- * Analytical Chebyshev distance tracker replacing {@code PlayerTicketTracker}'s 2-pass
- * {@code DynamicGraphMinFixedPoint} BFS flood-fill. Single-player boundary crossings update only
- * the entering/leaving perimeter strips and changed overlap cells in O(R^2) arithmetic with zero
- * graph allocations or neighbor probes.
- */
+// Analytical Chebyshev distance tracker replacing PlayerTicketTracker's 2-pass
+// DynamicGraphMinFixedPoint BFS flood-fill. Single-player boundary crossings update only the
+// entering/leaving perimeter strips and changed overlap cells in O(R^2) arithmetic with zero graph
+// allocations or neighbor probes.
 public final class TicketRing {
     public interface ActiveCheck {
         boolean isActive(long pos);
