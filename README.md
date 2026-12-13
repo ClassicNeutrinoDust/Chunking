@@ -20,4 +20,4 @@ Chunking is compatible with all vanilla-compatible worldgen mods.Tested with Ter
 
 LOD Mods like Distant Horizons, Voxy are fully compatible.It also automatically reduces client worldgen workers to leave headroom for LOD generation.. 
 
-If you have decent PC to run games the use JVM arg ```-XX:+UseZGC``` to run minecraft. You can test whether deafault G1GC works better or ZGC on your pc. In my case ZGC showed much better performance.
+If you have decent PC to run games the use JVM arg ```-XX:+UseZGC``` to run minecraft. You can test whether default G1GC works better or ZGC on your pc. In my case ZGC showed much better performance.
