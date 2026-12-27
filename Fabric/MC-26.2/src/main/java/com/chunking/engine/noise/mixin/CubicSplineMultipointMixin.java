@@ -41,25 +41,31 @@ public abstract class CubicSplineMultipointMixin<I extends BoundedFloatFunction<
         I newCoord = operator.apply(oldCoord);
         List<CubicSpline<I>> oldVals = this.values;
         int n = oldVals.size();
-        CubicSpline<I>[] arr = new CubicSpline[n];
-        boolean anyChanged = (newCoord != oldCoord);
+        CubicSpline<I>[] arr = null;
         boolean boundsUnchanged = newCoord.minValue() == oldCoord.minValue()
                 && newCoord.maxValue() == oldCoord.maxValue();
         for (int i = 0; i < n; i++) {
             CubicSpline<I> ov = oldVals.get(i);
             CubicSpline<I> nv = ov.mapCoordinates(operator);
             if (nv != ov) {
-                anyChanged = true;
+                if (arr == null) {
+                    arr = new CubicSpline[n];
+                    for (int j = 0; j < i; j++) {
+                        arr[j] = oldVals.get(j);
+                    }
+                }
                 if (boundsUnchanged && (nv.minValue() != ov.minValue() || nv.maxValue() != ov.maxValue())) {
                     boundsUnchanged = false;
                 }
             }
-            arr[i] = nv;
+            if (arr != null) {
+                arr[i] = nv;
+            }
         }
-        if (!anyChanged) {
+        if (arr == null && newCoord == oldCoord) {
             return (CubicSpline<I>) (Object) this;
         }
-        List<CubicSpline<I>> newVals = java.util.Arrays.asList(arr);
+        List<CubicSpline<I>> newVals = (arr == null) ? oldVals : java.util.Arrays.asList(arr);
         if (boundsUnchanged) {
             return new CubicSpline.Multipoint<>(
                     newCoord, this.locations, newVals, this.derivatives, this.minValue, this.maxValue);

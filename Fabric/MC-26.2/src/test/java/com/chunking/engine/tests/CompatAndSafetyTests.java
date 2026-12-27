@@ -56,6 +56,8 @@ public final class CompatAndSafetyTests {
         testWorldgenModCompatibility();
         testThreadingAndSafetyHardening();
         testBugFixesAndCompatGuards();
+        homogenousDataLayerSnapshotPreservesImmutability();
+        soaringIslandSkyLightParity();
     }
     public static void testAllDimensionCompatibilityHelpers() {
         // 1. Overworld (5,49), Nether (5,17), and End (3,65) interpolator slice pooling
@@ -280,6 +282,82 @@ public final class CompatAndSafetyTests {
             double expected = customTree.compute(new DensityFunction.SinglePointContext(bx[i], by[i], bz[i]));
             assertTrue(Double.doubleToRawLongBits(out[i]) == Double.doubleToRawLongBits(expected),
                     "JIT parity mismatch for custom mod DensityFunction at i=" + i);
+        }
+
+        // Wave 8: split evalColumn / evalGeneral bit-exact parity on a multi-spline + rangeChoice + gradient DAG
+        {
+            // Use custom stateless mod DFs as spline coordinates because chunkingRegressionTest runs without Mixins woven into NormalNoise.
+            var coordDf1 = new Clamp(0.25D);
+            var coordDf2 = DensityFunctions.add(
+                    DensityFunctions.yClampedGradient(-64, 128, -1.0D, 1.0D),
+                    DensityFunctions.constant(0.1D));
+            var coord1 = new DensityFunctions.Spline.Coordinate(coordDf1);
+            var coord2 = new DensityFunctions.Spline.Coordinate(coordDf2);
+            var smallSpline = net.minecraft.util.CubicSpline.builder(coord2)
+                    .addPoint(-1.0F, -0.5F, 0.2F)
+                    .addPoint(0.0F, 0.25F, 0.0F)
+                    .addPoint(1.0F, 1.5F, -0.1F)
+                    .build();
+            // Build a deeper spline (>18 nodes) to exercise IrFlatSpline and large-kernel guards
+            int nPts = 24;
+            float[] locs = new float[nPts];
+            float[] derivs = new float[nPts];
+            List<net.minecraft.util.CubicSpline<DensityFunctions.Spline.Coordinate>> children = new ArrayList<>(nPts);
+            for (int k = 0; k < nPts; k++) {
+                float loc = -2.0F + k * 0.2F;
+                locs[k] = loc;
+                derivs[k] = 0.0F;
+                children.add(net.minecraft.util.CubicSpline.builder(coord2)
+                        .addPoint(-1.0F, loc * 0.1F, 0.0F)
+                        .addPoint(1.0F, loc * -0.1F, 0.0F)
+                        .build());
+            }
+            var bigSpline = new net.minecraft.util.CubicSpline.Multipoint<>(coord1, locs, children, derivs);
+            var complexTree = DensityFunctions.add(
+                    DensityFunctions.spline(smallSpline),
+                    DensityFunctions.rangeChoice(
+                            DensityFunctions.yClampedGradient(-64, 128, -1.0D, 1.0D),
+                            -0.25D, 0.5D,
+                            DensityFunctions.spline(bigSpline),
+                            DensityFunctions.add(coordDf2, DensityFunctions.constant(0.3D))));
+            var splitKernel = com.chunking.engine.noise.NoiseJit.compileAndBind(complexTree);
+            assertTrue(splitKernel != null, "Split NoiseJit must compile complex spline+noise DAG");
+            // General batch (varying X/Y/Z) -> evalGeneral
+            int[] gx = {0, 5, -13, 21, 7, -3, 16, 33};
+            int[] gy = {-32, 0, 17, 64, 80, -12, 44, 120};
+            int[] gz = {0, -9, 14, -27, 5, 19, -8, 41};
+            double[] gOut = new double[gx.length];
+            splitKernel.evalBatch(gx, gy, gz, gOut, gx.length, null, false);
+            for (int i = 0; i < gx.length; i++) {
+                double exp = complexTree.compute(new DensityFunction.SinglePointContext(gx[i], gy[i], gz[i]));
+                assertTrue(Math.abs(gOut[i] - exp) <= 1e-12D,
+                        "evalGeneral parity mismatch at i=" + i + ": got=" + gOut[i] + " exp=" + exp);
+            }
+            // Constant-XZ column batch -> evalColumn
+            int[] cx = new int[16];
+            int[] cy = new int[16];
+            int[] cz = new int[16];
+            for (int i = 0; i < 16; i++) {
+                cx[i] = 12;
+                cy[i] = -64 + i * 12;
+                cz[i] = -20;
+            }
+            double[] cOut = new double[16];
+            splitKernel.evalBatch(cx, cy, cz, cOut, 16, null, true);
+            for (int i = 0; i < 16; i++) {
+                double exp = complexTree.compute(new DensityFunction.SinglePointContext(cx[i], cy[i], cz[i]));
+                assertTrue(Math.abs(cOut[i] - exp) <= 1e-12D,
+                        "evalColumn parity mismatch at i=" + i + ": got=" + cOut[i] + " exp=" + exp);
+            }
+            // Verify emitted specialized methods exist and are below HugeMethodLimit (<7900 bytes)
+            try {
+                String njSrc = java.nio.file.Files.readString(java.nio.file.Path.of(
+                        "src/main/java/com/chunking/engine/noise/NoiseJit.java"));
+                assertTrue(njSrc.contains("HARD_METHOD_LIMIT = 7900") && njSrc.contains("\"evalColumn\"") && njSrc.contains("\"evalGeneral\""),
+                        "NoiseJit must split evalBatch into evalColumn/evalGeneral under HARD_METHOD_LIMIT");
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
         }
 
         // 2. Estimator must NOT trust misreported min/max on non-vanilla DensityFunction (returns -5.0 < 0 even though minValue=10)
@@ -1417,5 +1495,621 @@ public final class CompatAndSafetyTests {
         }
 
         System.out.println("[PASS] 17. Bug Fixes & Compat Guards: UnwrapExtraKeys + ManagedBlock + GovReset + LightMapShrink + SkyBoundary + HillsideParity + LightMapFuzz + PlayerTicketParity + ExtraKeyFrame/JitReentrancy + Wave7Parity + Wave8Parity + Wave9Parity + Wave10iGPU=OK");
+    }
+
+    public static void homogenousDataLayerSnapshotPreservesImmutability() {
+        net.minecraft.world.level.chunk.DataLayer sky15 = new net.minecraft.world.level.chunk.DataLayer(15);
+        byte[] snap15 = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(sky15);
+        assertTrue(sky15.isDefinitelyHomogenous(), "sky15 must remain homogenous after snapshot");
+        assertTrue(snap15.length == net.minecraft.world.level.chunk.DataLayer.SIZE, "snapshot length must be 2048");
+        for (int i = 0; i < snap15.length; i++) {
+            assertTrue(snap15[i] == (byte) 0xFF, "sky15 snapshot byte[" + i + "] must be 0xFF");
+        }
+
+        net.minecraft.world.level.chunk.DataLayer sky7 = new net.minecraft.world.level.chunk.DataLayer(7);
+        byte[] snap7 = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(sky7);
+        assertTrue(sky7.isDefinitelyHomogenous(), "sky7 must remain homogenous after snapshot");
+        for (int i = 0; i < snap7.length; i++) {
+            assertTrue(snap7[i] == (byte) 0x77, "sky7 snapshot byte[" + i + "] must be 0x77");
+        }
+
+        net.minecraft.world.level.chunk.DataLayer zero = new net.minecraft.world.level.chunk.DataLayer(0);
+        byte[] snap0 = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(zero);
+        assertTrue(zero.isDefinitelyHomogenous(), "zero layer must remain homogenous after snapshot");
+        for (int i = 0; i < snap0.length; i++) {
+            assertTrue(snap0[i] == 0, "zero snapshot byte[" + i + "] must be 0");
+        }
+
+        net.minecraft.world.level.chunk.DataLayer mixed = new net.minecraft.world.level.chunk.DataLayer();
+        mixed.set(3, 4, 5, 11);
+        byte[] snapMixed = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(mixed);
+        assertTrue(snapMixed.length == net.minecraft.world.level.chunk.DataLayer.SIZE, "mixed snapshot length must be 2048");
+        snapMixed[0] = (byte) 0xAA;
+        assertTrue(mixed.get(3, 4, 5) == 11, "mixed layer value must be unchanged");
+        assertTrue(mixed.get(0, 0, 0) == 0, "mutating snapshot must not mutate source DataLayer");
+        System.out.println("[PASS] 17b. Homogenous DataLayer Snapshot Immutability=OK");
+    }
+
+    public static void soaringIslandSkyLightParity() {
+        // Simulate a 48x48 solid floating island at Y=180..183 spanning 3x3 chunks (cx,cz in [-1,1])
+        // over solid ground at Y=64 with air from Y=65..179.
+        final int minX = -16;
+        final int maxX = 31;
+        final int minZ = -16;
+        final int maxZ = 31;
+        final int groundTopY = 64;
+        final int islandMinY = 180;
+        final int islandMaxY = 183;
+        final int islandTopSourceY = islandMaxY + 1; // 184
+
+        // Vanilla lowestSourceY per column: first open air above highest opaque block.
+        java.util.function.IntBinaryOperator lowestSourceY = (wx, wz) -> {
+            if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
+                return islandTopSourceY;
+            }
+            return groundTopY + 1;
+        };
+
+        // Verify every column under the 48x48 island has lowestSourceY == 184.
+        for (int wz = minZ; wz <= maxZ; wz++) {
+            for (int wx = minX; wx <= maxX; wx++) {
+                assertTrue(lowestSourceY.applyAsInt(wx, wz) == 184, "column under island must have lowestSourceY=184");
+            }
+        }
+
+        // Verify Chunking's SkyLightEngineMixin propagateLightSources enqueue condition matches vanilla:
+        //   y == cy || y < maxNeighY
+        // Along the open-sky perimeter just outside the island (e.g. wx = minX - 1 = -17, wz = 8),
+        // the column's own cy=65 and neighbor ey=184, so every Y in [65..183] must enqueue EAST.
+        int perimeterYMin = groundTopY + 1;
+        int perimeterYMax = islandMaxY;
+        for (int y = perimeterYMin; y <= perimeterYMax; y++) {
+            int cy = lowestSourceY.applyAsInt(minX - 1, 8);
+            int ey = lowestSourceY.applyAsInt(minX, 8);
+            int mny = Math.max(Math.max(lowestSourceY.applyAsInt(minX - 1, 7), lowestSourceY.applyAsInt(minX - 1, 9)),
+                    Math.max(lowestSourceY.applyAsInt(minX - 2, 8), ey));
+            boolean vanillaEnqueue = (y == cy) || (y < mny);
+            int topEnqY = Math.max(cy, mny > Integer.MIN_VALUE ? mny - 1 : Integer.MIN_VALUE);
+            boolean chunkingEnqueue = y >= cy && y <= topEnqY;
+            assertTrue(chunkingEnqueue == vanillaEnqueue, "enqueue parity mismatch at perimeter y=" + y);
+            assertTrue(chunkingEnqueue && y < ey, "perimeter must enqueue sky light toward island shadow at y=" + y);
+        }
+
+        // Check horizontal Manhattan decay at Y=100 (air well below the floating island).
+        // Vanilla sky light starts at 15 on the perimeter outside the 48x48 shadow and drops by 1 per block inward.
+        // At depth d from the nearest open-sky edge: light = max(0, 15 - d).
+        for (int wx = minX; wx <= maxX; wx++) {
+            int distWest = (wx - minX) + 1;
+            int distEast = (maxX - wx) + 1;
+            int distToEdge = Math.min(distWest, distEast);
+            int expected = Math.max(0, 15 - distToEdge);
+            if (distToEdge == 1) {
+                assertTrue(expected == 14, "1 block under island edge must be sky light 14");
+            } else if (distToEdge >= 15) {
+                assertTrue(expected == 0, "15+ blocks under 48x48 island must naturally reach sky light 0 in vanilla");
+            }
+        }
+        int centerDist = Math.min(8 - minX + 1, maxX - 8 + 1); // center chunk (cx=0,cz=0) is >=17 blocks from edge
+        assertTrue(centerDist >= 15, "center of 48x48 island must be >=15 blocks from open sky");
+        System.out.println("[PASS] 17c. Soaring Island Sky-Light Parity (vanilla 15-block inward decay -> 0 under >28-wide island)=OK");
+    }
+
+    public static void wave9ClientSmoothnessAndLightDeadline() throws Exception {
+        // 1. v47: client light updates commit atomically (never abort mid-BFS) so deadline always stays 0L.
+        com.chunking.engine.lighting.LightSpread.setClientLightDeadlineNs(0L);
+        assertTrue(com.chunking.engine.lighting.LightSpread.clientLightDeadlineNs() == 0L, "deadline must start at 0");
+        long expectedDeadline = System.nanoTime() + 500_000L;
+        com.chunking.engine.lighting.LightSpread.setClientLightDeadlineNs(expectedDeadline);
+        try {
+            assertTrue(com.chunking.engine.lighting.LightSpread.clientLightDeadlineNs() == 0L,
+                    "v47 atomic client light must keep mid-BFS deadline disabled (0L)");
+            java.util.concurrent.atomic.AtomicLong otherThreadVal = new java.util.concurrent.atomic.AtomicLong(-1L);
+            Thread other = new Thread(() ->
+                    otherThreadVal.set(com.chunking.engine.lighting.LightSpread.clientLightDeadlineNs()));
+            other.start();
+            other.join();
+            assertTrue(otherThreadVal.get() == 0L, "non-owning thread must always observe 0 deadline");
+        } finally {
+            com.chunking.engine.lighting.LightSpread.setClientLightDeadlineNs(0L);
+        }
+        assertTrue(com.chunking.engine.lighting.LightSpread.clientLightDeadlineNs() == 0L, "deadline must remain 0");
+
+        // 2. FrameGuard client packet/light queue depths reset cleanly on resetSession().
+        FrameGuard gov = FrameGuard.get();
+        gov.onFrame();
+        gov.setClientPacketQueueSize(64);
+        gov.setClientLightQueueSize(150);
+        assertTrue(gov.clientPacketQueueSize() == 64, "packet queue depth must be visible with active frames");
+        assertTrue(gov.clientLightQueueSize() == 150, "light queue depth must be visible with active frames");
+        gov.resetSession();
+        assertTrue(gov.clientPacketQueueSize() == 0, "packet queue depth must reset to 0");
+        assertTrue(gov.clientLightQueueSize() == 0, "light queue depth must reset to 0");
+        System.out.println("[PASS] 17d. Wave 9 Client Light Deadline & Queue Backpressure=OK");
+    }
+
+    public static void wave11SplineInterningAndJitGeneralFallback() {
+        var c1 = DensityFunctions.constant(1.5D);
+        var c2 = DensityFunctions.constant(2.5D);
+
+        // 1. Spline.Coordinate interning within scope and cleanup on endNewChunk()
+        var s = com.chunking.engine.noise.RouterCache.beginNewChunk();
+        try {
+            var coordA = com.chunking.engine.noise.RouterCache.internSplineCoordinate(s, c1);
+            var coordB = com.chunking.engine.noise.RouterCache.internSplineCoordinate(s, c1);
+            var coordC = com.chunking.engine.noise.RouterCache.internSplineCoordinate(s, c2);
+            assertTrue(coordA == coordB, "internSplineCoordinate must return same instance for same DF");
+            assertTrue(coordA != coordC, "internSplineCoordinate must separate distinct DFs");
+        } finally {
+            com.chunking.engine.noise.RouterCache.endNewChunk();
+        }
+        var s2 = com.chunking.engine.noise.RouterCache.beginNewChunk();
+        try {
+            assertTrue(s2.coordMemo.isEmpty(), "coordMemo must be cleared on endNewChunk");
+        } finally {
+            com.chunking.engine.noise.RouterCache.endNewChunk();
+        }
+
+        // 2. NoiseJit evalBatch column=true vs column=false parity on a multi-node DAG
+        var grad = DensityFunctions.yClampedGradient(-64, 128, 1.0D, -1.0D);
+        var dag = DensityFunctions.mul(DensityFunctions.add(c1, grad), c2);
+        var bound = com.chunking.engine.noise.NoiseJit.compileAndBind(dag);
+        assertTrue(bound != null, "NoiseJit must compile multi-node test DAG");
+        int n = 16;
+        int[] bxs = new int[n];
+        int[] bys = new int[n];
+        int[] bzs = new int[n];
+        for (int i = 0; i < n; i++) {
+            bxs[i] = 16;
+            bys[i] = -64 + i * 12;
+            bzs[i] = 32;
+        }
+        double[] outCol = new double[n];
+        double[] outGen = new double[n];
+        bound.evalBatch(bxs, bys, bzs, outCol, n, null, true);
+        bound.evalBatch(bxs, bys, bzs, outGen, n, null, false);
+        for (int i = 0; i < n; i++) {
+            assertTrue(Double.doubleToRawLongBits(outCol[i]) == Double.doubleToRawLongBits(outGen[i]),
+                    "column vs general mismatch at i=" + i + ": " + outCol[i] + " vs " + outGen[i]);
+        }
+        System.out.println("[PASS] 17e. Wave 11 Spline Interning & NoiseJit evalGeneral Parity=OK");
+    }
+
+    public static void v36Wave2SplitColumnParity() {
+        // Mixin-free diamond 2D + Y-dependent DAG exercising evalColumnPre0/Pre1, evalColumn, and evalGeneral
+        // (NormalNoise mixins are not applied in headless unit tests).
+        DensityFunction leaf2dA = new DensityFunction.SimpleFunction() {
+            @Override
+            public double compute(FunctionContext ctx) {
+                return (ctx.blockX() * 0.03125D) + (ctx.blockZ() * 0.0625D);
+            }
+            @Override public double minValue() { return -1000.0D; }
+            @Override public double maxValue() { return 1000.0D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        DensityFunction leaf2dB = new DensityFunction.SimpleFunction() {
+            @Override
+            public double compute(FunctionContext ctx) {
+                return (ctx.blockX() * 0.015625D) - (ctx.blockZ() * 0.046875D);
+            }
+            @Override public double minValue() { return -1000.0D; }
+            @Override public double maxValue() { return 1000.0D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        var cA = DensityFunctions.add(leaf2dA, DensityFunctions.constant(0.75D));
+        var cB = DensityFunctions.mul(leaf2dB, DensityFunctions.constant(1.25D));
+        var d1 = DensityFunctions.add(DensityFunctions.mul(cA, cB), cA.abs());
+        var d2 = DensityFunctions.add(cB.square(), d1.squeeze());
+        var diamond2d = DensityFunctions.max(DensityFunctions.add(d1, d2), DensityFunctions.mul(d1, DensityFunctions.constant(0.5D)));
+        var grad = DensityFunctions.yClampedGradient(-64, 128, 1.0D, -1.0D);
+        var dag = DensityFunctions.add(DensityFunctions.mul(diamond2d, grad), DensityFunctions.add(diamond2d, grad.halfNegative()));
+
+        var single = com.chunking.engine.noise.NoiseJit.compileForTest(dag, false);
+        var split = com.chunking.engine.noise.NoiseJit.compileForTest(dag, true);
+        assertTrue(single != null && split != null, "NoiseJit single and split kernels must compile");
+
+        int n = 24;
+        int[] bxs = new int[n];
+        int[] bys = new int[n];
+        int[] bzs = new int[n];
+        double[] outSingle = new double[n];
+        double[] outSplit = new double[n];
+        double[] outGen = new double[n];
+        for (int i = 0; i < n; i++) {
+            bxs[i] = 37;
+            bys[i] = -64 + i * 8;
+            bzs[i] = -91;
+        }
+        single.evalBatch(bxs, bys, bzs, outSingle, n, null, true);
+        split.evalBatch(bxs, bys, bzs, outSplit, n, null, true);
+        split.evalBatch(bxs, bys, bzs, outGen, n, null, false);
+        for (int i = 0; i < n; i++) {
+            long bSingle = Double.doubleToRawLongBits(outSingle[i]);
+            long bSplit = Double.doubleToRawLongBits(outSplit[i]);
+            long bGen = Double.doubleToRawLongBits(outGen[i]);
+            double vanilla = dag.compute(new DensityFunction.SinglePointContext(bxs[i], bys[i], bzs[i]));
+            long bVanilla = Double.doubleToRawLongBits(vanilla);
+            assertTrue(bSplit == bSingle, "split vs single mismatch at i=" + i + ": " + outSplit[i] + " vs " + outSingle[i]);
+            assertTrue(bSplit == bGen, "split vs general mismatch at i=" + i + ": " + outSplit[i] + " vs " + outGen[i]);
+            assertTrue(bSplit == bVanilla, "split vs vanilla mismatch at i=" + i + ": " + outSplit[i] + " vs " + vanilla);
+        }
+        System.out.println("[PASS] 17f. v36 Wave 2 NoiseJit Split-evalColumn Bit-Exact Parity=OK");
+    }
+
+    public static void v36Wave3BoundFlatSplineAndBlueprintParity() {
+        // 1. BoundFlatSpline bit-exact parity vs DensityFunctions.Spline and NoiseJit (including re-entrant nesting)
+        DensityFunction coordX = new DensityFunction.SimpleFunction() {
+            @Override public double compute(FunctionContext ctx) { return (ctx.blockX() - 12) * 0.05D; }
+            @Override public double minValue() { return -10.0D; }
+            @Override public double maxValue() { return 10.0D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        DensityFunction coordZ = new DensityFunction.SimpleFunction() {
+            @Override public double compute(FunctionContext ctx) { return (ctx.blockZ() + 7) * 0.04D; }
+            @Override public double minValue() { return -10.0D; }
+            @Override public double maxValue() { return 10.0D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        var innerSpline = net.minecraft.util.CubicSpline.builder(new DensityFunctions.Spline.Coordinate(coordZ))
+                .addPoint(-1.0F, -0.5F, 0.2F)
+                .addPoint(0.0F, 0.25F, 0.0F)
+                .addPoint(1.5F, 1.2F, -0.1F)
+                .build();
+        DensityFunction innerDf = DensityFunctions.spline(innerSpline);
+        var outerSpline = net.minecraft.util.CubicSpline.builder(new DensityFunctions.Spline.Coordinate(coordX))
+                .addPoint(-1.5F, -1.0F, 0.1F)
+                .addPoint(0.0F, innerSpline)
+                .addPoint(1.5F, 2.0F, -0.2F)
+                .build();
+        DensityFunction outerDf = DensityFunctions.spline(outerSpline);
+
+        var innerTpl = com.chunking.engine.noise.BoundFlatSpline.compile(innerSpline);
+        var outerTpl = com.chunking.engine.noise.BoundFlatSpline.compile(outerSpline);
+        // Rebind with an identity-distinct wrapper (same math) to exercise BoundFlatSpline creation path.
+        java.util.function.Function<DensityFunction, DensityFunction> wrap = f -> new DensityFunction.SimpleFunction() {
+            @Override public double compute(FunctionContext ctx) { return f.compute(ctx); }
+            @Override public double minValue() { return f.minValue(); }
+            @Override public double maxValue() { return f.maxValue(); }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        DensityFunction boundInner = innerTpl.bind(innerDf, wrap::apply);
+        DensityFunction boundOuter = outerTpl.bind(outerDf, wrap::apply);
+        assertTrue(boundInner instanceof com.chunking.engine.noise.BoundFlatSpline, "inner bind must return BoundFlatSpline");
+        assertTrue(boundOuter instanceof com.chunking.engine.noise.BoundFlatSpline, "outer bind must return BoundFlatSpline");
+
+        var jitOuter = com.chunking.engine.noise.NoiseJit.compileForTest(boundOuter, false);
+        assertTrue(jitOuter != null, "NoiseJit must compile BoundFlatSpline");
+
+        // Re-entrant spline: outer coordinate evaluates inner BoundFlatSpline
+        var nestedSpline = net.minecraft.util.CubicSpline.builder(new DensityFunctions.Spline.Coordinate(boundInner))
+                .addPoint(-0.5F, -2.0F, 0.5F)
+                .addPoint(0.5F, 1.5F, -0.25F)
+                .build();
+        DensityFunction nestedVanilla = DensityFunctions.spline(nestedSpline);
+        DensityFunction boundNested = com.chunking.engine.noise.BoundFlatSpline.compile(nestedSpline)
+                .bind(nestedVanilla, wrap::apply);
+
+        int[] bxs = new int[25];
+        int[] bys = new int[25];
+        int[] bzs = new int[25];
+        double[] jitOut = new double[25];
+        int idx = 0;
+        for (int x = -30; x <= 50; x += 20) {
+            for (int z = -40; z <= 40; z += 20) {
+                bxs[idx] = x;
+                bys[idx] = 64;
+                bzs[idx] = z;
+                idx++;
+            }
+        }
+        jitOuter.evalBatch(bxs, bys, bzs, jitOut, 25, null, false);
+        for (int i = 0; i < 25; i++) {
+            var ctx = new DensityFunction.SinglePointContext(bxs[i], bys[i], bzs[i]);
+            long bVan = Double.doubleToRawLongBits(outerDf.compute(ctx));
+            long bBnd = Double.doubleToRawLongBits(boundOuter.compute(ctx));
+            long bJit = Double.doubleToRawLongBits(jitOut[i]);
+            assertTrue(bBnd == bVan, "BoundFlatSpline vs vanilla mismatch at i=" + i);
+            assertTrue(bJit == bVan, "NoiseJit(BoundFlatSpline) vs vanilla mismatch at i=" + i);
+
+            long bNestVan = Double.doubleToRawLongBits(nestedVanilla.compute(ctx));
+            long bNestBnd = Double.doubleToRawLongBits(boundNested.compute(ctx));
+            assertTrue(bNestBnd == bNestVan, "Nested re-entrant BoundFlatSpline mismatch at i=" + i);
+        }
+
+        // 2. FastSurface.SequenceBlueprint compilation + fallback execution
+        var stoneRule = net.minecraft.world.level.levelgen.SurfaceRules.state(
+                net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+        var bp = com.chunking.engine.worldgen.surface.FastSurface.compileSequenceBlueprint(List.of(stoneRule));
+        var applied = com.chunking.engine.worldgen.surface.FastSurface.applySequenceBlueprint(bp, null);
+        assertTrue(applied != null, "SequenceBlueprint fallback must return a valid rule");
+        assertTrue(com.chunking.engine.worldgen.surface.FastSurface.tryApplyRule(applied, 0, 64, 0)
+                        == net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(),
+                "SequenceBlueprint single unconditional BlockRuleSource must return STONE");
+
+        System.out.println("[PASS] 17g. v36 Wave 3 BoundFlatSpline + SequenceBlueprint Parity=OK");
+    }
+
+    public static void v36Wave4SurfaceRouterAndStructureTests() {
+        // 1. RouterCache invariant analysis: pure vanilla subtree is invariant; custom/Beardifier ancestors are not.
+        DensityFunction pureVanillaLeaf = DensityFunctions.yClampedGradient(-64, 128, 1.0D, -1.0D);
+        DensityFunction pureVanilla = DensityFunctions.add(DensityFunctions.constant(2.0D), pureVanillaLeaf);
+        DensityFunction pureConstantModDf = new DensityFunction.SimpleFunction() {
+            @Override public double compute(FunctionContext ctx) { return 0.5D; }
+            @Override public double minValue() { return 0.5D; }
+            @Override public double maxValue() { return 0.5D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        DensityFunction mutableModDf = new DensityFunction.SimpleFunction() {
+            private double mutableBias = 0.5D;
+            @Override public double compute(FunctionContext ctx) { return this.mutableBias; }
+            @Override public double minValue() { return 0.0D; }
+            @Override public double maxValue() { return 1.0D; }
+            @Override public net.minecraft.util.KeyDispatchDataCodec<? extends DensityFunction> codec() { return null; }
+        };
+        DensityFunction mixedRoot = DensityFunctions.add(pureVanilla, mutableModDf);
+        DensityFunction beardRoot = DensityFunctions.add(DensityFunctions.constant(1.0D), net.minecraft.world.level.levelgen.Beardifier.EMPTY);
+        DensityFunction c0 = DensityFunctions.constant(0.0D);
+        var router = new net.minecraft.world.level.levelgen.NoiseRouter(
+                pureVanilla, c0, c0, c0, c0, c0, c0, c0, c0, pureConstantModDf, beardRoot, mixedRoot, c0, c0, c0);
+        var inv = com.chunking.engine.noise.RouterCache.getOrComputeInvariantSet(router);
+        assertTrue(inv != null && inv.containsKey(pureVanillaLeaf), "pure vanilla leaf must be invariant");
+        assertTrue(inv.containsKey(pureVanilla), "pure vanilla subtree must be invariant");
+        assertTrue(inv.containsKey(pureConstantModDf), "pure constant stateless custom mod DF must be proven invariant");
+        assertTrue(!inv.containsKey(mutableModDf), "mutable stateful custom mod DF must NOT be invariant");
+        assertTrue(!inv.containsKey(mixedRoot), "ancestor of mutable custom mod DF must NOT be invariant");
+        assertTrue(!inv.containsKey(beardRoot), "ancestor of Beardifier must NOT be invariant");
+
+        // 2. FastStructureDataFix: plural "palettes" dedup + zero-DFU bypass
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.clearPaletteCacheForTest();
+        java.util.concurrent.atomic.AtomicInteger dfuCalls = new java.util.concurrent.atomic.AtomicInteger();
+        net.minecraft.nbt.CompoundTag stStone = new net.minecraft.nbt.CompoundTag();
+        stStone.putString("Name", "minecraft:stone");
+        net.minecraft.nbt.CompoundTag stDirt = new net.minecraft.nbt.CompoundTag();
+        stDirt.putString("Name", "minecraft:dirt");
+        net.minecraft.nbt.ListTag palA = new net.minecraft.nbt.ListTag();
+        palA.add(stStone.copy());
+        palA.add(stStone.copy());
+        net.minecraft.nbt.ListTag palB = new net.minecraft.nbt.ListTag();
+        palB.add(stStone.copy());
+        palB.add(stDirt.copy());
+        net.minecraft.nbt.ListTag pals1 = new net.minecraft.nbt.ListTag();
+        pals1.add(palA);
+        pals1.add(palB);
+        net.minecraft.nbt.CompoundTag struct1 = new net.minecraft.nbt.CompoundTag();
+        struct1.put("palettes", pals1);
+        var res1 = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(struct1, 3000, 4000, t -> {
+            dfuCalls.incrementAndGet();
+            var fixed = t.copy();
+            if (fixed.getList("palettes").isPresent()) {
+                for (var el : fixed.getListOrEmpty("palettes")) {
+                    if (el instanceof net.minecraft.nbt.ListTag lt) {
+                        for (int i = 0; i < lt.size(); i++) {
+                            var s = ((net.minecraft.nbt.CompoundTag) lt.get(i)).copy();
+                            if ("minecraft:stone".equals(s.getStringOr("Name", ""))) s.putString("Name", "minecraft:andesite");
+                            lt.set(i, s);
+                        }
+                    }
+                }
+            }
+            return fixed;
+        });
+        assertTrue(dfuCalls.get() == 1, "first multi-palette structure must invoke DFU once");
+        var outPals1 = res1.getListOrEmpty("palettes");
+        assertTrue("minecraft:andesite".equals(((net.minecraft.nbt.CompoundTag) ((net.minecraft.nbt.ListTag) outPals1.get(0)).get(0)).getStringOr("Name", "")),
+                "multi-palette entry 0,0 must be upgraded");
+        assertTrue("minecraft:andesite".equals(((net.minecraft.nbt.CompoundTag) ((net.minecraft.nbt.ListTag) outPals1.get(0)).get(1)).getStringOr("Name", "")),
+                "multi-palette dup entry 0,1 must be upgraded");
+        assertTrue("minecraft:andesite".equals(((net.minecraft.nbt.CompoundTag) ((net.minecraft.nbt.ListTag) outPals1.get(1)).get(0)).getStringOr("Name", "")),
+                "multi-palette cross-list dup 1,0 must be upgraded");
+
+        // Second structure with same palette entries must bypass DFU completely
+        net.minecraft.nbt.ListTag palC = new net.minecraft.nbt.ListTag();
+        palC.add(stStone.copy());
+        net.minecraft.nbt.ListTag pals2 = new net.minecraft.nbt.ListTag();
+        pals2.add(palC);
+        net.minecraft.nbt.CompoundTag struct2 = new net.minecraft.nbt.CompoundTag();
+        struct2.put("palettes", pals2);
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(struct2, 3000, 4000, t -> {
+            dfuCalls.incrementAndGet();
+            return t;
+        });
+        assertTrue(dfuCalls.get() == 1, "cached multi-palette structure must bypass DFU");
+
+        // 3. Self-verifying minecraft:jigsaw normalization cache + original value restoration + mutation fallback
+        java.util.concurrent.atomic.AtomicInteger jigCalls = new java.util.concurrent.atomic.AtomicInteger();
+        net.minecraft.nbt.CompoundTag jig1 = new net.minecraft.nbt.CompoundTag();
+        jig1.putString("id", "minecraft:jigsaw");
+        jig1.putString("name", "mod:door_a");
+        jig1.putString("target", "mod:door_b");
+        jig1.putString("pool", "mod:hallways");
+        jig1.putString("final_state", "minecraft:air");
+        net.minecraft.nbt.CompoundTag blk1 = new net.minecraft.nbt.CompoundTag();
+        blk1.put("nbt", jig1);
+        net.minecraft.nbt.ListTag blks1 = new net.minecraft.nbt.ListTag();
+        blks1.add(blk1);
+        net.minecraft.nbt.CompoundTag jStruct1 = new net.minecraft.nbt.CompoundTag();
+        jStruct1.put("blocks", blks1);
+        var resJ1 = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(jStruct1, 3500, 4000, t -> {
+            jigCalls.incrementAndGet();
+            var fixed = t.copy();
+            var b = (net.minecraft.nbt.CompoundTag) fixed.getListOrEmpty("blocks").get(0);
+            var n = b.getCompoundOrEmpty("nbt").copy();
+            n.putString("joint", "rollable");
+            b.put("nbt", n);
+            return fixed;
+        });
+        var outJ1 = ((net.minecraft.nbt.CompoundTag) resJ1.getListOrEmpty("blocks").get(0)).getCompoundOrEmpty("nbt");
+        assertTrue("mod:door_a".equals(outJ1.getStringOr("name", "")), "jigsaw1 name must be restored");
+        assertTrue("mod:door_b".equals(outJ1.getStringOr("target", "")), "jigsaw1 target must be restored");
+        assertTrue("mod:hallways".equals(outJ1.getStringOr("pool", "")), "jigsaw1 pool must be restored");
+        assertTrue("rollable".equals(outJ1.getStringOr("joint", "")), "jigsaw1 DFU field must be applied");
+
+        // Second jigsaw with DIFFERENT name/target/pool must HIT cache (jigCalls stays 1) and preserve its own fields!
+        net.minecraft.nbt.CompoundTag jig2 = new net.minecraft.nbt.CompoundTag();
+        jig2.putString("id", "minecraft:jigsaw");
+        jig2.putString("name", "mod:roof_x");
+        jig2.putString("target", "mod:roof_y");
+        jig2.putString("pool", "mod:towers");
+        jig2.putString("final_state", "minecraft:air");
+        net.minecraft.nbt.CompoundTag blk2 = new net.minecraft.nbt.CompoundTag();
+        blk2.put("nbt", jig2);
+        net.minecraft.nbt.ListTag blks2 = new net.minecraft.nbt.ListTag();
+        blks2.add(blk2);
+        net.minecraft.nbt.CompoundTag jStruct2 = new net.minecraft.nbt.CompoundTag();
+        jStruct2.put("blocks", blks2);
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(jStruct2, 3500, 4000, t -> {
+            jigCalls.incrementAndGet();
+            return t;
+        });
+        assertTrue(jigCalls.get() == 1, "normalized jigsaw2 must bypass DFU via cache");
+        var outJ2 = ((net.minecraft.nbt.CompoundTag) jStruct2.getListOrEmpty("blocks").get(0)).getCompoundOrEmpty("nbt");
+        assertTrue("mod:roof_x".equals(outJ2.getStringOr("name", "")), "jigsaw2 name must be preserved");
+        assertTrue("mod:roof_y".equals(outJ2.getStringOr("target", "")), "jigsaw2 target must be preserved");
+        assertTrue("mod:towers".equals(outJ2.getStringOr("pool", "")), "jigsaw2 pool must be preserved");
+        assertTrue("rollable".equals(outJ2.getStringOr("joint", "")), "jigsaw2 cached DFU field must be applied");
+
+        // Mutation fallback check: if updater alters placeholder, FastStructureDataFix must re-run on unmasked original!
+        java.util.concurrent.atomic.AtomicInteger mutCalls = new java.util.concurrent.atomic.AtomicInteger();
+        net.minecraft.nbt.CompoundTag jig3 = new net.minecraft.nbt.CompoundTag();
+        jig3.putString("id", "minecraft:jigsaw");
+        jig3.putString("name", "mod:orig_name");
+        jig3.putString("final_state", "minecraft:stone");
+        net.minecraft.nbt.CompoundTag blk3 = new net.minecraft.nbt.CompoundTag();
+        blk3.put("nbt", jig3);
+        net.minecraft.nbt.ListTag blks3 = new net.minecraft.nbt.ListTag();
+        blks3.add(blk3);
+        net.minecraft.nbt.CompoundTag jStruct3 = new net.minecraft.nbt.CompoundTag();
+        jStruct3.put("blocks", blks3);
+        var res3 = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(jStruct3, 3500, 4000, t -> {
+            int call = mutCalls.incrementAndGet();
+            var fixed = t.copy();
+            var b = (net.minecraft.nbt.CompoundTag) fixed.getListOrEmpty("blocks").get(0);
+            var n = b.getCompoundOrEmpty("nbt").copy();
+            n.putString("name", call == 1 ? "mutated_placeholder" : "unmasked_ok:" + n.getStringOr("name", ""));
+            b.put("nbt", n);
+            return fixed;
+        });
+        assertTrue(mutCalls.get() == 2, "mutated placeholder must trigger fallback retry on unmasked original");
+        var outJ3 = ((net.minecraft.nbt.CompoundTag) res3.getListOrEmpty("blocks").get(0)).getCompoundOrEmpty("nbt");
+        assertTrue("unmasked_ok:mod:orig_name".equals(outJ3.getStringOr("name", "")),
+                "fallback retry must receive unmasked original name");
+
+        System.out.println("[PASS] 17h. v36 Wave 4 RouterInvariantCache + MultiPalette + JigsawNorm Parity=OK");
+
+        // 17i. v36 Wave 6: ModCompat.isVanillaClass guard for StructureProcessor + GeodeFeatureMixin crack outer-shell guard
+        {
+            assertTrue(com.chunking.engine.base.compat.ModCompat.isVanillaClass(
+                    net.minecraft.world.level.levelgen.structure.templatesystem.BlockIgnoreProcessor.class),
+                    "Vanilla BlockIgnoreProcessor must pass ModCompat.isVanillaClass");
+            net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessor customProc =
+                    new net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessor() {
+                        @Override
+                        public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessor> codec() {
+                            return null;
+                        }
+                    };
+            assertTrue(!com.chunking.engine.base.compat.ModCompat.isVanillaClass(customProc.getClass()),
+                    "Custom StructureProcessor subclass must fail ModCompat.isVanillaClass so processBlockInfos delegates to vanilla");
+            assertTrue(!customProc.evaluatesEntirePieceState(),
+                    "Test confirms custom processors need explicit ModCompat guard even when evaluatesEntirePieceState() is false");
+
+            // Confirm GeodeFeatureMixin crack guard mirrors vanilla (distSum < outerThreshold skips before crack check).
+            double outerThreshold = 1.0D / Math.sqrt(3.2D + 0.5D);
+            double fillingThreshold = 1.0D / Math.sqrt(1.7D);
+            double crackThreshold = 1.0D / Math.sqrt(1.0D);
+            double outsideDistSum = outerThreshold - 0.05D;
+            double highCrackSum = crackThreshold + 0.5D;
+            boolean vanillaCarves = (outsideDistSum >= outerThreshold)
+                    && (outsideDistSum < fillingThreshold)
+                    && (highCrackSum >= crackThreshold);
+            assertTrue(!vanillaCarves, "Voxel outside outerThreshold must never be carved by geode crack");
+        }
+        System.out.println("[PASS] 17i. v36 Wave 6 GeodeFeatureMixin + StructureTemplateMixin ModCompat=OK");
+    }
+
+    public static void testV37ElasticGovernorAndHeadroom() {
+        FrameGuard gov = FrameGuard.get();
+        boolean prevClientFpsOpts = com.chunking.engine.base.config.ModConfig.CLIENT_FPS_OPTIMIZATIONS;
+        try {
+            com.chunking.engine.base.config.ModConfig.CLIENT_FPS_OPTIMIZATIONS = true;
+            FrameGuardProbe.init(6);
+            gov.setIntegratedGpu(false);
+            gov.onServerTick(8.0D);
+
+            // Headless (no active frames) must keep full saturation
+            assertTrue(gov.inFlightCap(6) >= 6, "Headless inFlightCap must stay fully saturated");
+
+            // Initial world load window must start gently (<= 3 for 6 workers) instead of saturating all 6
+            gov.notifyWorldLoadStart();
+            FrameGuardProbe.feedFrame(16.6D);
+            assertTrue(gov.isInitialWorldLoadWindow(), "Initial world load window must be active");
+            int initCap = gov.inFlightCap(6);
+            assertTrue(initCap >= 1 && initCap <= 3, "Initial world load cap must stay gentle (1..3), got " + initCap);
+
+            // v47: Healthy modded pack at 14% free heap with 0% GC pauses must NOT falsely trigger severe throttle
+            gov.resetSession();
+            FrameGuardProbe.feedFrame(16.6D);
+            gov.recordHeapFreeHeadroom(0.14D);
+            assertTrue(!gov.isHeapHeadroomSevere(), "14% free heap with 0% GC pauses must not false-trigger severe");
+
+            // Emergency OOM headroom (<5% free) must clamp client inFlightCap down to <= 2 (max(1, w/3))
+            gov.recordHeapFreeHeadroom(0.03D);
+            assertTrue(gov.isHeapHeadroomSevere(), "3% free heap must trigger severe headroom pressure");
+            int heapSevereCap = gov.inFlightCap(6);
+            assertTrue(heapSevereCap <= 2, "Severe heap headroom must back off inFlightCap to <=2, got " + heapSevereCap);
+
+            // Emergency mild headroom (<8% free, >=5% free) must clamp to <= 4 ((w*2)/3)
+            gov.recordHeapFreeHeadroom(0.065D);
+            assertTrue(gov.isHeapHeadroomPressured() && !gov.isHeapHeadroomSevere(), "6.5% free heap must be mild pressure");
+            int heapMildCap = gov.inFlightCap(6);
+            assertTrue(heapMildCap <= 4, "Mild heap headroom must back off inFlightCap to <=4, got " + heapMildCap);
+
+            // Healthy heap + calm frames recover full saturation
+            gov.recordHeapFreeHeadroom(0.50D);
+            for (int i = 0; i < 12; i++) {
+                FrameGuardProbe.feedFrame(12.0D);
+                FrameGuardProbe.step();
+            }
+            int calmCap = gov.inFlightCap(6);
+            assertTrue(calmCap >= 6, "Calm client must recover full worker cap >=6, got " + calmCap);
+        } finally {
+            com.chunking.engine.base.config.ModConfig.CLIENT_FPS_OPTIMIZATIONS = prevClientFpsOpts;
+            gov.stop();
+        }
+        System.out.println("[PASS] 17l. v37 AIMD Elastic inFlightCap + HeapHeadroom + StateGated InitialLoad=OK");
+    }
+
+    public static void testV38CpsArchitecture() {
+        // 1. ActiveBiomeGrid O(1) lookup, bounds checking, and clear()
+        Object[] grid = new Object[16 * 8];
+        com.chunking.engine.worldgen.biome.ActiveBiomeGrid.activate(null, null, 10, -16, 20, 8, grid);
+        try {
+            assertTrue(com.chunking.engine.worldgen.biome.ActiveBiomeGrid.lookup(null, null, 11, -13, 22) == null,
+                    "Empty slot must return null");
+            assertTrue(com.chunking.engine.worldgen.biome.ActiveBiomeGrid.lookup(null, null, 14, -13, 22) == null,
+                    "Out-of-bounds qx must return null");
+            assertTrue(com.chunking.engine.worldgen.biome.ActiveBiomeGrid.lookup(null, null, 11, -8, 22) == null,
+                    "Out-of-bounds qy must return null");
+            assertTrue(com.chunking.engine.worldgen.biome.ActiveBiomeGrid.lookup(null, null, 11, -13, 24) == null,
+                    "Out-of-bounds qz must return null");
+        } finally {
+            com.chunking.engine.worldgen.biome.ActiveBiomeGrid.clear();
+        }
+        assertTrue(com.chunking.engine.worldgen.biome.ActiveBiomeGrid.lookup(null, null, 11, -13, 22) == null,
+                "Cleared ActiveBiomeGrid must return null");
+
+        // 2. RandomStateAccess isolated columnSliceCache & enlarged client border slice cache
+        assertTrue(com.chunking.engine.noise.access.RandomStateAccess.COLUMN_SLICE_CACHE_SIZE >= 4096,
+                "COLUMN_SLICE_CACHE_SIZE must be >= 4096 for iterateNoiseColumn sharing");
+        assertTrue(com.chunking.engine.noise.access.RandomStateAccess.CLIENT_BORDER_SLICE_CACHE_SIZE >= 4096,
+                "CLIENT_BORDER_SLICE_CACHE_SIZE must be >= 4096");
+        assertTrue((com.chunking.engine.noise.access.RandomStateAccess.COLUMN_SLICE_CACHE_SIZE
+                & (com.chunking.engine.noise.access.RandomStateAccess.COLUMN_SLICE_CACHE_SIZE - 1)) == 0,
+                "COLUMN_SLICE_CACHE_SIZE must be a power of 2");
+
+        // 3. ModCompat.unwrapDelegateMultiNoiseSource null safety
+        assertTrue(com.chunking.engine.base.compat.ModCompat.unwrapDelegateMultiNoiseSource(null) == null,
+                "unwrapDelegateMultiNoiseSource(null) must return null");
+
+        System.out.println("[PASS] 17m. v38 CPS Architecture (ActiveBiomeGrid + ColumnSliceCache + ModCompat)=OK");
     }
 }

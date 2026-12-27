@@ -114,7 +114,7 @@ public abstract class StructureCheckMixin {
             CallbackInfoReturnable<StructureCheckResult> cir
     ) {
         if (this.storageAccess instanceof RegionStorageAccess access
-                && !access.chunking$hasRegionFileOnDisk(pos.getRegionX(), pos.getRegionZ())) {
+                && !access.chunking$hasChunkInStorage(pos.x(), pos.z())) {
             cir.setReturnValue(null);
         }
     }

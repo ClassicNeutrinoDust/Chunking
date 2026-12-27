@@ -36,7 +36,7 @@ public abstract class ClientLevelAnimateMixin {
         }
     };
 
-    @Redirect(
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = "doAnimateTick",
             at = @At(
                     value = "INVOKE",
@@ -48,7 +48,8 @@ public abstract class ClientLevelAnimateMixin {
             BlockState state,
             Level level,
             BlockPos pos,
-            RandomSource random
+            RandomSource random,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original
     ) {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             this.chunking$lastAnimateState = state;
@@ -56,17 +57,21 @@ public abstract class ClientLevelAnimateMixin {
                 return;
             }
         }
-        block.animateTick(state, level, pos, random);
+        original.call(block, state, level, pos, random);
     }
 
-    @Redirect(
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = "doAnimateTick",
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/ClientLevel;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"
             )
     )
-    private FluidState chunking$reuseBlockFluidState(ClientLevel instance, BlockPos pos) {
+    private FluidState chunking$reuseBlockFluidState(
+            ClientLevel instance,
+            BlockPos pos,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<FluidState> original
+    ) {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             BlockState state = this.chunking$lastAnimateState;
             this.chunking$lastAnimateState = null;
@@ -74,7 +79,7 @@ public abstract class ClientLevelAnimateMixin {
                 return state.getFluidState();
             }
         }
-        return instance.getFluidState(pos);
+        return original.call(instance, pos);
     }
 
     @Inject(method = "doAnimateTick", at = @At("RETURN"))

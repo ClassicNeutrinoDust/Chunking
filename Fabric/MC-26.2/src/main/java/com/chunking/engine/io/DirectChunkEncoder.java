@@ -40,14 +40,26 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.ticks.SavedTick;
 import net.minecraft.world.ticks.TickPriority;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.RecordComponent;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -57,7 +69,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 // upgrade/blending chunk so vanilla SerializableChunkData.write() handles edge cases with zero
 // corruption risk.
 public final class DirectChunkEncoder {
+    private static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
     private static final int MAX_ID_CACHE = 4096;
+    private static final String[] MIXIN_INJECTION_PREFIXES = {
+            "handler$",
+            "redirect$",
+            "wrapOperation$",
+            "wrapWithCondition$",
+            "modifyArg$",
+            "modifyArgs$",
+            "modifyVariable$",
+            "modifyExpressionValue$",
+            "mixinextras$"
+    };
 
     private static final ConcurrentHashMap<ChunkStatus, String> STATUS_ID_CACHE = new ConcurrentHashMap<>(32);
     private static final ConcurrentHashMap<Block, String> BLOCK_ID_CACHE = new ConcurrentHashMap<>(512);
@@ -83,16 +107,221 @@ public final class DirectChunkEncoder {
     private static final ThreadLocal<SectionScratch> SECTION_SCRATCH =
             ThreadLocal.withInitial(SectionScratch::new);
 
+    private static final Class<?> ATTACHMENT_TARGET_IMPL;
+    private static final MethodHandle CHUNK_HAS_PERSISTENT_ATTACHMENTS;
+    private static final MethodHandle CHUNK_GET_ATTACHMENTS;
+    private static final Field[] SERIALIZED_ATTACHMENT_FIELDS;
+    private static final boolean CHUNKING$FOREIGN_SERIALIZER_MOD;
+
+    static {
+        Class<?> implClass = null;
+        MethodHandle hasPersistent = null;
+        MethodHandle getAttachments = null;
+        try {
+            implClass = Class.forName(
+                    "net.fabricmc.fabric.impl.attachment.AttachmentTargetImpl",
+                    false,
+                    DirectChunkEncoder.class.getClassLoader());
+            MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+            try {
+                hasPersistent = lookup.findVirtual(
+                        implClass,
+                        "fabric_hasPersistentAttachments",
+                        MethodType.methodType(boolean.class));
+            } catch (NoSuchMethodException | IllegalAccessException ignored) {
+            }
+            if (hasPersistent == null) {
+                try {
+                    getAttachments = lookup.findVirtual(
+                            implClass,
+                            "fabric_getAttachments",
+                            MethodType.methodType(Map.class));
+                } catch (NoSuchMethodException | IllegalAccessException ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        ATTACHMENT_TARGET_IMPL = implClass;
+        CHUNK_HAS_PERSISTENT_ATTACHMENTS = hasPersistent;
+        CHUNK_GET_ATTACHMENTS = getAttachments;
+
+        ArrayList<Field> found = new ArrayList<>(2);
+        try {
+            for (Field f : SerializableChunkData.class.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                if (f.getName().toLowerCase(Locale.ROOT).contains("attachment")) {
+                    f.setAccessible(true);
+                    found.add(f);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        SERIALIZED_ATTACHMENT_FIELDS = found.isEmpty() ? new Field[0] : found.toArray(new Field[0]);
+        CHUNKING$FOREIGN_SERIALIZER_MOD = detectForeignSerializerMod();
+    }
+
+    private static boolean detectForeignSerializerMod() {
+        try {
+            RecordComponent[] components = SerializableChunkData.class.getRecordComponents();
+            Set<String> allowedFields = new HashSet<>();
+            if (components != null) {
+                for (RecordComponent rc : components) {
+                    allowedFields.add(rc.getName());
+                }
+            }
+            for (Field f : SerializableChunkData.class.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                String name = f.getName();
+                if (allowedFields.contains(name) || isKnownCompatibleField(name)) {
+                    continue;
+                }
+                LOGGER.info(
+                        "DirectChunkEncoder disabled: detected foreign field '{}' on SerializableChunkData",
+                        name);
+                return true;
+            }
+        } catch (Throwable t) {
+            LOGGER.info("DirectChunkEncoder disabled: failed to inspect SerializableChunkData fields", t);
+            return true;
+        }
+        try {
+            for (Method m : SerializableChunkData.class.getDeclaredMethods()) {
+                org.spongepowered.asm.mixin.transformer.meta.MixinMerged merged =
+                        m.getAnnotation(org.spongepowered.asm.mixin.transformer.meta.MixinMerged.class);
+                if (merged != null) {
+                    String mixinCls = merged.mixin();
+                    if (ModCompat.isInterfaceMixin(SerializableChunkData.class, mixinCls)) {
+                        continue;
+                    }
+                    if (!ModCompat.isMixinBehavioralMethod(m.getName(), "write")) {
+                        continue;
+                    }
+                    if (isForeignSerializerMixin(mixinCls)) {
+                        LOGGER.info(
+                                "DirectChunkEncoder disabled: detected foreign mixin '{}' (method '{}') on SerializableChunkData",
+                                mixinCls,
+                                m.getName());
+                        return true;
+                    }
+                } else if (isForeignMixinMethodName(m.getName())) {
+                    LOGGER.info(
+                            "DirectChunkEncoder disabled: detected foreign mixin method '{}' on SerializableChunkData",
+                            m.getName());
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            LOGGER.info("DirectChunkEncoder disabled: failed to inspect SerializableChunkData methods", t);
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean isKnownCompatibleField(String fieldName) {
+        if (fieldName == null || fieldName.isEmpty()) {
+            return false;
+        }
+        return "fabric_attachments".equals(fieldName)
+                || fieldName.toLowerCase(Locale.ROOT).contains("attachment")
+                || "scalablelux$blocklight".equals(fieldName)
+                || "scalablelux$skylight".equals(fieldName)
+                || "scalablelux$actuallyCorrect".equals(fieldName);
+    }
+
+    public static boolean isForeignSerializerMixin(String mixinClassName) {
+        if (mixinClassName == null || mixinClassName.isEmpty()) {
+            return false;
+        }
+        return !mixinClassName.startsWith("com.chunking.")
+                && !mixinClassName.startsWith("net.fabricmc.fabric.mixin.attachment.")
+                && !mixinClassName.equals("net.fabricmc.fabric.mixin.registry.sync.SerializableChunkDataMixin")
+                && !mixinClassName.equals("ca.spottedleaf.starlight.mixin.common.world.SerializableChunkDataMixin");
+    }
+
+    public static boolean isForeignMixinMethodName(String name) {
+        if (name.startsWith("chunking$")
+                || name.contains("$chunking$")
+                || name.startsWith("mixinextras$bridge$")
+                || name.toLowerCase(Locale.ROOT).contains("attachment")) {
+            return false;
+        }
+        for (String prefix : MIXIN_INJECTION_PREFIXES) {
+            if (name.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private DirectChunkEncoder() {}
+
+    public static boolean hasChunkAttachments(ChunkAccess chunk) {
+        if (chunk == null || ATTACHMENT_TARGET_IMPL == null || !ATTACHMENT_TARGET_IMPL.isInstance(chunk)) {
+            return false;
+        }
+        try {
+            if (CHUNK_HAS_PERSISTENT_ATTACHMENTS != null) {
+                return (boolean) CHUNK_HAS_PERSISTENT_ATTACHMENTS.invoke(chunk);
+            }
+            if (CHUNK_GET_ATTACHMENTS != null) {
+                Map<?, ?> map = (Map<?, ?>) CHUNK_GET_ATTACHMENTS.invoke(chunk);
+                return map != null && !map.isEmpty();
+            }
+        } catch (Throwable ignored) {
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean hasSerializedAttachments(SerializableChunkData data) {
+        if (data == null || SERIALIZED_ATTACHMENT_FIELDS.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < SERIALIZED_ATTACHMENT_FIELDS.length; i++) {
+            try {
+                Object val = SERIALIZED_ATTACHMENT_FIELDS[i].get(data);
+                if (val == null) {
+                    continue;
+                }
+                if (val instanceof Map<?, ?> m) {
+                    if (!m.isEmpty()) {
+                        return true;
+                    }
+                } else if (val instanceof Collection<?> c) {
+                    if (!c.isEmpty()) {
+                        return true;
+                    }
+                } else if (val instanceof CompoundTag tag) {
+                    if (!tag.isEmpty()) {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // Streams data directly to a length-prefixed deflate region frame matching
     // SerializableChunkData.write() byte-for-byte after NBT decode, or returns null if the chunk requires
     // the fallback SerializableChunkData.write() path.
     public static byte[] tryEncodeDeflateFrame(SerializableChunkData data) {
-        if (data == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
+        if (CHUNKING$FOREIGN_SERIALIZER_MOD
+                || data == null
+                || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
             return null;
         }
         if (data.blendingData() != null || data.belowZeroRetrogen() != null) {
+            return null;
+        }
+        if (hasSerializedAttachments(data)) {
             return null;
         }
         UpgradeData upgradeData = data.upgradeData();
@@ -364,6 +593,7 @@ public final class DirectChunkEncoder {
                 long fullMask = oldSize == 64 ? -1L : ((1L << oldSize) - 1L);
                 long usedMask = 0L;
                 int remaining = entryCount;
+                boolean exactFull = oldSize == (1 << bits);
                 for (int word = 0, nWords = raw.length; word < nWords && remaining > 0; word++) {
                     long v = raw[word];
                     int limit = Math.min(valuesPerLong, remaining);
@@ -376,7 +606,7 @@ public final class DirectChunkEncoder {
                         v >>>= bits;
                     }
                     remaining -= limit;
-                    if (usedMask == fullMask) {
+                    if (exactFull && usedMask == fullMask) {
                         break;
                     }
                 }
@@ -418,6 +648,7 @@ public final class DirectChunkEncoder {
         int[] remap = scratch.remapBuf;
         Arrays.fill(remap, 0, oldSize, 0);
         int usedCount = 0;
+        boolean exactFull = oldSize == (1 << storage.getBits());
         for (int i = 0; i < entryCount; i++) {
             int oldId = buf[i];
             if (oldId < 0 || oldId >= oldSize) {
@@ -425,7 +656,7 @@ public final class DirectChunkEncoder {
             }
             if (remap[oldId] == 0) {
                 remap[oldId] = 1;
-                if (++usedCount == oldSize) {
+                if (++usedCount == oldSize && exactFull) {
                     break;
                 }
             }
@@ -737,6 +968,9 @@ public final class DirectChunkEncoder {
         dos.writeByte(Tag.TAG_LONG_ARRAY);
         dos.writeUTF(name);
         dos.writeInt(len);
+        if (EncodedCache.tryWriteLongArrayDirect(dos, data, len)) {
+            return;
+        }
         for (int i = 0; i < len; i++) {
             dos.writeLong(data[i]);
         }

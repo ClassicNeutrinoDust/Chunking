@@ -3,28 +3,35 @@ package com.chunking.engine.scheduler.mixin;
 import com.chunking.engine.base.core.ChunkEngine;
 import com.chunking.engine.scheduler.mixin.accessor.LevelThreadAccessor;
 import com.chunking.engine.scheduler.FrameGuard;
+import com.chunking.engine.scheduler.LoadPacer;
 import com.chunking.engine.scheduler.TaskQueue;
 import com.chunking.engine.scheduler.TickBudget;
 import com.chunking.engine.scheduler.MoveTracker;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 
 // Replaces Vanilla's unbounded maxTicks = 65536 in ServerLevel.tick calls to LevelTicks.tick(long,
 // int, BiConsumer) with an adaptive per-tick budget (96 under severe MSPT > 35 ms, 160 under mild
-// pressure > 25 ms, 256 during initial load, active worldgen, or flight, and 768 when idle) so
-// leaf-update cascades and post-flight fluid/leaf backlogs never spike MSPT.
+// pressure > 25 ms, 256 during initial load, active worldgen, or flight, and smoothly ramped +32/tick
+// up to 768 when idle) so leaf-update cascades and post-flight fluid/leaf backlogs never spike MSPT.
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelMixin {
+    @Unique
+    private int chunking$lastLevelTickCap = 256;
+
     @ModifyArg(
             method = "tick",
             at = @At(
                     value = "INVOKE",
-                    target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V"
+                    target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V",
+                    ordinal = 1
             ),
             index = 1,
             require = 0
@@ -33,9 +40,11 @@ public abstract class ServerLevelMixin {
         FrameGuard gov = FrameGuard.get();
         double lastTickMs = TickBudget.lastRecordedTickMs();
         if (lastTickMs > 35.0D) {
+            this.chunking$lastLevelTickCap = 96;
             return Math.min(vanillaMaxTicks, 96);
         }
         if (lastTickMs > 25.0D || gov.isServerTickPressured()) {
+            this.chunking$lastLevelTickCap = 160;
             return Math.min(vanillaMaxTicks, 160);
         }
         MoveTracker.PlayerMotion[] motions =
@@ -44,16 +53,23 @@ public abstract class ServerLevelMixin {
             for (int i = 0; i < motions.length; i++) {
                 MoveTracker.PlayerMotion m = motions[i];
                 if (m != null && m.speedXZ >= 0.65D) {
+                    this.chunking$lastLevelTickCap = 256;
                     return Math.min(vanillaMaxTicks, 256);
                 }
             }
         }
+        int activeWorldgen = TaskQueue.inFlightCount()
+                + ChunkEngine.get().featureLock().activeDispatchedCount()
+                + (LoadPacer.hasPending() ? 1 : 0);
         if (gov.isInitialWorldLoadWindow()
-                || TaskQueue.inFlightCount() > 0
+                || activeWorldgen > 0
                 || lastTickMs > 16.0D) {
+            this.chunking$lastLevelTickCap = 256;
             return Math.min(vanillaMaxTicks, 256);
         }
-        return Math.min(vanillaMaxTicks, 768);
+        int ramped = Math.min(768, Math.max(256, this.chunking$lastLevelTickCap + 32));
+        this.chunking$lastLevelTickCap = ramped;
+        return Math.min(vanillaMaxTicks, ramped);
     }
 
     @WrapOperation(
@@ -73,5 +89,26 @@ public abstract class ServerLevelMixin {
             return false;
         }
         return original.call(instance, entityId);
+    }
+
+    // Require chunk to already be FULL before getCurrentDifficultyAt fetches inhabitedTime,
+    // preventing ENTITY_LOAD callbacks during ChunkStatusTasks.full from self-deadlocking.
+    @WrapOperation(
+            method = "getCurrentDifficultyAt",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerLevel;hasChunkAt(Lnet/minecraft/core/BlockPos;)Z"
+            ),
+            require = 0
+    )
+    private boolean chunking$requireFullChunkForDifficulty(
+            ServerLevel instance,
+            BlockPos pos,
+            Operation<Boolean> original
+    ) {
+        if (!original.call(instance, pos)) {
+            return false;
+        }
+        return instance.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) != null;
     }
 }

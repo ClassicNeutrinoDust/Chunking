@@ -126,52 +126,106 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
         }
     }
 
-    @Inject(method = "fillArray", at = @At("HEAD"), cancellable = true)
-    private void chunking$separableTrilinearFill(double[] out, DensityFunction.ContextProvider provider, CallbackInfo ci) {
-        if (!ModConfig.SIMD_NOISE || out == null || provider != this.this$0) {
-            return;
-        }
-        NoiseChunkAccessor access = (NoiseChunkAccessor) this.this$0;
-        int cw = access.chunking$getCellWidth();
-        int ch = access.chunking$getCellHeight();
-        if (cw <= 0 || ch <= 0 || out.length != cw * cw * ch) {
-            return;
-        }
+    @Shadow
+    public abstract DensityFunction wrapped();
 
-        double n000 = this.noise000;
-        double n100 = this.noise100;
-        double n010 = this.noise010;
-        double n110 = this.noise110;
-        double n001 = this.noise001;
-        double n101 = this.noise101;
-        double n011 = this.noise011;
-        double n111 = this.noise111;
-        double d00 = n010 - n000;
-        double d10 = n110 - n100;
-        double d01 = n011 - n001;
-        double d11 = n111 - n101;
-        double invCh = 1.0D / (double) ch;
-        double invCw = 1.0D / (double) cw;
-        int idx = 0;
-        for (int y = ch - 1; y >= 0; y--) {
-            double ty = (double) y * invCh;
-            double xz00 = n000 + ty * d00;
-            double xz10 = n100 + ty * d10;
-            double xz01 = n001 + ty * d01;
-            double xz11 = n101 + ty * d11;
-            double dxz0 = xz10 - xz00;
-            double dxz1 = xz11 - xz01;
-            for (int x = 0; x < cw; x++) {
-                double tx = (double) x * invCw;
-                double z0 = xz00 + tx * dxz0;
-                double z1 = xz01 + tx * dxz1;
-                double dz = z1 - z0;
-                for (int z = 0; z < cw; z++) {
-                    out[idx++] = z0 + ((double) z * invCw) * dz;
+    /**
+     * @author Chunking
+     * @reason Eliminate CallbackInfo and MixinExtras Operation lambda allocations on NoiseInterpolator.fillArray.
+     */
+    @Overwrite
+    public void fillArray(double[] out, DensityFunction.ContextProvider provider) {
+        if (this.slice0 == null || this.slice0 == CHUNKING$DUMMY_SLICE
+                || this.slice1 == null || this.slice1 == CHUNKING$DUMMY_SLICE) {
+            chunking$ensureSlices(this.chunking$savedCellCountY, this.chunking$savedCellCountXZ);
+        }
+        if (out != null && out.length > 0 && out == CHUNKING$DUMMY_SLICE[0]) {
+            return;
+        }
+        boolean isSliceProvider = com.chunking.engine.base.config.ModConfig.SIMD_NOISE
+                && provider instanceof com.chunking.engine.noise.access.SliceProviderAccess;
+        if (isSliceProvider) {
+            com.chunking.engine.noise.access.SliceProviderAccess sliceAcc =
+                    (com.chunking.engine.noise.access.SliceProviderAccess) provider;
+            net.minecraft.world.level.levelgen.NoiseChunk nc = sliceAcc.chunking$getNoiseChunk();
+            if (!((com.chunking.engine.noise.mixin.accessor.NoiseChunkAccessor) nc).chunking$isFillingCell()) {
+                if (this.chunking$unusedInNoiseFill
+                        || (this.chunking$deferOreExtras && !net.minecraft.SharedConstants.DEBUG_ORE_VEINS && !net.minecraft.SharedConstants.DEBUG_AQUIFERS)) {
+                    return;
+                }
+                com.chunking.engine.noise.access.NoiseSliceEval eval =
+                        (com.chunking.engine.noise.access.NoiseSliceEval) nc;
+                com.chunking.engine.noise.NoiseJit.BoundKernel bound = this.chunking$sliceKernel;
+                if (bound == null && !this.chunking$sliceKernelResolved) {
+                    bound = eval.chunking$resolveSliceKernel((NoiseChunk.NoiseInterpolator) (Object) this, this.noiseFiller);
+                    this.chunking$sliceKernel = bound;
+                    this.chunking$sliceKernelResolved = true;
+                }
+                if (bound != null) {
+                    if (this.chunking$oreVeinOnly && !net.minecraft.SharedConstants.DEBUG_ORE_VEINS) {
+                        eval.chunking$setMaxSliceCount(eval.chunking$getOreVeinSliceCount(out.length));
+                    }
+                    int ord = chunking$getOrResolveOrdinal(eval);
+                    if (eval.chunking$evalVerticalSliceCached(out, bound, ord)) {
+                        eval.chunking$setMaxSliceCount(0);
+                        return;
+                    }
                 }
             }
+        } else if (ModConfig.SIMD_NOISE && out != null && provider == this.this$0) {
+            NoiseChunkAccessor access = (NoiseChunkAccessor) this.this$0;
+            int cw = access.chunking$getCellWidth();
+            int ch = access.chunking$getCellHeight();
+            if (cw > 0 && ch > 0 && out.length == cw * cw * ch) {
+                double n000 = this.noise000;
+                double n100 = this.noise100;
+                double n010 = this.noise010;
+                double n110 = this.noise110;
+                double n001 = this.noise001;
+                double n101 = this.noise101;
+                double n011 = this.noise011;
+                double n111 = this.noise111;
+                double d00 = n010 - n000;
+                double d10 = n110 - n100;
+                double d01 = n011 - n001;
+                double d11 = n111 - n101;
+                double invCh = 1.0D / (double) ch;
+                double invCw = 1.0D / (double) cw;
+                int idx = 0;
+                for (int y = ch - 1; y >= 0; y--) {
+                    double ty = (double) y * invCh;
+                    double xz00 = n000 + ty * d00;
+                    double xz10 = n100 + ty * d10;
+                    double xz01 = n001 + ty * d01;
+                    double xz11 = n101 + ty * d11;
+                    double dxz0 = xz10 - xz00;
+                    double dxz1 = xz11 - xz01;
+                    for (int x = 0; x < cw; x++) {
+                        double tx = (double) x * invCw;
+                        double z0 = xz00 + tx * dxz0;
+                        double z1 = xz01 + tx * dxz1;
+                        double dz = z1 - z0;
+                        for (int z = 0; z < cw; z++) {
+                            out[idx++] = z0 + ((double) z * invCw) * dz;
+                        }
+                    }
+                }
+                return;
+            }
         }
-        ci.cancel();
+        try {
+            if (((NoiseChunkAccessor) this.this$0).chunking$isFillingCell()) {
+                provider.fillAllDirectly(out, (DensityFunction) (Object) this);
+            } else {
+                this.wrapped().fillArray(out, provider);
+            }
+        } finally {
+            if (this.chunking$oreVeinOnly
+                    && provider instanceof com.chunking.engine.noise.access.SliceProviderAccess sliceAcc) {
+                ((com.chunking.engine.noise.access.NoiseSliceEval) sliceAcc.chunking$getNoiseChunk())
+                        .chunking$setMaxSliceCount(0);
+            }
+        }
     }
 
     /**
@@ -258,7 +312,7 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
 
     @Override
     public double chunking$evalUnaligned(int bx, int by, int bz) {
-        return this.noiseFiller.compute(JitSupport.borrowContext(bx, by, bz));
+        return JitSupport.evalFallback(this.noiseFiller, bx, by, bz);
     }
 
     @org.spongepowered.asm.mixin.Shadow
@@ -406,25 +460,30 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
             int minYCell = acc.chunking$getCellNoiseMinY();
             int ch = acc.chunking$getCellHeight();
             JitSupport.MutableContext ctx = JitSupport.borrowContext(0, 0, 0);
-            if ((m0 & b0) == 0) {
-                double[] dst = s0[cellZ];
-                for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x0, (i + minYCell) * ch, z0));
-                m0 |= b0;
-            }
-            if ((m0 & b1) == 0) {
-                double[] dst = s0[cellZ + 1];
-                for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x0, (i + minYCell) * ch, z1));
-                m0 |= b1;
-            }
-            if ((m1 & b0) == 0) {
-                double[] dst = s1[cellZ];
-                for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x1, (i + minYCell) * ch, z0));
-                m1 |= b0;
-            }
-            if ((m1 & b1) == 0) {
-                double[] dst = s1[cellZ + 1];
-                for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x1, (i + minYCell) * ch, z1));
-                m1 |= b1;
+            int px = ctx.x, py = ctx.y, pz = ctx.z;
+            try {
+                if ((m0 & b0) == 0) {
+                    double[] dst = s0[cellZ];
+                    for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x0, (i + minYCell) * ch, z0));
+                    m0 |= b0;
+                }
+                if ((m0 & b1) == 0) {
+                    double[] dst = s0[cellZ + 1];
+                    for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x0, (i + minYCell) * ch, z1));
+                    m0 |= b1;
+                }
+                if ((m1 & b0) == 0) {
+                    double[] dst = s1[cellZ];
+                    for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x1, (i + minYCell) * ch, z0));
+                    m1 |= b0;
+                }
+                if ((m1 & b1) == 0) {
+                    double[] dst = s1[cellZ + 1];
+                    for (int i = 0; i < maxCount; i++) dst[i] = this.noiseFiller.compute(ctx.set(x1, (i + minYCell) * ch, z1));
+                    m1 |= b1;
+                }
+            } finally {
+                ctx.set(px, py, pz);
             }
         }
         this.chunking$filledMask0 = m0;
@@ -462,64 +521,4 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
         this.updateForZ(tz);
     }
 
-    @org.spongepowered.asm.mixin.injection.Inject(method = "fillArray", at = @org.spongepowered.asm.mixin.injection.At("HEAD"), cancellable = true)
-    private void chunking$fastSliceFill(
-            double[] array,
-            net.minecraft.world.level.levelgen.DensityFunction.ContextProvider contextProvider,
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci
-    ) {
-        if (this.slice0 == null || this.slice0 == CHUNKING$DUMMY_SLICE
-                || this.slice1 == null || this.slice1 == CHUNKING$DUMMY_SLICE) {
-            chunking$ensureSlices(this.chunking$savedCellCountY, this.chunking$savedCellCountXZ);
-        }
-        if (array.length > 0 && array == CHUNKING$DUMMY_SLICE[0]) {
-            ci.cancel();
-            return;
-        }
-        if (!com.chunking.engine.base.config.ModConfig.SIMD_NOISE
-                || !(contextProvider instanceof com.chunking.engine.noise.access.SliceProviderAccess sliceAcc)) {
-            return;
-        }
-        net.minecraft.world.level.levelgen.NoiseChunk nc = sliceAcc.chunking$getNoiseChunk();
-        if (((com.chunking.engine.noise.mixin.accessor.NoiseChunkAccessor) nc).chunking$isFillingCell()) {
-            return;
-        }
-        if (this.chunking$unusedInNoiseFill
-                || (this.chunking$deferOreExtras && !net.minecraft.SharedConstants.DEBUG_ORE_VEINS && !net.minecraft.SharedConstants.DEBUG_AQUIFERS)) {
-            ci.cancel();
-            return;
-        }
-        com.chunking.engine.noise.access.NoiseSliceEval eval =
-                (com.chunking.engine.noise.access.NoiseSliceEval) nc;
-        com.chunking.engine.noise.NoiseJit.BoundKernel bound = this.chunking$sliceKernel;
-        if (bound == null && !this.chunking$sliceKernelResolved) {
-            bound = eval.chunking$resolveSliceKernel((NoiseChunk.NoiseInterpolator) (Object) this, this.noiseFiller);
-            this.chunking$sliceKernel = bound;
-            this.chunking$sliceKernelResolved = true;
-        }
-        if (bound == null) {
-            return;
-        }
-        if (this.chunking$oreVeinOnly && !net.minecraft.SharedConstants.DEBUG_ORE_VEINS) {
-            eval.chunking$setMaxSliceCount(eval.chunking$getOreVeinSliceCount(array.length));
-        }
-        int ord = chunking$getOrResolveOrdinal(eval);
-        if (eval.chunking$evalVerticalSliceCached(array, bound, ord)) {
-            eval.chunking$setMaxSliceCount(0);
-            ci.cancel();
-        }
-    }
-
-    @org.spongepowered.asm.mixin.injection.Inject(method = "fillArray", at = @org.spongepowered.asm.mixin.injection.At("RETURN"))
-    private void chunking$resetSliceCap(
-            double[] array,
-            net.minecraft.world.level.levelgen.DensityFunction.ContextProvider contextProvider,
-            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci
-    ) {
-        if (this.chunking$oreVeinOnly
-                && contextProvider instanceof com.chunking.engine.noise.access.SliceProviderAccess sliceAcc) {
-            ((com.chunking.engine.noise.access.NoiseSliceEval) sliceAcc.chunking$getNoiseChunk())
-                    .chunking$setMaxSliceCount(0);
-        }
-    }
 }

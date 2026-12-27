@@ -5,6 +5,8 @@ import com.chunking.engine.io.EncodedCache;
 import com.chunking.engine.io.mixin.accessor.RegionFileAccessor;
 import com.chunking.engine.io.access.RawFrameReadAccess;
 import com.chunking.engine.io.access.RegionStorageAccess;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
@@ -19,7 +21,9 @@ import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -28,6 +32,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 
 // Respects sync-writes flag on RegionFileStorage and adds raw deflate frame read/write fast paths.
 @Mixin(RegionFileStorage.class)
@@ -60,12 +65,81 @@ public abstract class RegionFileStorageMixin implements RegionStorageAccess, Raw
     private final ConcurrentHashMap<Long, Boolean> chunking$regionOnDisk = new ConcurrentHashMap<>(64);
 
     @Unique
+    private volatile boolean chunking$dirScanned;
+
+    @Unique
+    private volatile int chunking$maxRegionCacheSize;
+
+    @Unique
+    private static long chunking$parseRegionFileName(String name) {
+        if (!name.startsWith("r.") || !name.endsWith(".mca")) {
+            return Long.MIN_VALUE;
+        }
+        int dot1 = name.indexOf('.', 2);
+        if (dot1 < 0) {
+            return Long.MIN_VALUE;
+        }
+        int dot2 = name.indexOf('.', dot1 + 1);
+        if (dot2 != name.length() - 4) {
+            return Long.MIN_VALUE;
+        }
+        try {
+            int rx = Integer.parseInt(name.substring(2, dot1));
+            int rz = Integer.parseInt(name.substring(dot1 + 1, dot2));
+            return ChunkPos.pack(rx, rz);
+        } catch (NumberFormatException ignored) {
+            return Long.MIN_VALUE;
+        }
+    }
+
+    @Unique
+    private void chunking$preScanFolderOnce() {
+        Path dir = this.folder;
+        if (dir == null || !Files.isDirectory(dir)) {
+            this.chunking$dirScanned = true;
+            if (dir != null) {
+                EncodedCache.FOLDER_HAS_MCC.putIfAbsent(dir, Boolean.FALSE);
+            }
+            return;
+        }
+        boolean foundMcc = false;
+        try (Stream<Path> stream = Files.list(dir)) {
+            var it = stream.iterator();
+            while (it.hasNext()) {
+                Path p = it.next();
+                Path fileName = p.getFileName();
+                if (fileName == null) {
+                    continue;
+                }
+                String name = fileName.toString();
+                if (name.endsWith(".mca")) {
+                    long key = chunking$parseRegionFileName(name);
+                    if (key != Long.MIN_VALUE) {
+                        Long boxed = Long.valueOf(key);
+                        this.chunking$regionPreExisted.put(boxed, Boolean.TRUE);
+                        this.chunking$regionOnDisk.put(boxed, Boolean.TRUE);
+                    }
+                } else if (!foundMcc && name.endsWith(".mcc")) {
+                    foundMcc = true;
+                }
+            }
+            EncodedCache.FOLDER_HAS_MCC.put(dir, Boolean.valueOf(foundMcc));
+            this.chunking$dirScanned = true;
+        } catch (Throwable ignored) {
+            this.chunking$dirScanned = false;
+        }
+    }
+
+    @Unique
     private boolean chunking$checkRegionPreExisted(int rx, int rz) {
         ConcurrentHashMap<Long, Boolean> map = this.chunking$regionPreExisted;
         Long key = Long.valueOf(ChunkPos.pack(rx, rz));
         Boolean cached = map.get(key);
         if (cached != null) {
             return cached.booleanValue();
+        }
+        if (this.chunking$dirScanned) {
+            return false;
         }
         Path dir = this.folder;
         boolean exists = dir != null && Files.exists(dir.resolve("r." + rx + "." + rz + ".mca"));
@@ -77,13 +151,15 @@ public abstract class RegionFileStorageMixin implements RegionStorageAccess, Raw
 
     @Unique
     private boolean chunking$isRegionOpenOrOnDisk(int rx, int rz) {
-        long packed = ChunkPos.pack(rx, rz);
-        synchronized (this.regionCache) {
-            if (this.regionCache.containsKey(packed)) {
-                return true;
-            }
+        Long key = Long.valueOf(ChunkPos.pack(rx, rz));
+        Boolean cached = this.chunking$regionOnDisk.get(key);
+        if (cached != null) {
+            return cached.booleanValue();
         }
-        return chunking$hasRegionFileOnDisk(rx, rz);
+        if (this.chunking$dirScanned) {
+            return false;
+        }
+        return chunking$checkRegionPreExisted(rx, rz);
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -92,6 +168,34 @@ public abstract class RegionFileStorageMixin implements RegionStorageAccess, Raw
                 && !Boolean.getBoolean("chunking.sync_disk_writes")) {
             this.sync = false;
         }
+        chunking$preScanFolderOnce();
+    }
+
+    @ModifyConstant(method = "getRegionFile", constant = @Constant(intValue = 256))
+    private int chunking$capRegionCacheSize(int original) {
+        int cap = this.chunking$maxRegionCacheSize;
+        return cap > 0 ? cap : original;
+    }
+
+    @WrapOperation(
+            method = "getRegionFile",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/chunk/storage/RegionFile;close()V"
+            )
+    )
+    private void chunking$markLruEvictionClose(RegionFile rf, Operation<Void> original) {
+        EncodedCache.LRU_EVICTING.set(Boolean.TRUE);
+        try {
+            original.call(rf);
+        } finally {
+            EncodedCache.LRU_EVICTING.remove();
+        }
+    }
+
+    @Override
+    public void chunking$setMaxRegionCacheSize(int maxSize) {
+        this.chunking$maxRegionCacheSize = maxSize;
     }
 
     @Inject(method = "getRegionFile", at = @At("HEAD"))
@@ -116,6 +220,9 @@ public abstract class RegionFileStorageMixin implements RegionStorageAccess, Raw
     @Inject(method = "write", at = @At("HEAD"), cancellable = true)
     private void chunking$fastWritePreEncoded(ChunkPos pos, CompoundTag nbt, CallbackInfo ci) throws IOException {
         if (nbt == null) {
+            if (!chunking$isRegionOpenOrOnDisk(pos.getRegionX(), pos.getRegionZ())) {
+                ci.cancel();
+            }
             return;
         }
         if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {

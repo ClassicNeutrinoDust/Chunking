@@ -22,6 +22,7 @@
     "block.BlockIdMixin",
     "block.BlockShapeCacheMixin",
     "block.LeavesBlockMixin",
+    "block.VineBlockMixin",
     "block.VoxelShapeFlagMixin",
     "net.ClientboundLevelChunkPacketDataMixin",
     "net.ClientboundLightUpdatePacketDataMixin",

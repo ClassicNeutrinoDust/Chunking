@@ -42,7 +42,11 @@ final class ClothSettingsScreen {
                 .requireRestart()
                 .setSaveConsumer(val -> {
                     ModConfig.setConfiguredWorkers(val);
-                    ChunkEngine.get().workerPool().setParallelism(ModConfig.WORLDGEN_WORKERS);
+                    if (!MixinPlugin.isC2meLoaded()
+                            && !Boolean.getBoolean("chunking.passive")
+                            && !Boolean.getBoolean("chunking.bench_only")) {
+                        ChunkEngine.get().workerPool().setParallelism(ModConfig.WORLDGEN_WORKERS);
+                    }
                 })
                 .build());
 
@@ -51,10 +55,14 @@ final class ClothSettingsScreen {
                 .setTooltip(Component.literal("Paces background chunk loading so FPS and TPS stay smooth while flying or exploring. Automatically bypassed during Chunky pregeneration."))
                 .setSaveConsumer(val -> {
                     ModConfig.ADAPTIVE_GOVERNOR = val;
-                    if (val) {
-                        FrameGuard.get().start(ChunkEngine.get().workerPool().parallelism(), ChunkingMod.LOGGER::info);
-                    } else {
-                        FrameGuard.get().stop();
+                    if (!MixinPlugin.isC2meLoaded()
+                            && !Boolean.getBoolean("chunking.passive")
+                            && !Boolean.getBoolean("chunking.bench_only")) {
+                        if (val) {
+                            FrameGuard.get().start(ChunkEngine.get().workerPool().parallelism(), ChunkingMod.LOGGER::info);
+                        } else {
+                            FrameGuard.get().stop();
+                        }
                     }
                 })
                 .build());

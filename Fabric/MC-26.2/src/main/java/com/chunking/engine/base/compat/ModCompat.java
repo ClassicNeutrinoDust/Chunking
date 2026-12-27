@@ -107,14 +107,230 @@ public final class ModCompat {
         @Override
         protected Boolean computeValue(Class<?> type) {
             String name = type.getName();
-            return "dev.worldgen.tectonic.worldgen.densityfunction.ConfigConstant".equals(name)
+            if ("dev.worldgen.tectonic.worldgen.densityfunction.ConfigConstant".equals(name)
                     || "dev.worldgen.tectonic.worldgen.densityfunction.Invert".equals(name)
-                    || "dev.worldgen.tectonic.worldgen.densityfunction.ConfigClamp".equals(name);
+                    || "dev.worldgen.tectonic.worldgen.densityfunction.ConfigClamp".equals(name)) {
+                return Boolean.TRUE;
+            }
+            return analyzeYInvariantByBytecode(type, new java.util.HashSet<>());
+        }
+    };
+
+    private static final ClassValue<Boolean> CHUNK_INDEPENDENT_MOD_DF = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (STATELESS_MOD_DF.get(type)) {
+                return Boolean.TRUE;
+            }
+            return analyzeChunkIndependentByBytecode(type);
         }
     };
 
     public static boolean isYInvariantModDensityFunction(Class<?> cls) {
         return cls != null && Y_INVARIANT_MOD_DF.get(cls);
+    }
+
+    public static boolean isChunkIndependentModDensityFunctionClass(Class<?> cls) {
+        return cls != null && CHUNK_INDEPENDENT_MOD_DF.get(cls);
+    }
+
+    private static byte[] readClassBytes(Class<?> type) {
+        String resource = "/" + type.getName().replace('.', '/') + ".class";
+        try (java.io.InputStream in = type.getResourceAsStream(resource)) {
+            return in != null ? in.readAllBytes() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean allInstanceFieldsFinal(Class<?> type) {
+        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                int mods = f.getModifiers();
+                if (!java.lang.reflect.Modifier.isStatic(mods) && !java.lang.reflect.Modifier.isFinal(mods)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Conservatively proves a modded DensityFunction.compute(FunctionContext) is 2D Y-invariant
+    // using Java 25 ClassFile bytecode inspection.
+    private static boolean analyzeYInvariantByBytecode(Class<?> type, Set<Class<?>> visiting) {
+        if (type == null || type.isInterface() || type.isPrimitive() || type.isArray()
+                || type == Object.class || !DensityFunction.class.isAssignableFrom(type)
+                || isVanillaClass(type) || !allInstanceFieldsFinal(type) || !visiting.add(type)) {
+            return false;
+        }
+        byte[] bytes = readClassBytes(type);
+        if (bytes == null) {
+            return false;
+        }
+        try {
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(bytes);
+            java.lang.classfile.MethodModel compute = null;
+            for (java.lang.classfile.MethodModel m : cm.methods()) {
+                if ("compute".equals(m.methodName().stringValue())
+                        && "(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D"
+                                .equals(m.methodType().stringValue())) {
+                    compute = m;
+                    break;
+                }
+            }
+            if (compute == null) {
+                return false;
+            }
+            java.lang.classfile.CodeModel code = compute.code().orElse(null);
+            if (code == null) {
+                return false;
+            }
+            String fnCtxInternal = "net/minecraft/world/level/levelgen/DensityFunction$FunctionContext";
+            for (java.lang.classfile.CodeElement el : code) {
+                switch (el) {
+                    case java.lang.classfile.instruction.FieldInstruction fi -> {
+                        if (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD
+                                || fi.opcode() == java.lang.classfile.Opcode.PUTSTATIC) {
+                            return false;
+                        }
+                    }
+                    case java.lang.classfile.instruction.InvokeDynamicInstruction ignored -> {
+                        return false;
+                    }
+                    case java.lang.classfile.instruction.InvokeInstruction inv -> {
+                        String owner = inv.owner().asInternalName();
+                        String mName = inv.name().stringValue();
+                        String desc = inv.type().stringValue();
+                        if (fnCtxInternal.equals(owner)) {
+                            if ("blockY".equals(mName) && "()I".equals(desc)) {
+                                return false;
+                            }
+                            if (!("blockX".equals(mName) && "()I".equals(desc))
+                                    && !("blockZ".equals(mName) && "()I".equals(desc))) {
+                                return false;
+                            }
+                        } else if ("java/lang/Math".equals(owner) || "net/minecraft/util/Mth".equals(owner)) {
+                            // Pure math functions are Y-invariant if their inputs are.
+                        } else if ("compute".equals(mName)
+                                && "(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D".equals(desc)) {
+                            // Only allow delegating to a concrete non-vanilla/known Y-invariant DF class.
+                            Class<?> target = resolveClassOrNull(owner.replace('/', '.'));
+                            if (target == null || target == DensityFunction.class || target.isInterface()
+                                    || !analyzeYInvariantByBytecode(target, visiting)) {
+                                return false;
+                            }
+                        } else {
+                            // Any other call could escape FunctionContext or read Y/mutable state.
+                            return false;
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            visiting.remove(type);
+        }
+    }
+
+    // Conservatively proves a modded DensityFunction is chunk-independent (final fields only,
+    // no writes, no NoiseChunk/Beardifier/Blender references).
+    private static boolean analyzeChunkIndependentByBytecode(Class<?> type) {
+        if (type == null || type.isInterface() || type.isPrimitive() || type.isArray()
+                || type == Object.class || !DensityFunction.class.isAssignableFrom(type)
+                || isVanillaClass(type) || !allInstanceFieldsFinal(type)
+                || NOISE_CHUNK_MODIFIED) {
+            return false;
+        }
+        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                int mods = f.getModifiers();
+                if (java.lang.reflect.Modifier.isStatic(mods)) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (!java.lang.reflect.Modifier.isFinal(mods)
+                        || ft.isArray()
+                        || java.util.Collection.class.isAssignableFrom(ft)
+                        || java.util.Map.class.isAssignableFrom(ft)
+                        || ThreadLocal.class.isAssignableFrom(ft)
+                        || ft.getName().startsWith("java.util.concurrent.atomic.")) {
+                    return false;
+                }
+            }
+        }
+        byte[] bytes = readClassBytes(type);
+        if (bytes == null) {
+            return false;
+        }
+        try {
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(bytes);
+            java.lang.classfile.MethodModel compute = null;
+            for (java.lang.classfile.MethodModel m : cm.methods()) {
+                if ("compute".equals(m.methodName().stringValue())
+                        && "(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D"
+                                .equals(m.methodType().stringValue())) {
+                    compute = m;
+                    break;
+                }
+            }
+            if (compute == null) {
+                return false;
+            }
+            java.lang.classfile.CodeModel code = compute.code().orElse(null);
+            if (code == null) {
+                return false;
+            }
+            for (java.lang.classfile.CodeElement el : code) {
+                switch (el) {
+                    case java.lang.classfile.instruction.InvokeDynamicInstruction ignored -> {
+                        return false;
+                    }
+                    case java.lang.classfile.instruction.ArrayStoreInstruction ignored -> {
+                        return false;
+                    }
+                    case java.lang.classfile.instruction.ThrowInstruction ignored -> {
+                        return false;
+                    }
+                    case java.lang.classfile.instruction.FieldInstruction fi -> {
+                        if (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD
+                                || fi.opcode() == java.lang.classfile.Opcode.PUTSTATIC) {
+                            return false;
+                        }
+                        String ft = fi.type().stringValue();
+                        if (ft.contains("NoiseChunk") || ft.contains("Beardifier") || ft.contains("Blender")
+                                || ft.contains("ChunkAccess") || ft.contains("WorldGenRegion")
+                                || ft.contains("ServerLevel") || ft.contains("RandomState")
+                                || ft.contains("ThreadLocal") || ft.contains("Atomic")
+                                || ft.contains("Map") || ft.contains("List")
+                                || ft.contains("Set") || ft.contains("Collection")
+                                || ft.contains("Queue") || ft.contains("Deque")) {
+                            return false;
+                        }
+                    }
+                    case java.lang.classfile.instruction.InvokeInstruction inv -> {
+                        String owner = inv.owner().asInternalName();
+                        String desc = inv.type().stringValue();
+                        if (owner.contains("NoiseChunk") || owner.contains("Beardifier") || owner.contains("Blender")
+                                || owner.contains("ChunkAccess") || owner.contains("WorldGenRegion")
+                                || owner.contains("ServerLevel") || owner.contains("RandomState")
+                                || desc.contains("NoiseChunk") || desc.contains("Beardifier") || desc.contains("Blender")
+                                || desc.contains("ChunkAccess") || desc.contains("WorldGenRegion")
+                                || desc.contains("ServerLevel") || desc.contains("RandomState")) {
+                            return false;
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static final Class<?> TB_EXTENDED_END_SOURCE;
@@ -128,6 +344,103 @@ public final class ModCompat {
 
     private static final Class<?> BE_TARGET_CHECKER;
     private static final MethodHandle BE_IS_TARGET;
+
+    private static final boolean BIOLITH_LOADED;
+    private static final boolean END_BIOME_MOD_LOADED;
+    private static final boolean END_BIOME_SOURCE_MODIFIED;
+    private static final boolean MULTI_NOISE_SOURCE_MODIFIED;
+    private static final boolean NOISE_CHUNK_MODIFIED;
+
+    private static boolean isModLoadedSafe(String modId) {
+        try {
+            return net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded(modId);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isForeignMixinClass(String mixinClass, String... allowedPrefixes) {
+        if (mixinClass == null || mixinClass.isEmpty()) {
+            return true;
+        }
+        if (allowedPrefixes != null) {
+            for (String prefix : allowedPrefixes) {
+                if (prefix != null && mixinClass.startsWith(prefix)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static boolean isInterfaceMixin(Class<?> target, String mixinClassName) {
+        if (target == null || mixinClassName == null || mixinClassName.isEmpty()) {
+            return false;
+        }
+        try {
+            Class<?> mc = Class.forName(mixinClassName, false, target.getClassLoader());
+            return mc.isInterface() && mc.isAssignableFrom(target);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isMixinBehavioralMethod(String methodName, String targetMethodName) {
+        if (methodName == null || methodName.isEmpty()) {
+            return false;
+        }
+        if (targetMethodName != null && methodName.equals(targetMethodName)) {
+            return true;
+        }
+        return methodName.startsWith("handler$")
+                || methodName.startsWith("redirect$")
+                || methodName.startsWith("wrapMethod$")
+                || methodName.startsWith("wrapOperation$")
+                || methodName.startsWith("wrapWithCondition$")
+                || methodName.startsWith("modify$")
+                || methodName.startsWith("localvar$")
+                || methodName.startsWith("mixinextras$");
+    }
+
+    private static boolean hasForeignMixinMergedMethod(Class<?> type, String targetMethodName, String... allowedPrefixes) {
+        if (type == null) {
+            return false;
+        }
+        try {
+            for (java.lang.reflect.Method m : type.getDeclaredMethods()) {
+                org.spongepowered.asm.mixin.transformer.meta.MixinMerged merged =
+                        m.getAnnotation(org.spongepowered.asm.mixin.transformer.meta.MixinMerged.class);
+                if (merged != null) {
+                    String mixinCls = merged.mixin();
+                    if (isInterfaceMixin(type, mixinCls)) {
+                        continue;
+                    }
+                    if (!isMixinBehavioralMethod(m.getName(), targetMethodName)) {
+                        continue;
+                    }
+                    if (isForeignMixinClass(mixinCls, allowedPrefixes)) {
+                        com.chunking.engine.ChunkingMod.LOGGER.info(
+                                "Chunking detected foreign mixin {} on {}.{}; disabling fast path for safety",
+                                mixinCls, type.getName(), m.getName());
+                        return true;
+                    }
+                    continue;
+                }
+                String name = m.getName();
+                if (isMixinBehavioralMethod(name, null)
+                        && !name.contains("chunking$")
+                        && !name.startsWith("mixinextras$bridge$")) {
+                    com.chunking.engine.ChunkingMod.LOGGER.info(
+                            "Chunking detected foreign mixin-shaped method {}.{}; disabling fast path for safety",
+                            type.getName(), name);
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     static {
         Class<?> tbParamCls = null;
@@ -209,9 +522,11 @@ public final class ModCompat {
                     "com.finndog.moogs_structures.world.structures.terrainadaptation.beardifier.EnhancedBeardifierData");
             Class<?> objListCls = Class.forName("it.unimi.dsi.fastutil.objects.ObjectList");
             moogPiecesMh = MethodHandles.publicLookup().findVirtual(
-                    moogBeardCls, "moogs_structures_getEnhancedPieces", MethodType.methodType(objListCls));
+                    moogBeardCls, "moogs_structures_getEnhancedPieces", MethodType.methodType(objListCls))
+                    .asType(MethodType.methodType(Collection.class, Object.class));
             moogJuncMh = MethodHandles.publicLookup().findVirtual(
-                    moogBeardCls, "moogs_structures_getEnhancedJunctions", MethodType.methodType(objListCls));
+                    moogBeardCls, "moogs_structures_getEnhancedJunctions", MethodType.methodType(objListCls))
+                    .asType(MethodType.methodType(Collection.class, Object.class));
         } catch (Throwable ignored) {
         }
         MOOG_ENHANCED_BEARDIFIER = moogBeardCls;
@@ -229,6 +544,30 @@ public final class ModCompat {
         }
         BE_TARGET_CHECKER = beCheckerCls;
         BE_IS_TARGET = beTargetMh;
+
+        BIOLITH_LOADED = isModLoadedSafe("biolith");
+        END_BIOME_MOD_LOADED = BIOLITH_LOADED
+                || isModLoadedSafe("betterend")
+                || isModLoadedSafe("bclib");
+        END_BIOME_SOURCE_MODIFIED = hasForeignMixinMergedMethod(
+                TheEndBiomeSource.class,
+                "getNoiseBiome",
+                "com.chunking.",
+                "net.fabricmc.fabric.mixin.biome.",
+                "terrablender.mixin.");
+        MULTI_NOISE_SOURCE_MODIFIED = hasForeignMixinMergedMethod(
+                MultiNoiseBiomeSource.class,
+                "getNoiseBiome",
+                "com.chunking.",
+                "terrablender.mixin.",
+                "net.fabricmc.fabric.mixin.biome.MultiNoiseBiomeSourceMixin",
+                "dev.worldgen.lithostitched.mixin.common.mnbs.MNBSMixin");
+        NOISE_CHUNK_MODIFIED = hasForeignMixinMergedMethod(
+                net.minecraft.world.level.levelgen.NoiseChunk.class,
+                "wrapNew",
+                "com.chunking.",
+                "net.fabricmc.fabric.mixin.biome.NoiseChunkMixin",
+                "org.betterx.betterend.mixin.common.NoiseChunkMixin");
     }
 
     private ModCompat() {}
@@ -239,6 +578,10 @@ public final class ModCompat {
 
     public static boolean isVanillaDensityFunctionsInner(Class<?> cls) {
         return cls != null && VANILLA_DF_INNER.get(cls);
+    }
+
+    public static boolean isNoiseChunkModified() {
+        return NOISE_CHUNK_MODIFIED;
     }
 
     public static boolean isCustomNoiseChunkTarget(Object noiseChunk) {
@@ -252,8 +595,134 @@ public final class ModCompat {
         }
     }
 
+    private static final MethodHandle NO_BIOME_DELEGATE =
+            MethodHandles.constant(BiomeSource.class, null);
+
+    private static boolean isDelegateFieldName(String fieldName) {
+        String n = fieldName.toLowerCase(java.util.Locale.ROOT);
+        return n.contains("delegate")
+                || n.contains("original")
+                || n.contains("parent")
+                || n.contains("inner")
+                || n.contains("wrapped")
+                || n.contains("base")
+                || n.contains("source");
+    }
+
+    private static BiomeSource readFirstDelegateField(MethodHandle[] getters, Object instance) {
+        BiomeSource fallback = null;
+        for (MethodHandle g : getters) {
+            try {
+                Object val = g.invoke(instance);
+                if (val instanceof java.util.function.Supplier<?> sup) {
+                    val = sup.get();
+                }
+                if (val instanceof BiomeSource bs && bs != instance) {
+                    if (bs instanceof MultiNoiseBiomeSource) {
+                        return bs;
+                    }
+                    if (fallback == null) {
+                        fallback = bs;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return fallback;
+    }
+
+    private static final ClassValue<MethodHandle> WRAPPER_BIOME_DELEGATE = new ClassValue<>() {
+        @Override
+        protected MethodHandle computeValue(Class<?> type) {
+            if (!BiomeSource.class.isAssignableFrom(type) || isVanillaClass(type)) {
+                return NO_BIOME_DELEGATE;
+            }
+            try {
+                java.util.List<java.lang.reflect.Field> directFields = new java.util.ArrayList<>(2);
+                java.util.List<java.lang.reflect.Field> supplierFields = new java.util.ArrayList<>(2);
+                for (Class<?> c = type; c != null && c != BiomeSource.class && c != Object.class; c = c.getSuperclass()) {
+                    for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                            continue;
+                        }
+                        if (BiomeSource.class.isAssignableFrom(f.getType())) {
+                            directFields.add(f);
+                        } else if (java.util.function.Supplier.class.isAssignableFrom(f.getType())) {
+                            supplierFields.add(f);
+                        }
+                    }
+                }
+                if (directFields.size() == 1) {
+                    java.lang.reflect.Field match = directFields.get(0);
+                    match.setAccessible(true);
+                    MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(match.getDeclaringClass(), MethodHandles.lookup());
+                    return lookup.unreflectGetter(match).asType(MethodType.methodType(BiomeSource.class, Object.class));
+                }
+                if (directFields.size() > 1) {
+                    java.lang.reflect.Field named = null;
+                    for (java.lang.reflect.Field f : directFields) {
+                        if (isDelegateFieldName(f.getName())) {
+                            if (named != null) {
+                                named = null;
+                                break;
+                            }
+                            named = f;
+                        }
+                    }
+                    if (named != null) {
+                        named.setAccessible(true);
+                        MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(named.getDeclaringClass(), MethodHandles.lookup());
+                        return lookup.unreflectGetter(named).asType(MethodType.methodType(BiomeSource.class, Object.class));
+                    }
+                }
+                java.util.List<java.lang.reflect.Field> candidates = !directFields.isEmpty() ? directFields : supplierFields;
+                if (candidates.isEmpty()) {
+                    return NO_BIOME_DELEGATE;
+                }
+                MethodHandle[] getters = new MethodHandle[candidates.size()];
+                for (int i = 0; i < candidates.size(); i++) {
+                    java.lang.reflect.Field f = candidates.get(i);
+                    f.setAccessible(true);
+                    MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(f.getDeclaringClass(), MethodHandles.lookup());
+                    getters[i] = lookup.unreflectGetter(f).asType(MethodType.methodType(Object.class, Object.class));
+                }
+                MethodHandle reader = MethodHandles.lookup().findStatic(
+                        ModCompat.class,
+                        "readFirstDelegateField",
+                        MethodType.methodType(BiomeSource.class, MethodHandle[].class, Object.class));
+                return reader.bindTo(getters);
+            } catch (Throwable ignored) {
+                return NO_BIOME_DELEGATE;
+            }
+        }
+    };
+
+    // Unwraps wrapper BiomeSources (e.g. Lithostitched InjectorBiomeSource) to locate an underlying
+    // vanilla MultiNoiseBiomeSource delegate so its chunk biome grid can be batch-filled with AVX2.
+    public static MultiNoiseBiomeSource unwrapDelegateMultiNoiseSource(BiomeSource source) {
+        BiomeSource cur = source;
+        for (int depth = 0; depth < 3 && cur != null; depth++) {
+            if (cur instanceof MultiNoiseBiomeSource mn) {
+                return (depth > 0 && isVanillaMultiNoiseSource(mn)) ? mn : null;
+            }
+            MethodHandle mh = WRAPPER_BIOME_DELEGATE.get(cur.getClass());
+            if (mh == NO_BIOME_DELEGATE) {
+                return null;
+            }
+            try {
+                cur = (BiomeSource) mh.invokeExact((Object) cur);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return (cur instanceof MultiNoiseBiomeSource mn && isVanillaMultiNoiseSource(mn)) ? mn : null;
+    }
+
     public static boolean isVanillaMultiNoiseSource(BiomeSource source) {
-        return source != null && source.getClass() == MultiNoiseBiomeSource.class;
+        return source != null
+                && source.getClass() == MultiNoiseBiomeSource.class
+                && !BIOLITH_LOADED
+                && !MULTI_NOISE_SOURCE_MODIFIED;
     }
 
     public static boolean isVanillaMultiNoiseParams(Climate.ParameterList<?> params) {
@@ -277,6 +746,9 @@ public final class ModCompat {
 
     public static boolean isVanillaUnmodifiedEndBiomeSource(TheEndBiomeSource source) {
         if (source == null || source.getClass() != TheEndBiomeSource.class) {
+            return false;
+        }
+        if (END_BIOME_MOD_LOADED || END_BIOME_SOURCE_MODIFIED) {
             return false;
         }
         if (FAPI_END_ADDED_BIOMES != null && !FAPI_END_ADDED_BIOMES.isEmpty()) {
@@ -305,11 +777,17 @@ public final class ModCompat {
             return false;
         }
         try {
-            if (MOOG_GET_PIECES != null && MOOG_GET_PIECES.invoke(beardifier) instanceof Collection<?> c && !c.isEmpty()) {
-                return true;
+            if (MOOG_GET_PIECES != null) {
+                Collection<?> c = (Collection<?>) MOOG_GET_PIECES.invokeExact(beardifier);
+                if (c != null && !c.isEmpty()) {
+                    return true;
+                }
             }
-            if (MOOG_GET_JUNCTIONS != null && MOOG_GET_JUNCTIONS.invoke(beardifier) instanceof Collection<?> c && !c.isEmpty()) {
-                return true;
+            if (MOOG_GET_JUNCTIONS != null) {
+                Collection<?> c = (Collection<?>) MOOG_GET_JUNCTIONS.invokeExact(beardifier);
+                if (c != null && !c.isEmpty()) {
+                    return true;
+                }
             }
             return false;
         } catch (Throwable ignored) {

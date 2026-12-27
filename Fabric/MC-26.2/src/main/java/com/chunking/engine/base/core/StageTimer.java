@@ -79,4 +79,11 @@ public final class StageTimer {
     public long totalOps(Stage stage) {
         return completedOps[stage.ordinal()].sum();
     }
+
+    public void reset() {
+        for (int i = 0; i < totalNanos.length; i++) {
+            totalNanos[i].reset();
+            completedOps[i].reset();
+        }
+    }
 }

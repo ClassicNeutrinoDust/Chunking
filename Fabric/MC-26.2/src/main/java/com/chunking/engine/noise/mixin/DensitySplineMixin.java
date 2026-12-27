@@ -1,6 +1,8 @@
 package com.chunking.engine.noise.mixin;
 
 import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.noise.BoundFlatSpline;
+import com.chunking.engine.noise.RouterCache;
 import net.minecraft.util.BoundedFloatFunction;
 import net.minecraft.util.CubicSpline;
 import net.minecraft.util.Mth;
@@ -25,6 +27,28 @@ public abstract class DensitySplineMixin {
     @Shadow
     @Final
     private BoundedFloatFunction<DensityFunctions.Spline.Point> sampler;
+
+    @Unique
+    private volatile BoundFlatSpline.Template chunking$template;
+
+    /**
+     * @author Chunking
+     * @reason Reuse compiled spline template and rebind only unique coordinate DensityFunctions per chunk.
+     */
+    @Overwrite
+    public DensityFunction mapChildren(DensityFunction.Visitor visitor) {
+        if (ModConfig.SIMD_NOISE
+                && RouterCache.getIfActive() != null
+                && this.spline instanceof CubicSpline.Multipoint<?>) {
+            BoundFlatSpline.Template tpl = this.chunking$template;
+            if (tpl == null) {
+                tpl = BoundFlatSpline.compile(this.spline);
+                this.chunking$template = tpl;
+            }
+            return tpl.bind((DensityFunction) (Object) this, visitor);
+        }
+        return new DensityFunctions.Spline(this.spline.mapCoordinates(c -> c.mapChildren(visitor)));
+    }
 
     /**
      * @author Chunking

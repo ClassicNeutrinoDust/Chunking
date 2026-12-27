@@ -1,5 +1,6 @@
 package com.chunking.engine.worldgen.mixin.feature;
 
+import com.chunking.engine.chunk.access.LevelChunkSectionAccess;
 import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -147,6 +148,15 @@ public abstract class OreFeatureMixin {
         private boolean[] uniformNonAirArr = new boolean[16];
         private boolean[] noAirArr = new boolean[16];
         private byte[] matchFlags = new byte[16]; // 0 = untested, 1 = may match / mixed, 2 = non-matching
+        private int[] slotTable = new int[64]; // direct-mapped cache: idx + 1, 0 = empty
+        private int[] usedSlots = new int[64];
+        private int usedSlotCount;
+        private int lastSecX = Integer.MIN_VALUE;
+        private int lastSecY = Integer.MIN_VALUE;
+        private int lastSecZ = Integer.MIN_VALUE;
+        private final ChunkAccess[] chunkGrid = new ChunkAccess[9];
+        private int gridCenterX = Integer.MIN_VALUE;
+        private int gridCenterZ = Integer.MIN_VALUE;
         private int count;
         LevelChunkSection lastSection;
         PalettedContainer<BlockState> lastStates;
@@ -157,27 +167,78 @@ public abstract class OreFeatureMixin {
         private int lastIdx = -1;
         private long lastSectionKey = Long.MIN_VALUE;
 
+        void initChunkGrid(boolean isRegion, int centerX, int centerZ) {
+            if (isRegion) {
+                this.gridCenterX = centerX;
+                this.gridCenterZ = centerZ;
+            } else {
+                this.gridCenterX = Integer.MIN_VALUE;
+                this.gridCenterZ = Integer.MIN_VALUE;
+            }
+        }
+
+        private static int hashSlot(int sx, int sy, int sz) {
+            return ((sx * 73856093) ^ (sy * 19349663) ^ (sz * 83492791)) & 63;
+        }
+
+        private void putSlot(int h, int idxPlusOne) {
+            if (this.slotTable[h] == 0) {
+                this.usedSlots[this.usedSlotCount++] = h;
+            }
+            this.slotTable[h] = idxPlusOne;
+        }
+
+        private void selectCached(int i, long key, int sx, int sy, int sz) {
+            this.lastSection = this.sections[i];
+            this.lastStates = this.statesArr[i];
+            this.lastUniform = this.uniformStates[i];
+            this.lastUniformNonAir = this.uniformNonAirArr[i];
+            this.lastNoAir = this.noAirArr[i];
+            this.lastMatchFlag = this.matchFlags[i];
+            this.lastIdx = i;
+            this.lastSectionKey = key;
+            this.lastSecX = sx;
+            this.lastSecY = sy;
+            this.lastSecZ = sz;
+        }
+
         @SuppressWarnings("unchecked")
         private int ensureSectionIndex(WorldGenLevel level, int sx, int sy, int sz, int secIdx) {
-            long key = SectionPos.asLong(sx, sy, sz);
-            if (this.lastIdx >= 0 && this.lastSectionKey == key) {
+            if (this.lastIdx >= 0 && this.lastSecX == sx && this.lastSecY == sy && this.lastSecZ == sz) {
                 return this.lastIdx;
             }
+            long key = SectionPos.asLong(sx, sy, sz);
             long[] ks = this.keys;
-            for (int i = 0, n = this.count; i < n; i++) {
+            int h = hashSlot(sx, sy, sz);
+            int mapped = this.slotTable[h];
+            if (mapped > 0) {
+                int i = mapped - 1;
                 if (ks[i] == key) {
-                    this.lastSection = this.sections[i];
-                    this.lastStates = this.statesArr[i];
-                    this.lastUniform = this.uniformStates[i];
-                    this.lastUniformNonAir = this.uniformNonAirArr[i];
-                    this.lastNoAir = this.noAirArr[i];
-                    this.lastMatchFlag = this.matchFlags[i];
-                    this.lastIdx = i;
-                    this.lastSectionKey = key;
+                    selectCached(i, key, sx, sy, sz);
                     return i;
                 }
             }
-            LevelChunkSection sec = level.getChunk(sx, sz).getSection(secIdx);
+            for (int i = 0, n = this.count; i < n; i++) {
+                if (ks[i] == key) {
+                    putSlot(h, i + 1);
+                    selectCached(i, key, sx, sy, sz);
+                    return i;
+                }
+            }
+            ChunkAccess chunk;
+            int dx = sx - this.gridCenterX;
+            int dz = sz - this.gridCenterZ;
+            if (this.gridCenterX != Integer.MIN_VALUE && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
+                int gi = (dx + 1) * 3 + (dz + 1);
+                chunk = this.chunkGrid[gi];
+                if (chunk == null) {
+                    chunk = level.getChunk(sx, sz);
+                    this.chunkGrid[gi] = chunk;
+                }
+            } else {
+                chunk = level.getChunk(sx, sz);
+            }
+            LevelChunkSection sec = chunk.getSection(secIdx);
             PalettedContainer<BlockState> states = null;
             BlockState uniform = null;
             boolean uniformNonAir = false;
@@ -220,14 +281,8 @@ public abstract class OreFeatureMixin {
             uniNonAir[idx] = uniformNonAir;
             noAir[idx] = uniformNonAir;
             flags[idx] = 0;
-            this.lastSection = sec;
-            this.lastStates = states;
-            this.lastUniform = uniform;
-            this.lastUniformNonAir = uniformNonAir;
-            this.lastNoAir = uniformNonAir;
-            this.lastMatchFlag = 0;
-            this.lastIdx = idx;
-            this.lastSectionKey = key;
+            this.putSlot(h, idx + 1);
+            selectCached(idx, key, sx, sy, sz);
             return idx;
         }
 
@@ -285,6 +340,26 @@ public abstract class OreFeatureMixin {
             return true;
         }
 
+        void clearUniform(LevelChunkSection section) {
+            if (this.lastSection == section) {
+                this.lastUniform = null;
+                this.lastUniformNonAir = false;
+                if (this.lastIdx >= 0) {
+                    this.uniformStates[this.lastIdx] = null;
+                    this.uniformNonAirArr[this.lastIdx] = false;
+                }
+                return;
+            }
+            LevelChunkSection[] secs = this.sections;
+            for (int i = 0, n = this.count; i < n; i++) {
+                if (secs[i] == section) {
+                    this.uniformStates[i] = null;
+                    this.uniformNonAirArr[i] = false;
+                    return;
+                }
+            }
+        }
+
         void clearNoAir(LevelChunkSection section) {
             if (this.lastSection == section) {
                 this.lastUniformNonAir = false;
@@ -335,6 +410,18 @@ public abstract class OreFeatureMixin {
                 uniArr[i] = null;
             }
             this.count = 0;
+            int used = this.usedSlotCount;
+            if (used > 0) {
+                int[] st = this.slotTable;
+                int[] us = this.usedSlots;
+                for (int i = 0; i < used; i++) {
+                    st[us[i]] = 0;
+                }
+                this.usedSlotCount = 0;
+            }
+            Arrays.fill(this.chunkGrid, null);
+            this.gridCenterX = Integer.MIN_VALUE;
+            this.gridCenterZ = Integer.MIN_VALUE;
             this.lastSection = null;
             this.lastStates = null;
             this.lastUniform = null;
@@ -343,6 +430,9 @@ public abstract class OreFeatureMixin {
             this.lastMatchFlag = 0;
             this.lastIdx = -1;
             this.lastSectionKey = Long.MIN_VALUE;
+            this.lastSecX = Integer.MIN_VALUE;
+            this.lastSecY = Integer.MIN_VALUE;
+            this.lastSecZ = Integer.MIN_VALUE;
         }
     }
 
@@ -564,6 +654,7 @@ public abstract class OreFeatureMixin {
                 lastOkChunkX = centerChunkX;
                 lastOkChunkZ = centerChunkZ;
             }
+            sectionCache.initChunkGrid(isWorldGenRegion, centerChunkX, centerChunkZ);
 
             // Local section cache carried across (x, y, z) and across spheres
             int cachedSecX = Integer.MIN_VALUE;
@@ -579,9 +670,10 @@ public abstract class OreFeatureMixin {
             for (int i = 0; i < sizeCount; i++) {
                 int base = i * 4;
                 double radius = coords[base + 3];
-                if (radius < 0.0D) {
+                if (radius <= 0.0D) {
                     continue;
                 }
+                double invR = 1.0D / radius;
                 double cx = coords[base];
                 double cy = coords[base + 1];
                 double cz = coords[base + 2];
@@ -658,7 +750,7 @@ public abstract class OreFeatureMixin {
                 }
 
                 for (int bx = startX; bx <= endX; bx++) {
-                    double dx = ((double) bx + 0.5D - cx) / radius;
+                    double dx = ((double) bx + 0.5D - cx) * invR;
                     double dx2 = dx * dx;
                     if (dx2 >= 1.0D) {
                         continue;
@@ -668,7 +760,7 @@ public abstract class OreFeatureMixin {
                     int bitBaseX = bx - x;
 
                     for (int by = loopStartY; by <= loopEndY; by++) {
-                        double dy = ((double) by + 0.5D - cy) / radius;
+                        double dy = ((double) by + 0.5D - cy) * invR;
                         double dxy2 = dx2 + dy * dy;
                         if (dxy2 >= 1.0D) {
                             continue;
@@ -676,9 +768,19 @@ public abstract class OreFeatureMixin {
                         int sy = by >> 4;
                         int relY = by & 15;
                         int bitBaseXY = bitBaseX + (by - y) * size;
+                        int zLo;
+                        int zHi;
+                        if (endZ - startZ > 8) {
+                            double dzSpan = Math.sqrt(1.0D - dxy2) * radius;
+                            zLo = Math.max(startZ, Mth.floor(cz - dzSpan - 0.5D) - 1);
+                            zHi = Math.min(endZ, Mth.ceil(cz + dzSpan - 0.5D) + 1);
+                        } else {
+                            zLo = startZ;
+                            zHi = endZ;
+                        }
 
-                        for (int bz = startZ; bz <= endZ; bz++) {
-                            double dz = ((double) bz + 0.5D - cz) / radius;
+                        for (int bz = zLo; bz <= zHi; bz++) {
+                            double dz = ((double) bz + 0.5D - cz) * invR;
                             if (dxy2 + dz * dz >= 1.0D) {
                                 continue;
                             }
@@ -821,7 +923,16 @@ public abstract class OreFeatureMixin {
                                             || !chunking$isAdjacentToAir(
                                             level, sectionCache, states, secUniformNonAir, secNoAir,
                                             bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
-                                        section.setBlockState(relX, relY, relZ, targetToPlace, false);
+                                        ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, targetToPlace);
+                                        if (secUniform != null && targetToPlace != secUniform) {
+                                            if (section == singleSection) {
+                                                singleUniform = null;
+                                            }
+                                            if (section == cachedSection) {
+                                                cachedUniform = null;
+                                            }
+                                            sectionCache.clearUniform(section);
+                                        }
                                         if (targetToPlace.isAir() && secNoAir) {
                                             if (section == singleSection) {
                                                 singleUniformNonAir = false;
@@ -846,7 +957,16 @@ public abstract class OreFeatureMixin {
                                         || !chunking$isAdjacentToAir(
                                         level, sectionCache, states, secUniformNonAir, secNoAir,
                                         bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
-                                    section.setBlockState(relX, relY, relZ, ts0, false);
+                                    ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, ts0);
+                                    if (secUniform != null && ts0 != secUniform) {
+                                        if (section == singleSection) {
+                                            singleUniform = null;
+                                        }
+                                        if (section == cachedSection) {
+                                            cachedUniform = null;
+                                        }
+                                        sectionCache.clearUniform(section);
+                                    }
                                     if (ts0.isAir() && secNoAir) {
                                         if (section == singleSection) {
                                             singleUniformNonAir = false;
@@ -867,7 +987,16 @@ public abstract class OreFeatureMixin {
                                         || !chunking$isAdjacentToAir(
                                         level, sectionCache, states, secUniformNonAir, secNoAir,
                                         bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
-                                    section.setBlockState(relX, relY, relZ, ts0, false);
+                                    ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, ts0);
+                                    if (secUniform != null && ts0 != secUniform) {
+                                        if (section == singleSection) {
+                                            singleUniform = null;
+                                        }
+                                        if (section == cachedSection) {
+                                            cachedUniform = null;
+                                        }
+                                        sectionCache.clearUniform(section);
+                                    }
                                     if (ts0.isAir() && secNoAir) {
                                         if (section == singleSection) {
                                             singleUniformNonAir = false;
@@ -886,7 +1015,16 @@ public abstract class OreFeatureMixin {
                                         || !chunking$isAdjacentToAir(
                                         level, sectionCache, states, secUniformNonAir, secNoAir,
                                         bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
-                                    section.setBlockState(relX, relY, relZ, ts1, false);
+                                    ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, ts1);
+                                    if (secUniform != null && ts1 != secUniform) {
+                                        if (section == singleSection) {
+                                            singleUniform = null;
+                                        }
+                                        if (section == cachedSection) {
+                                            cachedUniform = null;
+                                        }
+                                        sectionCache.clearUniform(section);
+                                    }
                                     if (ts1.isAir() && secNoAir) {
                                         if (section == singleSection) {
                                             singleUniformNonAir = false;
@@ -910,7 +1048,16 @@ public abstract class OreFeatureMixin {
                                             level, sectionCache, states, secUniformNonAir, secNoAir,
                                             bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
                                         BlockState toPlace = targetState.state;
-                                        section.setBlockState(relX, relY, relZ, toPlace, false);
+                                        ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, toPlace);
+                                        if (secUniform != null && toPlace != secUniform) {
+                                            if (section == singleSection) {
+                                                singleUniform = null;
+                                            }
+                                            if (section == cachedSection) {
+                                                cachedUniform = null;
+                                            }
+                                            sectionCache.clearUniform(section);
+                                        }
                                         if (toPlace.isAir() && secNoAir) {
                                             if (section == singleSection) {
                                                 singleUniformNonAir = false;

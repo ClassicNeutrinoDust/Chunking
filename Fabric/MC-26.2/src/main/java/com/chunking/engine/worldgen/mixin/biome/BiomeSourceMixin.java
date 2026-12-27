@@ -90,7 +90,7 @@ public abstract class BiomeSourceMixin {
 
         boolean constY = ((Object) sampler instanceof ClimateSamplerAccess sAcc)
                 && sAcc.chunking$isDepthConstY()
-                && ((BiomeSource) (Object) this).getClass() == net.minecraft.world.level.biome.MultiNoiseBiomeSource.class;
+                && com.chunking.engine.base.compat.ModCompat.isVanillaMultiNoiseSource((BiomeSource) (Object) this);
         int yCount = constY ? 1 : yLevels.length;
 
         if (radius < 0) {

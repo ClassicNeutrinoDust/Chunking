@@ -1,5 +1,6 @@
 package com.chunking.engine.worldgen.surface;
 
+import com.chunking.engine.chunk.access.LevelChunkSectionAccess;
 import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import com.chunking.engine.chunk.access.PalettedDataAccess;
 import com.chunking.engine.worldgen.mixin.accessor.random.LegacyPositionalAccessor;
@@ -34,8 +35,11 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.SurfaceRules;
 import net.minecraft.world.level.levelgen.SurfaceSystem;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.carver.CarvingContext;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+
+import java.lang.ref.WeakReference;
 
 import java.lang.invoke.CallSite;
 import java.lang.invoke.LambdaMetafactory;
@@ -47,7 +51,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import com.chunking.engine.worldgen.surface.access.SequenceRuleAccess;
 import com.chunking.engine.worldgen.surface.access.SequenceSourceAccess;
@@ -88,6 +94,7 @@ public final class FastSurface extends SurfaceRules {
     private static final Class<?> COND_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$Condition");
     private static final MethodHandle COND_TEST_MH = resolveCondTestHandle();
     private static final Class<?> NOT_COND_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$NotCondition");
+    private static final Class<?> BIOME_COND_SRC_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource");
     private static final Class<?> BIOME_COND_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource$1BiomeCondition");
     private static final Class<?> VERT_GRAD_COND_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$VerticalGradientConditionSource$1VerticalGradientCondition");
     private static final Class<?> ABOVE_PRELIM_COND_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$Context$AbovePreliminarySurfaceCondition");
@@ -99,12 +106,47 @@ public final class FastSurface extends SurfaceRules {
     // Optional Lithostitched condition-source fast folding (null when mod is absent -> C2 DCEs checks).
     private static final Class<?> LITHO_BIOME_SRC_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.BiomeCondition");
     private static final MethodHandle LITHO_BIOME_GETTER = resolveZeroArgGetter(LITHO_BIOME_SRC_CLASS, "biomes", HolderSet.class);
+    private static final Class<?> LITHO_BIOME_COND_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.BiomeCondition$Condition");
+    private static final MethodHandle LITHO_BIOME_COND_THIS0_GETTER = resolveFieldByType(LITHO_BIOME_COND_CLASS, LITHO_BIOME_SRC_CLASS);
     private static final Class<?> LITHO_ALL_OF_SRC_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.AllOfCondition");
     private static final MethodHandle LITHO_ALL_OF_GETTER = resolveZeroArgGetter(LITHO_ALL_OF_SRC_CLASS, "conditions", List.class);
     private static final MethodHandle LITHO_ALL_OF_COND_CTOR = resolveListCtor("dev.worldgen.lithostitched.impl.worldgen.surface.condition.AllOfCondition$Condition");
     private static final Class<?> LITHO_ANY_OF_SRC_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.AnyOfCondition");
     private static final MethodHandle LITHO_ANY_OF_GETTER = resolveZeroArgGetter(LITHO_ANY_OF_SRC_CLASS, "conditions", List.class);
     private static final MethodHandle LITHO_ANY_OF_COND_CTOR = resolveListCtor("dev.worldgen.lithostitched.impl.worldgen.surface.condition.AnyOfCondition$Condition");
+
+    // Optional TerraBlender NamespacedSurfaceRuleSource$NamespacedRule unwrapping (null when absent).
+    private static final Class<?> TB_NS_RULE_CLASS = resolveClass("terrablender.worldgen.surface.NamespacedSurfaceRuleSource$NamespacedRule");
+    private static final MethodHandle TB_NS_BASE_GETTER = resolveFieldByType(TB_NS_RULE_CLASS, SurfaceRule.class);
+    private static final MethodHandle TB_NS_SOURCES_GETTER = resolveFieldByType(TB_NS_RULE_CLASS, java.util.Map.class);
+
+    private static MethodHandle resolveFieldByType(Class<?> owner, Class<?> fieldType) {
+        if (owner == null) {
+            return null;
+        }
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup());
+            java.lang.reflect.Field match = null;
+            for (java.lang.reflect.Field f : owner.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                if (fieldType.isAssignableFrom(f.getType())) {
+                    if (match != null) {
+                        return null; // ambiguous layout -> fall back safely
+                    }
+                    match = f;
+                }
+            }
+            if (match == null) {
+                return null;
+            }
+            match.setAccessible(true);
+            return lookup.unreflectGetter(match).asType(MethodType.methodType(fieldType, Object.class));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     public static final SurfaceRule NEVER_MATCH_RULE = (x, y, z) -> null;
 
@@ -271,6 +313,39 @@ public final class FastSurface extends SurfaceRules {
                             COND_BIOME, neg, false, ctx, null, null, null,
                             0, 0, null, 0, 0L, 0L, set
                     );
+                }
+            }
+
+            if (cur != null
+                    && LITHO_BIOME_SRC_CLASS != null
+                    && LITHO_BIOME_GETTER != null
+                    && LITHO_BIOME_COND_CLASS != null
+                    && LITHO_BIOME_COND_THIS0_GETTER != null
+                    && cur.getClass() == LITHO_BIOME_COND_CLASS) {
+                SurfaceContextAccessor ctx = null;
+                if (cur instanceof LazyFastAccess lfa) {
+                    ctx = lfa.chunking$getLazyContext();
+                } else if (LAZY_CONTEXT_GETTER != null && (
+                        (LAZY_XZ_CLASS != null && LAZY_XZ_CLASS.isInstance(cur))
+                        || (LAZY_Y_CLASS != null && LAZY_Y_CLASS.isInstance(cur)))) {
+                    try {
+                        ctx = (SurfaceContextAccessor) LAZY_CONTEXT_GETTER.invokeExact(cur);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (ctx != null) {
+                    try {
+                        Object src = LITHO_BIOME_COND_THIS0_GETTER.invokeExact(cur);
+                        @SuppressWarnings("unchecked")
+                        HolderSet<Biome> set = (HolderSet<Biome>) LITHO_BIOME_GETTER.invokeExact(src);
+                        if (set != null) {
+                            return new CompiledCond(
+                                    COND_BIOME, neg, false, ctx, null, null, null,
+                                    0, 0, null, 0, 0L, 0L, set
+                            );
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
 
@@ -569,7 +644,10 @@ public final class FastSurface extends SurfaceRules {
     }
 
     public static final class FlatSequenceRule implements SurfaceRule {
-        final SurfaceRule[] rules;
+        private static final int BIOME_FILTER_MIN_RULES = 16;
+        private static final int BIOME_FILTER_MIN_GATED = 4;
+
+        private SurfaceRule[] rules;
         final CompiledCond[] conds1;
         final CompiledCond[] conds2;
         final CompiledCond[] conds3;
@@ -579,6 +657,44 @@ public final class FastSurface extends SurfaceRules {
         final SurfaceContextAccessor ctx;
         long lastDeadMaskXZ;
         long deadMask;
+        final long[] deadWords;
+
+        private final long liveMask;
+        final boolean useBiomeFilter;
+        private Holder<Biome> lastFilterBiome;
+        private int[] lastActiveRules;
+        private java.util.IdentityHashMap<Holder<Biome>, int[]> biomeActiveCache;
+
+        int[] belowPrelimIndices;
+        int[] generalBelowPrelimIndices;
+        long belowPrelimMask;
+        boolean belowUseBiomeFilter;
+        private Holder<Biome> lastBelowBiome;
+        private BiomeBelowInfo lastBelowInfo;
+        private java.util.IdentityHashMap<Holder<Biome>, BiomeBelowInfo> biomeBelowInfoCache;
+        boolean hasAnyAbovePrelim;
+        int lastMinSurfY = Integer.MIN_VALUE;
+        boolean belowPrelimPureVertGrad;
+        boolean allAbovePrelim;
+        int belowPrelimMaxY;
+        boolean hasUniformFill;
+        int uniformFillMinY;
+        int uniformFillMaxY;
+        BlockState uniformFillState;
+
+        private static final class BiomeBelowInfo {
+            final int[] activeBelow;
+            final boolean pureVertGrad;
+            final boolean allAbovePrelim;
+            final int belowMaxY;
+
+            BiomeBelowInfo(int[] activeBelow, boolean pureVertGrad, boolean allAbovePrelim, int belowMaxY) {
+                this.activeBelow = activeBelow;
+                this.pureVertGrad = pureVertGrad;
+                this.allAbovePrelim = allAbovePrelim;
+                this.belowMaxY = belowMaxY;
+            }
+        }
 
         FlatSequenceRule(SurfaceRule[] rules) {
             this(rules, null);
@@ -647,44 +763,204 @@ public final class FastSurface extends SurfaceRules {
             this.ctx = resolvedCtx;
             this.lastDeadMaskXZ = (resolvedCtx != null) ? (resolvedCtx.chunking$getLastUpdateXZ() - 1L) : Long.MIN_VALUE;
             this.deadMask = 0L;
-            int ruleLen = th.length;
-            this.liveMask = ruleLen <= 64 ? (ruleLen == 64 ? -1L : ((1L << ruleLen) - 1L)) : 0L;
+            this.deadWords = len > 64 ? new long[(len + 63) >>> 6] : null;
+            this.liveMask = len <= 64 ? (len == 64 ? -1L : ((1L << len) - 1L)) : 0L;
+            this.useBiomeFilter = resolvedCtx != null && shouldUseBiomeFilter(c1, c2, c3, c4, len);
+            initPrelimMasks(c1, c2, ds, len);
+        }
 
-            long apMask = 0L;
-            boolean pureVg = (ruleLen > 0 && ruleLen <= 64);
-            int maxBelowY = Integer.MIN_VALUE;
-            if (ruleLen <= 64) {
-                for (int i = 0; i < ruleLen; i++) {
-                    CompiledCond cond1 = c1[i];
-                    if (cond1 != null && cond1.isAbovePrelim) {
-                        apMask |= (1L << i);
-                        continue;
-                    }
-                    if (cond1 != null && cond1.tag == COND_VERT_GRAD && !cond1.negate
-                            && c2[i] == null && ds[i] != null) {
-                        if (cond1.falseAtAndAbove > maxBelowY) {
-                            maxBelowY = cond1.falseAtAndAbove;
-                        }
-                    } else {
-                        pureVg = false;
+        FlatSequenceRule(
+                CompiledCond[] c1,
+                CompiledCond[] c2,
+                CompiledCond[] c3,
+                CompiledCond[] c4,
+                BlockState[] ds,
+                SurfaceRule[] th,
+                SurfaceContextAccessor ctx
+        ) {
+            this.rules = null;
+            this.conds1 = c1;
+            this.conds2 = c2;
+            this.conds3 = c3;
+            this.conds4 = c4;
+            this.directStates = ds;
+            this.thens = th;
+            this.ctx = ctx;
+            this.lastDeadMaskXZ = (ctx != null) ? (ctx.chunking$getLastUpdateXZ() - 1L) : Long.MIN_VALUE;
+            this.deadMask = 0L;
+            int ruleLen = th.length;
+            this.deadWords = ruleLen > 64 ? new long[(ruleLen + 63) >>> 6] : null;
+            this.liveMask = ruleLen <= 64 ? (ruleLen == 64 ? -1L : ((1L << ruleLen) - 1L)) : 0L;
+            this.useBiomeFilter = ctx != null && shouldUseBiomeFilter(c1, c2, c3, c4, ruleLen);
+            initPrelimMasks(c1, c2, ds, ruleLen);
+        }
+
+        private static boolean shouldUseBiomeFilter(
+                CompiledCond[] c1, CompiledCond[] c2, CompiledCond[] c3, CompiledCond[] c4, int len
+        ) {
+            if (len <= BIOME_FILTER_MIN_RULES) {
+                return false;
+            }
+            int gated = 0;
+            for (int i = 0; i < len; i++) {
+                if ((c1[i] != null && c1[i].tag == COND_BIOME && c1[i].biomes != null)
+                        || (c2[i] != null && c2[i].tag == COND_BIOME && c2[i].biomes != null)
+                        || (c3[i] != null && c3[i].tag == COND_BIOME && c3[i].biomes != null)
+                        || (c4[i] != null && c4[i].tag == COND_BIOME && c4[i].biomes != null)) {
+                    if (++gated >= BIOME_FILTER_MIN_GATED) {
+                        return true;
                     }
                 }
             }
-            long bpMask = (~apMask) & this.liveMask;
-            this.abovePrelimMask = apMask;
+            return false;
+        }
+
+        private int[] resolveActiveRules(Holder<Biome> biome) {
+            java.util.IdentityHashMap<Holder<Biome>, int[]> map = this.biomeActiveCache;
+            if (map == null) {
+                map = new java.util.IdentityHashMap<>(8);
+                this.biomeActiveCache = map;
+            } else {
+                int[] cached = map.get(biome);
+                if (cached != null) {
+                    this.lastFilterBiome = biome;
+                    this.lastActiveRules = cached;
+                    return cached;
+                }
+            }
+            CompiledCond[] c1s = this.conds1;
+            CompiledCond[] c2s = this.conds2;
+            CompiledCond[] c3s = this.conds3;
+            CompiledCond[] c4s = this.conds4;
+            int len = this.thens.length;
+            int[] tmp = new int[len];
+            int count = 0;
+            for (int i = 0; i < len; i++) {
+                CompiledCond c1 = c1s[i];
+                if (c1 != null && c1.tag == COND_BIOME && c1.biomes != null) {
+                    if (!((biome != null && c1.biomes.contains(biome)) ^ c1.negate)) {
+                        continue;
+                    }
+                }
+                CompiledCond c2 = c2s[i];
+                if (c2 != null && c2.tag == COND_BIOME && c2.biomes != null) {
+                    if (!((biome != null && c2.biomes.contains(biome)) ^ c2.negate)) {
+                        continue;
+                    }
+                }
+                CompiledCond c3 = c3s[i];
+                if (c3 != null && c3.tag == COND_BIOME && c3.biomes != null) {
+                    if (!((biome != null && c3.biomes.contains(biome)) ^ c3.negate)) {
+                        continue;
+                    }
+                }
+                CompiledCond c4 = c4s[i];
+                if (c4 != null && c4.tag == COND_BIOME && c4.biomes != null) {
+                    if (!((biome != null && c4.biomes.contains(biome)) ^ c4.negate)) {
+                        continue;
+                    }
+                }
+                tmp[count++] = i;
+            }
+            int[] active = (count == len) ? tmp : java.util.Arrays.copyOf(tmp, count);
+            if (biome != null) {
+                map.put(biome, active);
+                this.lastFilterBiome = biome;
+                this.lastActiveRules = active;
+            }
+            return active;
+        }
+
+        private static boolean isRuleAbovePrelim(CompiledCond c1, CompiledCond c2, CompiledCond c3, CompiledCond c4) {
+            return (c1 != null && c1.isAbovePrelim)
+                    || (c2 != null && c2.isAbovePrelim)
+                    || (c3 != null && c3.isAbovePrelim)
+                    || (c4 != null && c4.isAbovePrelim);
+        }
+
+        private void initPrelimMasks(CompiledCond[] c1, CompiledCond[] c2, BlockState[] ds, int ruleLen) {
+            CompiledCond[] c3 = this.conds3;
+            CompiledCond[] c4 = this.conds4;
+            boolean pureVg = ruleLen > 0;
+            boolean hasAbovePrelim = false;
+            int maxBelowY = Integer.MIN_VALUE;
+            int belowCount = 0;
+            int generalBelowCount = 0;
+            for (int i = 0; i < ruleLen; i++) {
+                CompiledCond cond1 = c1[i];
+                if (isRuleAbovePrelim(cond1, c2[i], c3[i], c4[i])) {
+                    hasAbovePrelim = true;
+                    continue;
+                }
+                generalBelowCount++;
+                if (cond1 != null && cond1.tag == COND_VERT_GRAD && !cond1.negate
+                        && c2[i] == null && ds[i] != null) {
+                    belowCount++;
+                    int exclMaxY = Math.max(cond1.falseAtAndAbove,
+                            cond1.trueAtAndBelow == Integer.MAX_VALUE ? Integer.MAX_VALUE : cond1.trueAtAndBelow + 1);
+                    if (exclMaxY > maxBelowY) {
+                        maxBelowY = exclMaxY;
+                    }
+                } else {
+                    pureVg = false;
+                }
+            }
+            int[] bpIdx = (pureVg && hasAbovePrelim && belowCount > 0) ? new int[belowCount] : null;
+            if (bpIdx != null) {
+                int w = 0;
+                for (int i = 0; i < ruleLen; i++) {
+                    if (!isRuleAbovePrelim(c1[i], c2[i], c3[i], c4[i])) {
+                        bpIdx[w++] = i;
+                    }
+                }
+            }
+            int[] genBpIdx = null;
+            if (hasAbovePrelim && !pureVg && generalBelowCount < ruleLen) {
+                genBpIdx = new int[generalBelowCount];
+                int w = 0;
+                for (int i = 0; i < ruleLen; i++) {
+                    if (!isRuleAbovePrelim(c1[i], c2[i], c3[i], c4[i])) {
+                        genBpIdx[w++] = i;
+                    }
+                }
+            }
+            long bpMask = 0L;
+            boolean belowBiomeFilt = false;
+            if (genBpIdx != null) {
+                if (ruleLen <= 64) {
+                    for (int idx : genBpIdx) {
+                        bpMask |= (1L << idx);
+                    }
+                }
+                if (this.ctx != null) {
+                    for (int idx : genBpIdx) {
+                        if ((c1[idx] != null && c1[idx].tag == COND_BIOME && c1[idx].biomes != null)
+                                || (c2[idx] != null && c2[idx].tag == COND_BIOME && c2[idx].biomes != null)
+                                || (c3[idx] != null && c3[idx].tag == COND_BIOME && c3[idx].biomes != null)
+                                || (c4[idx] != null && c4[idx].tag == COND_BIOME && c4[idx].biomes != null)) {
+                            belowBiomeFilt = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            this.belowPrelimIndices = bpIdx;
+            this.generalBelowPrelimIndices = genBpIdx;
             this.belowPrelimMask = bpMask;
-            this.belowPrelimPureVertGrad = pureVg && apMask != 0L;
-            this.belowPrelimMaxY = (this.belowPrelimPureVertGrad && bpMask != 0L) ? maxBelowY : Integer.MIN_VALUE;
+            this.belowUseBiomeFilter = belowBiomeFilt;
+            this.hasAnyAbovePrelim = hasAbovePrelim;
+            this.belowPrelimPureVertGrad = pureVg && hasAbovePrelim;
+            this.allAbovePrelim = pureVg && hasAbovePrelim && belowCount == 0;
+            this.belowPrelimMaxY = (bpIdx != null) ? maxBelowY : Integer.MIN_VALUE;
 
             boolean uFill = false;
             int uMinY = Integer.MAX_VALUE;
             int uMaxY = Integer.MIN_VALUE;
             BlockState uState = null;
-            if (this.belowPrelimPureVertGrad && bpMask != 0L) {
+            if (bpIdx != null) {
                 int prevMaxFalse = Integer.MIN_VALUE;
                 long bestSpan = 0L;
-                for (long m = bpMask; m != 0L; m &= (m - 1L)) {
-                    int i = Long.numberOfTrailingZeros(m);
+                for (int i : bpIdx) {
                     CompiledCond vg = c1[i];
                     if (vg.trueAtAndBelow >= prevMaxFalse) {
                         long estLo = (prevMaxFalse == Integer.MIN_VALUE)
@@ -699,8 +975,10 @@ public final class FastSurface extends SurfaceRules {
                             uState = ds[i];
                         }
                     }
-                    if (vg.falseAtAndAbove > prevMaxFalse) {
-                        prevMaxFalse = vg.falseAtAndAbove;
+                    int exclMaxY = Math.max(vg.falseAtAndAbove,
+                            vg.trueAtAndBelow == Integer.MAX_VALUE ? Integer.MAX_VALUE : vg.trueAtAndBelow + 1);
+                    if (exclMaxY > prevMaxFalse) {
+                        prevMaxFalse = exclMaxY;
                     }
                 }
             }
@@ -710,21 +988,14 @@ public final class FastSurface extends SurfaceRules {
             this.uniformFillState = uState;
         }
 
-        private final long liveMask;
-        final long abovePrelimMask;
-        final long belowPrelimMask;
-        final boolean belowPrelimPureVertGrad;
-        final int belowPrelimMaxY;
-        final boolean hasUniformFill;
-        final int uniformFillMinY;
-        final int uniformFillMaxY;
-        final BlockState uniformFillState;
-
         BlockState tryApplyBelowPrelimVertGrad(int y) {
+            int[] bp = this.belowPrelimIndices;
+            if (bp == null) {
+                return null;
+            }
             CompiledCond[] c1s = this.conds1;
             BlockState[] ds = this.directStates;
-            for (long m = this.belowPrelimMask; m != 0L; m &= (m - 1L)) {
-                int i = Long.numberOfTrailingZeros(m);
+            for (int i : bp) {
                 if (c1s[i].evalVertGradAtY(y)) {
                     return ds[i];
                 }
@@ -732,93 +1003,205 @@ public final class FastSurface extends SurfaceRules {
             return null;
         }
 
+        SurfaceRule[] materializeRules() {
+            SurfaceRule[] existing = this.rules;
+            if (existing != null) {
+                return existing;
+            }
+            int len = this.thens.length;
+            SurfaceRule[] built = new SurfaceRule[len];
+            for (int i = 0; i < len; i++) {
+                CompiledCond c1 = this.conds1[i];
+                CompiledCond c2 = this.conds2[i];
+                CompiledCond c3 = this.conds3[i];
+                CompiledCond c4 = this.conds4[i];
+                SurfaceRule th = this.thens[i];
+                if (c1 == null) {
+                    built[i] = th;
+                } else if (c2 == null) {
+                    built[i] = new FastTestRule(c1.generic, c1, th);
+                } else if (c3 == null) {
+                    built[i] = new FastAnd2Rule(c1, c2, th);
+                } else if (c4 == null) {
+                    built[i] = new FastAnd3Rule(c1, c2, c3, th);
+                } else {
+                    built[i] = new FastAnd4Rule(c1, c2, c3, c4, th);
+                }
+            }
+            this.rules = built;
+            return built;
+        }
+
         public SurfaceRule[] rules() {
-            return this.rules;
+            return materializeRules();
         }
 
         public int ruleCount() {
-            return this.rules.length;
+            return this.thens.length;
         }
 
-        @Override
-        public BlockState tryApply(int x, int y, int z) {
-            SurfaceContextAccessor ctxAcc = this.ctx;
-            long curXZ = 0L;
-            long curY = 0L;
-            long dead = 0L;
-            if (ctxAcc != null) {
-                curXZ = ctxAcc.chunking$getLastUpdateXZ();
-                curY = ctxAcc.chunking$getLastUpdateY();
-                if (curXZ != this.lastDeadMaskXZ) {
-                    this.lastDeadMaskXZ = curXZ;
-                    this.deadMask = 0L;
-                } else {
-                    dead = this.deadMask;
+        private BiomeBelowInfo resolveBelowInfo(Holder<Biome> biome) {
+            java.util.IdentityHashMap<Holder<Biome>, BiomeBelowInfo> map = this.biomeBelowInfoCache;
+            if (map == null) {
+                map = new java.util.IdentityHashMap<>(8);
+                this.biomeBelowInfoCache = map;
+            } else {
+                BiomeBelowInfo cached = map.get(biome);
+                if (cached != null) {
+                    this.lastBelowBiome = biome;
+                    this.lastBelowInfo = cached;
+                    return cached;
                 }
             }
+            int[] genBp = this.generalBelowPrelimIndices;
+            CompiledCond[] c1s = this.conds1;
+            CompiledCond[] c2s = this.conds2;
+            CompiledCond[] c3s = this.conds3;
+            CompiledCond[] c4s = this.conds4;
+            BlockState[] ds = this.directStates;
+            int[] tmp = new int[genBp.length];
+            int count = 0;
+            boolean pureVg = true;
+            int maxBelowY = Integer.MIN_VALUE;
+            for (int k = 0; k < genBp.length; k++) {
+                int i = genBp[k];
+                CompiledCond c1 = c1s[i];
+                if (c1 != null && c1.tag == COND_BIOME && c1.biomes != null
+                        && !((biome != null && c1.biomes.contains(biome)) ^ c1.negate)) {
+                    continue;
+                }
+                CompiledCond c2 = c2s[i];
+                if (c2 != null && c2.tag == COND_BIOME && c2.biomes != null
+                        && !((biome != null && c2.biomes.contains(biome)) ^ c2.negate)) {
+                    continue;
+                }
+                CompiledCond c3 = c3s[i];
+                if (c3 != null && c3.tag == COND_BIOME && c3.biomes != null
+                        && !((biome != null && c3.biomes.contains(biome)) ^ c3.negate)) {
+                    continue;
+                }
+                CompiledCond c4 = c4s[i];
+                if (c4 != null && c4.tag == COND_BIOME && c4.biomes != null
+                        && !((biome != null && c4.biomes.contains(biome)) ^ c4.negate)) {
+                    continue;
+                }
+                tmp[count++] = i;
+                if (pureVg) {
+                    if (c1 != null && c1.tag == COND_VERT_GRAD && !c1.negate
+                            && c2 == null && ds[i] != null) {
+                        int exclMaxY = Math.max(c1.falseAtAndAbove,
+                                c1.trueAtAndBelow == Integer.MAX_VALUE ? Integer.MAX_VALUE : c1.trueAtAndBelow + 1);
+                        if (exclMaxY > maxBelowY) {
+                            maxBelowY = exclMaxY;
+                        }
+                    } else {
+                        pureVg = false;
+                    }
+                }
+            }
+            int[] active = (count == tmp.length) ? tmp : java.util.Arrays.copyOf(tmp, count);
+            BiomeBelowInfo info = new BiomeBelowInfo(active, pureVg && count > 0, count == 0, maxBelowY);
+            if (biome != null) {
+                map.put(biome, info);
+                this.lastBelowBiome = biome;
+                this.lastBelowInfo = info;
+            }
+            return info;
+        }
+
+        private BlockState evalSubset(
+                int x, int y, int z, long curXZ, long curY, long dead, long[] dw, int[] indices, boolean skipBiomeCond
+        ) {
             CompiledCond[] c1s = this.conds1;
             CompiledCond[] c2s = this.conds2;
             CompiledCond[] c3s = this.conds3;
             CompiledCond[] c4s = this.conds4;
             BlockState[] ds = this.directStates;
             SurfaceRule[] ts = this.thens;
-            int len = ts.length;
-            if (len <= 64) {
-                for (long m = (~dead) & this.liveMask; m != 0L; m &= (m - 1L)) {
-                    int i = Long.numberOfTrailingZeros(m);
-                    CompiledCond c1 = c1s[i];
-                    if (c1 != null) {
-                        if (!c1.eval(curXZ, curY)) {
-                            if (c1.isXZ) {
+            for (int k = 0; k < indices.length; k++) {
+                int i = indices[k];
+                if (dw != null) {
+                    if ((dw[i >>> 6] & (1L << i)) != 0L) {
+                        continue;
+                    }
+                } else if (((dead >>> i) & 1L) != 0L) {
+                    continue;
+                }
+                CompiledCond c1 = c1s[i];
+                if (c1 != null) {
+                    if (!(skipBiomeCond && c1.tag == COND_BIOME) && !c1.eval(curXZ, curY)) {
+                        if (c1.isXZ) {
+                            if (dw != null) {
+                                dw[i >>> 6] |= (1L << i);
+                            } else {
                                 dead |= (1L << i);
                                 this.deadMask = dead;
                             }
-                            continue;
                         }
-                        CompiledCond c2 = c2s[i];
-                        if (c2 != null) {
-                            if (!c2.eval(curXZ, curY)) {
-                                if (c2.isXZ) {
+                        continue;
+                    }
+                    CompiledCond c2 = c2s[i];
+                    if (c2 != null) {
+                        if (!(skipBiomeCond && c2.tag == COND_BIOME) && !c2.eval(curXZ, curY)) {
+                            if (c2.isXZ) {
+                                if (dw != null) {
+                                    dw[i >>> 6] |= (1L << i);
+                                } else {
                                     dead |= (1L << i);
                                     this.deadMask = dead;
                                 }
+                            }
+                            continue;
+                        }
+                        CompiledCond c3 = c3s[i];
+                        if (c3 != null) {
+                            if (!(skipBiomeCond && c3.tag == COND_BIOME) && !c3.eval(curXZ, curY)) {
+                                if (c3.isXZ) {
+                                    if (dw != null) {
+                                        dw[i >>> 6] |= (1L << i);
+                                    } else {
+                                        dead |= (1L << i);
+                                        this.deadMask = dead;
+                                    }
+                                }
                                 continue;
                             }
-                            CompiledCond c3 = c3s[i];
-                            if (c3 != null) {
-                                if (!c3.eval(curXZ, curY)) {
-                                    if (c3.isXZ) {
+                            CompiledCond c4 = c4s[i];
+                            if (c4 != null && !(skipBiomeCond && c4.tag == COND_BIOME) && !c4.eval(curXZ, curY)) {
+                                if (c4.isXZ) {
+                                    if (dw != null) {
+                                        dw[i >>> 6] |= (1L << i);
+                                    } else {
                                         dead |= (1L << i);
                                         this.deadMask = dead;
                                     }
-                                    continue;
                                 }
-                                CompiledCond c4 = c4s[i];
-                                if (c4 != null && !c4.eval(curXZ, curY)) {
-                                    if (c4.isXZ) {
-                                        dead |= (1L << i);
-                                        this.deadMask = dead;
-                                    }
-                                    continue;
-                                }
+                                continue;
                             }
                         }
                     }
-                    BlockState direct = ds[i];
-                    if (direct != null) {
-                        return direct;
-                    }
-                    BlockState state = ts[i].tryApply(x, y, z);
-                    if (state != null) {
-                        return state;
-                    }
                 }
-                return null;
+                BlockState direct = ds[i];
+                if (direct != null) {
+                    return direct;
+                }
+                BlockState state = ts[i].tryApply(x, y, z);
+                if (state != null) {
+                    return state;
+                }
             }
-            for (int i = 0; i < len; i++) {
-                if (((dead >>> i) & 1L) != 0L) {
-                    continue;
-                }
+            return null;
+        }
+
+        private BlockState tryApplyBitmask64(int x, int y, int z, long curXZ, long curY, long dead, long mask) {
+            CompiledCond[] c1s = this.conds1;
+            CompiledCond[] c2s = this.conds2;
+            CompiledCond[] c3s = this.conds3;
+            CompiledCond[] c4s = this.conds4;
+            BlockState[] ds = this.directStates;
+            SurfaceRule[] ts = this.thens;
+            for (long m = (~dead) & mask; m != 0L; m &= (m - 1L)) {
+                int i = Long.numberOfTrailingZeros(m);
                 CompiledCond c1 = c1s[i];
                 if (c1 != null) {
                     if (!c1.eval(curXZ, curY)) {
@@ -868,12 +1251,309 @@ public final class FastSurface extends SurfaceRules {
             }
             return null;
         }
+
+        private BlockState tryApplyWide(int x, int y, int z, long curXZ, long curY, long[] dw) {
+            CompiledCond[] c1s = this.conds1;
+            CompiledCond[] c2s = this.conds2;
+            CompiledCond[] c3s = this.conds3;
+            CompiledCond[] c4s = this.conds4;
+            BlockState[] ds = this.directStates;
+            SurfaceRule[] ts = this.thens;
+            int len = ts.length;
+            for (int i = 0; i < len; i++) {
+                if ((dw[i >>> 6] & (1L << i)) != 0L) {
+                    continue;
+                }
+                CompiledCond c1 = c1s[i];
+                if (c1 != null) {
+                    if (!c1.eval(curXZ, curY)) {
+                        if (c1.isXZ) {
+                            dw[i >>> 6] |= (1L << i);
+                        }
+                        continue;
+                    }
+                    CompiledCond c2 = c2s[i];
+                    if (c2 != null) {
+                        if (!c2.eval(curXZ, curY)) {
+                            if (c2.isXZ) {
+                                dw[i >>> 6] |= (1L << i);
+                            }
+                            continue;
+                        }
+                        CompiledCond c3 = c3s[i];
+                        if (c3 != null) {
+                            if (!c3.eval(curXZ, curY)) {
+                                if (c3.isXZ) {
+                                    dw[i >>> 6] |= (1L << i);
+                                }
+                                continue;
+                            }
+                            CompiledCond c4 = c4s[i];
+                            if (c4 != null && !c4.eval(curXZ, curY)) {
+                                if (c4.isXZ) {
+                                    dw[i >>> 6] |= (1L << i);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                BlockState direct = ds[i];
+                if (direct != null) {
+                    return direct;
+                }
+                BlockState state = ts[i].tryApply(x, y, z);
+                if (state != null) {
+                    return state;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public BlockState tryApply(int x, int y, int z) {
+            return tryApplyWithBiome(x, y, z, null);
+        }
+
+        BlockState tryApplyWithBiome(int x, int y, int z, Holder<Biome> preBiome) {
+            SurfaceContextAccessor ctxAcc = this.ctx;
+            long curXZ = 0L;
+            long curY = 0L;
+            long dead = 0L;
+            long[] dw = this.deadWords;
+            if (ctxAcc != null) {
+                curXZ = ctxAcc.chunking$getLastUpdateXZ();
+                curY = ctxAcc.chunking$getLastUpdateY();
+                if (curXZ != this.lastDeadMaskXZ) {
+                    this.lastDeadMaskXZ = curXZ;
+                    this.deadMask = 0L;
+                    if (dw != null) {
+                        java.util.Arrays.fill(dw, 0L);
+                    }
+                    if (this.hasAnyAbovePrelim) {
+                        this.lastMinSurfY = ctxAcc.chunking$getMinSurfaceLevel();
+                    }
+                } else {
+                    dead = this.deadMask;
+                }
+                if (this.hasAnyAbovePrelim && y < this.lastMinSurfY) {
+                    if (this.allAbovePrelim) {
+                        return null;
+                    }
+                    if (this.belowPrelimPureVertGrad) {
+                        return (y < this.belowPrelimMaxY) ? tryApplyBelowPrelimVertGrad(y) : null;
+                    }
+                    int[] genBp = this.generalBelowPrelimIndices;
+                    if (genBp != null) {
+                        if (this.belowUseBiomeFilter) {
+                            Holder<Biome> curBiome = (preBiome != null) ? preBiome : ctxAcc.chunking$getBiome();
+                            BiomeBelowInfo info = (curBiome != null && curBiome == this.lastBelowBiome)
+                                    ? this.lastBelowInfo
+                                    : resolveBelowInfo(curBiome);
+                            if (info.allAbovePrelim) {
+                                return null;
+                            }
+                            if (info.pureVertGrad) {
+                                if (y >= info.belowMaxY) {
+                                    return null;
+                                }
+                                CompiledCond[] c1s = this.conds1;
+                                BlockState[] ds = this.directStates;
+                                for (int idx : info.activeBelow) {
+                                    if (c1s[idx].evalVertGradAtY(y)) {
+                                        return ds[idx];
+                                    }
+                                }
+                                return null;
+                            }
+                            return evalSubset(x, y, z, curXZ, curY, dead, dw, info.activeBelow, true);
+                        }
+                        if (dw == null && this.belowPrelimMask != 0L) {
+                            return tryApplyBitmask64(x, y, z, curXZ, curY, dead, this.belowPrelimMask);
+                        }
+                        return evalSubset(x, y, z, curXZ, curY, dead, dw, genBp, false);
+                    }
+                }
+            }
+            if (this.useBiomeFilter) {
+                Holder<Biome> curBiome = (preBiome != null) ? preBiome : ctxAcc.chunking$getBiome();
+                int[] active = (curBiome != null && curBiome == this.lastFilterBiome)
+                        ? this.lastActiveRules
+                        : resolveActiveRules(curBiome);
+                return active.length == 0
+                        ? null
+                        : evalSubset(x, y, z, curXZ, curY, dead, dw, active, true);
+            }
+            if (dw == null) {
+                return tryApplyBitmask64(x, y, z, curXZ, curY, dead, this.liveMask);
+            }
+            return tryApplyWide(x, y, z, curXZ, curY, dw);
+        }
+    }
+
+    // Fast single-namespace pair: tries nsRule first, falls back to baseRule (matches TerraBlender exactly).
+    private static final class FallbackPairRule implements SurfaceRule {
+        final SurfaceRule primary;
+        final SurfaceRule fallback;
+        final FlatSequenceRule belowPrelimFast;
+
+        FallbackPairRule(SurfaceRule primary, SurfaceRule fallback) {
+            this.primary = primary;
+            this.fallback = fallback;
+            this.belowPrelimFast = (primary instanceof FlatSequenceRule p && p.allAbovePrelim
+                    && fallback instanceof FlatSequenceRule f && f.belowPrelimPureVertGrad)
+                    ? f : null;
+        }
+
+        @Override
+        public BlockState tryApply(int x, int y, int z) {
+            BlockState state = this.primary.tryApply(x, y, z);
+            return state != null ? state : this.fallback.tryApply(x, y, z);
+        }
+    }
+
+    // Fast identity-cached wrapper for TerraBlender NamespacedSurfaceRuleSource$NamespacedRule
+    // when a chunk contains biomes from multiple namespaces (eliminates ImmutableMap + Holder.is lambda
+    // while preserving exact fallback-to-baseRule semantics).
+    private static final class FastNamespacedRule implements SurfaceRule {
+        private static final SurfaceRule NO_NS_RULE = (x, y, z) -> null;
+
+        private final SurfaceContextAccessor ctxAcc;
+        private final SurfaceRule baseRule;
+        private final java.util.Map<String, SurfaceRule> sources;
+        private final java.util.IdentityHashMap<Holder<Biome>, SurfaceRule> biomeNsRules;
+        final FlatSequenceRule belowPrelimFast;
+        private final boolean allNsSkipBelowPrelim;
+        private long lastMinSurfXZ = Long.MIN_VALUE;
+        private int lastMinSurfY = Integer.MIN_VALUE;
+        private Holder<Biome> lastBiome;
+        private SurfaceRule lastNsRule;
+
+        FastNamespacedRule(
+                SurfaceContextAccessor ctxAcc,
+                SurfaceRule baseRule,
+                java.util.Map<String, SurfaceRule> sources,
+                java.util.IdentityHashMap<Holder<Biome>, SurfaceRule> prebuilt,
+                FlatSequenceRule belowPrelimFast,
+                boolean allNsSkipBelowPrelim
+        ) {
+            this.ctxAcc = ctxAcc;
+            this.baseRule = baseRule;
+            this.sources = sources;
+            this.biomeNsRules = prebuilt;
+            this.belowPrelimFast = belowPrelimFast;
+            this.allNsSkipBelowPrelim = allNsSkipBelowPrelim;
+        }
+
+        @Override
+        public BlockState tryApply(int x, int y, int z) {
+            if (this.allNsSkipBelowPrelim) {
+                long curXZ = this.ctxAcc.chunking$getLastUpdateXZ();
+                if (curXZ != this.lastMinSurfXZ) {
+                    this.lastMinSurfXZ = curXZ;
+                    this.lastMinSurfY = this.ctxAcc.chunking$getMinSurfaceLevel();
+                }
+                if (y < this.lastMinSurfY) {
+                    return this.baseRule.tryApply(x, y, z);
+                }
+            }
+            Holder<Biome> biome = this.ctxAcc.chunking$getBiome();
+            if (biome != null) {
+                SurfaceRule nsRule;
+                if (biome == this.lastBiome) {
+                    nsRule = this.lastNsRule;
+                } else {
+                    nsRule = this.biomeNsRules.get(biome);
+                    if (nsRule == null) {
+                        String ns = biome.unwrapKey().map(k -> k.identifier().getNamespace()).orElse(null);
+                        SurfaceRule found = (ns != null) ? this.sources.get(ns) : null;
+                        nsRule = (found != null && found != this.baseRule) ? found : NO_NS_RULE;
+                        this.biomeNsRules.put(biome, nsRule);
+                    }
+                    this.lastBiome = biome;
+                    this.lastNsRule = nsRule;
+                }
+                if (nsRule != NO_NS_RULE) {
+                    BlockState state = (nsRule instanceof FlatSequenceRule fsr)
+                            ? fsr.tryApplyWithBiome(x, y, z, biome)
+                            : nsRule.tryApply(x, y, z);
+                    if (state != null) {
+                        return state;
+                    }
+                }
+            }
+            return (this.baseRule instanceof FlatSequenceRule baseFsr)
+                    ? baseFsr.tryApplyWithBiome(x, y, z, biome)
+                    : this.baseRule.tryApply(x, y, z);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static SurfaceRule unwrapNamespacedRule(
+            SurfaceRule rule,
+            SurfaceContextAccessor ctxAcc,
+            Set<Holder<Biome>> possibleBiomes
+    ) {
+        if (TB_NS_RULE_CLASS == null || TB_NS_BASE_GETTER == null || TB_NS_SOURCES_GETTER == null
+                || !TB_NS_RULE_CLASS.isInstance(rule)) {
+            return rule;
+        }
+        try {
+            SurfaceRule baseRule = (SurfaceRule) TB_NS_BASE_GETTER.invokeExact((Object) rule);
+            java.util.Map<String, SurfaceRule> sources =
+                    (java.util.Map<String, SurfaceRule>) TB_NS_SOURCES_GETTER.invokeExact((Object) rule);
+            if (baseRule == null || sources == null) {
+                return rule;
+            }
+            if (sources.isEmpty()) {
+                return baseRule;
+            }
+            if (possibleBiomes != null && !possibleBiomes.isEmpty()) {
+                java.util.IdentityHashMap<Holder<Biome>, SurfaceRule> map =
+                        new java.util.IdentityHashMap<>(possibleBiomes.size() * 2);
+                SurfaceRule soleNs = null;
+                boolean sawAny = false;
+                boolean allSame = true;
+                boolean allNsOnlyAbovePrelim = true;
+                for (Holder<Biome> b : possibleBiomes) {
+                    if (b == null) {
+                        continue;
+                    }
+                    String ns = b.unwrapKey().map(k -> k.identifier().getNamespace()).orElse(null);
+                    SurfaceRule found = (ns != null) ? sources.get(ns) : null;
+                    SurfaceRule entry = (found != null && found != baseRule) ? found : FastNamespacedRule.NO_NS_RULE;
+                    map.put(b, entry);
+                    if (entry != FastNamespacedRule.NO_NS_RULE
+                            && !(entry instanceof FlatSequenceRule ef && ef.allAbovePrelim)) {
+                        allNsOnlyAbovePrelim = false;
+                    }
+                    if (!sawAny) {
+                        soleNs = entry;
+                        sawAny = true;
+                    } else if (soleNs != entry) {
+                        allSame = false;
+                    }
+                }
+                if (sawAny && allSame) {
+                    return (soleNs == FastNamespacedRule.NO_NS_RULE)
+                            ? baseRule
+                            : new FallbackPairRule(soleNs, baseRule);
+                }
+                FlatSequenceRule sharedBelow = (allNsOnlyAbovePrelim && baseRule instanceof FlatSequenceRule bf && bf.belowPrelimPureVertGrad)
+                        ? bf
+                        : null;
+                return new FastNamespacedRule(ctxAcc, baseRule, sources, map, sharedBelow, allNsOnlyAbovePrelim);
+            }
+            return new FastNamespacedRule(ctxAcc, baseRule, sources, new java.util.IdentityHashMap<>(8), null, false);
+        } catch (Throwable ignored) {
+            return rule;
+        }
     }
 
     // Multi-word XZ dead-rule bitmask sequence used only when rules.length > 64 so vanilla and Terralith
     // (<= 64) keep FlatSequenceRule's single-long fast path.
     public static final class LargeFlatSequenceRule implements SurfaceRule {
-        final SurfaceRule[] rules;
+        private SurfaceRule[] rules;
         final CompiledCond[] conds1;
         final CompiledCond[] conds2;
         final CompiledCond[] conds3;
@@ -949,12 +1629,62 @@ public final class FastSurface extends SurfaceRules {
             this.lastDeadMaskXZ = (resolvedCtx != null) ? (resolvedCtx.chunking$getLastUpdateXZ() - 1L) : Long.MIN_VALUE;
         }
 
+        LargeFlatSequenceRule(
+                CompiledCond[] c1,
+                CompiledCond[] c2,
+                CompiledCond[] c3,
+                CompiledCond[] c4,
+                BlockState[] ds,
+                SurfaceRule[] th,
+                SurfaceContextAccessor ctx
+        ) {
+            this.rules = null;
+            this.conds1 = c1;
+            this.conds2 = c2;
+            this.conds3 = c3;
+            this.conds4 = c4;
+            this.directStates = ds;
+            this.thens = th;
+            this.ctx = ctx;
+            this.deadWords = new long[(th.length + 63) >>> 6];
+            this.lastDeadMaskXZ = (ctx != null) ? (ctx.chunking$getLastUpdateXZ() - 1L) : Long.MIN_VALUE;
+        }
+
+        SurfaceRule[] materializeRules() {
+            SurfaceRule[] existing = this.rules;
+            if (existing != null) {
+                return existing;
+            }
+            int len = this.thens.length;
+            SurfaceRule[] built = new SurfaceRule[len];
+            for (int i = 0; i < len; i++) {
+                CompiledCond c1 = this.conds1[i];
+                CompiledCond c2 = this.conds2[i];
+                CompiledCond c3 = this.conds3[i];
+                CompiledCond c4 = this.conds4[i];
+                SurfaceRule th = this.thens[i];
+                if (c1 == null) {
+                    built[i] = th;
+                } else if (c2 == null) {
+                    built[i] = new FastTestRule(c1.generic, c1, th);
+                } else if (c3 == null) {
+                    built[i] = new FastAnd2Rule(c1, c2, th);
+                } else if (c4 == null) {
+                    built[i] = new FastAnd3Rule(c1, c2, c3, th);
+                } else {
+                    built[i] = new FastAnd4Rule(c1, c2, c3, c4, th);
+                }
+            }
+            this.rules = built;
+            return built;
+        }
+
         public SurfaceRule[] rules() {
-            return this.rules;
+            return materializeRules();
         }
 
         public int ruleCount() {
-            return this.rules.length;
+            return this.thens.length;
         }
 
         @Override
@@ -1390,6 +2120,34 @@ public final class FastSurface extends SurfaceRules {
         return COND_TEST_MH != null;
     }
 
+    private static final MethodHandle BIOME_COND_CTOR = resolveBiomeCondCtor();
+
+    private static MethodHandle resolveBiomeCondCtor() {
+        try {
+            Class<?> srcCls = Class.forName(
+                    "net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource",
+                    false,
+                    SurfaceRules.class.getClassLoader()
+            );
+            Class<?> ctxCls = Class.forName(
+                    "net.minecraft.world.level.levelgen.SurfaceRules$Context",
+                    false,
+                    SurfaceRules.class.getClassLoader()
+            );
+            Class<?> condCls = Class.forName(
+                    "net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource$1BiomeCondition",
+                    false,
+                    SurfaceRules.class.getClassLoader()
+            );
+            Constructor<?> ctor = condCls.getDeclaredConstructor(srcCls, ctxCls);
+            ctor.setAccessible(true);
+            return MethodHandles.lookup().unreflectConstructor(ctor)
+                    .asType(MethodType.methodType(Object.class, Object.class, Object.class));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static Object newTestRule(Object cond, Object followup) {
         if (followup instanceof SurfaceRule rule) {
             CompiledCond compiled = CompiledCond.compile(cond);
@@ -1426,8 +2184,84 @@ public final class FastSurface extends SurfaceRules {
         }
     }
 
+    private static final Class<?> TEST_RULE_SRC_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$TestRuleSource");
+    private static final MethodHandle TEST_RULE_IF_TRUE_GETTER = resolveObjectFieldGetter(TEST_RULE_SRC_CLASS, "ifTrue", ConditionSource.class);
+    private static final MethodHandle TEST_RULE_THEN_RUN_GETTER = resolveObjectFieldGetter(TEST_RULE_SRC_CLASS, "thenRun", RuleSource.class);
+    private static final Class<?> NOT_COND_SRC_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$NotConditionSource");
+    private static final MethodHandle NOT_COND_SRC_TARGET_GETTER = resolveObjectFieldGetter(NOT_COND_SRC_CLASS, "target", ConditionSource.class);
+    private static final Class<?> BLOCK_RULE_SRC_CLASS = resolveClass("net.minecraft.world.level.levelgen.SurfaceRules$BlockRuleSource");
+    private static final MethodHandle BLOCK_RULE_STATE_GETTER = resolveObjectFieldGetter(BLOCK_RULE_SRC_CLASS, "resultState", BlockState.class);
+    private static final MethodHandle BLOCK_RULE_RULE_GETTER = resolveObjectFieldGetter(BLOCK_RULE_SRC_CLASS, "rule", SurfaceRule.class);
+
+    private static MethodHandle resolveObjectFieldGetter(Class<?> owner, String fieldName, Class<?> fieldType) {
+        if (owner == null) {
+            return null;
+        }
+        try {
+            MethodHandles.Lookup lk = MethodHandles.privateLookupIn(owner, MethodHandles.lookup());
+            Field f = owner.getDeclaredField(fieldName);
+            return lk.unreflectGetter(f).asType(MethodType.methodType(fieldType, Object.class));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static Object evalRuleSource(RuleSource source, Object ctxObj) {
+        if (TEST_RULE_SRC_CLASS != null
+                && source.getClass() == TEST_RULE_SRC_CLASS
+                && TEST_RULE_IF_TRUE_GETTER != null
+                && TEST_RULE_THEN_RUN_GETTER != null
+                && (canBuildTestRule() || canCompileCondition())) {
+            try {
+                ConditionSource ifTrue = (ConditionSource) TEST_RULE_IF_TRUE_GETTER.invokeExact((Object) source);
+                Object cond = evalConditionSource(ifTrue, ctxObj);
+                if (isAlwaysFalse(cond)) {
+                    return NEVER_MATCH_RULE;
+                }
+                RuleSource thenRun = (RuleSource) TEST_RULE_THEN_RUN_GETTER.invokeExact((Object) source);
+                Object followup = evalRuleSource(thenRun, ctxObj);
+                if (followup == null || isNeverMatch(followup)) {
+                    return NEVER_MATCH_RULE;
+                }
+                if (isAlwaysTrue(cond)) {
+                    return followup;
+                }
+                return newTestRule(cond, followup);
+            } catch (Throwable ignored) {
+            }
+        }
         return source.apply((Context) ctxObj);
+    }
+
+    private static final class PossibleBiomesCache {
+        Set<Holder<Biome>> lastSet;
+        int lastSize;
+        @SuppressWarnings("unchecked")
+        Holder<Biome>[] arr = (Holder<Biome>[]) new Holder<?>[0];
+    }
+
+    private static final ThreadLocal<PossibleBiomesCache> POSSIBLE_BIOMES_TL =
+            ThreadLocal.withInitial(PossibleBiomesCache::new);
+
+    @SuppressWarnings("unchecked")
+    private static Holder<Biome>[] possibleBiomesArray(Set<Holder<Biome>> possible) {
+        int sz = possible.size();
+        boolean cacheable = sz > 4 && possible.getClass() != java.util.HashSet.class;
+        PossibleBiomesCache cache = cacheable ? POSSIBLE_BIOMES_TL.get() : null;
+        if (cache != null && cache.lastSet == possible && cache.lastSize == sz) {
+            return cache.arr;
+        }
+        Holder<Biome>[] arr = (Holder<Biome>[]) new Holder<?>[sz];
+        int i = 0;
+        for (Holder<Biome> b : possible) {
+            arr[i++] = b;
+        }
+        if (cache != null) {
+            cache.lastSet = possible;
+            cache.lastSize = sz;
+            cache.arr = arr;
+        }
+        return arr;
     }
 
     @SuppressWarnings("unchecked")
@@ -1445,8 +2279,9 @@ public final class FastSurface extends SurfaceRules {
                             HolderSet<Biome> biomes = (HolderSet<Biome>) LITHO_BIOME_GETTER.invokeExact((Object) source);
                             boolean anyMatch = false;
                             boolean allMatch = true;
-                            for (Holder<Biome> b : possible) {
-                                if (biomes.contains(b)) {
+                            Holder<Biome>[] arr = possibleBiomesArray(possible);
+                            for (int i = 0; i < arr.length; i++) {
+                                if (biomes.contains(arr[i])) {
                                     anyMatch = true;
                                 } else {
                                     allMatch = false;
@@ -1535,6 +2370,43 @@ public final class FastSurface extends SurfaceRules {
                 }
             }
         }
+        Object af = alwaysFalseCondition;
+        Object at = alwaysTrueCondition;
+        if (af != null && at != null
+                && BIOME_COND_SRC_CLASS != null
+                && source.getClass() == BIOME_COND_SRC_CLASS
+                && BIOME_SRC_BIOMES_GETTER != null
+                && BIOME_COND_CTOR != null) {
+            try {
+                if (ctxObj instanceof SurfaceContextAccessor ctxAcc) {
+                    Set<Holder<Biome>> possible = ctxAcc.chunking$getPossibleBiomes();
+                    if (possible != null) {
+                        HolderSet<Biome> biomes = (HolderSet<Biome>) BIOME_SRC_BIOMES_GETTER.invokeExact((Object) source);
+                        boolean anyMatch = false;
+                        boolean allMatch = true;
+                        Holder<Biome>[] arr = possibleBiomesArray(possible);
+                        for (int i = 0; i < arr.length; i++) {
+                            if (biomes.contains(arr[i])) {
+                                anyMatch = true;
+                            } else {
+                                allMatch = false;
+                            }
+                            if (anyMatch && !allMatch) {
+                                break;
+                            }
+                        }
+                        if (!anyMatch) {
+                            return af;
+                        }
+                        if (allMatch) {
+                            return at;
+                        }
+                    }
+                }
+                return BIOME_COND_CTOR.invokeExact((Object) source, ctxObj);
+            } catch (Throwable ignored) {
+            }
+        }
         return ((Function<Object, ?>) (Object) source).apply(ctxObj);
     }
 
@@ -1601,12 +2473,12 @@ public final class FastSurface extends SurfaceRules {
                 }
                 continue;
             }
-            SurfaceRule child = (SurfaceRule) (Object) src.apply(ctx);
+            SurfaceRule child = (SurfaceRule) evalRuleSource(src, ctx);
             if (child == null || child == NEVER_MATCH_RULE) {
                 continue;
             }
             if (child instanceof FlatSequenceRule fseq) {
-                SurfaceRule[] sub = fseq.rules;
+                SurfaceRule[] sub = fseq.materializeRules();
                 for (int j = 0; j < sub.length; j++) {
                     SurfaceRule sr = sub[j];
                     if (sr == null || sr == NEVER_MATCH_RULE) {
@@ -1618,7 +2490,7 @@ public final class FastSurface extends SurfaceRules {
                     }
                 }
             } else if (child instanceof LargeFlatSequenceRule lfseq) {
-                SurfaceRule[] sub = lfseq.rules;
+                SurfaceRule[] sub = lfseq.materializeRules();
                 for (int j = 0; j < sub.length; j++) {
                     SurfaceRule sr = sub[j];
                     if (sr == null || sr == NEVER_MATCH_RULE) {
@@ -1658,7 +2530,7 @@ public final class FastSurface extends SurfaceRules {
             return NEVER_MATCH_RULE;
         }
         if (n == 1) {
-            SurfaceRule single = (SurfaceRule) (Object) sources.get(0).apply(ctx);
+            SurfaceRule single = (SurfaceRule) evalRuleSource(sources.get(0), ctx);
             return single == null ? NEVER_MATCH_RULE : single;
         }
         int[] depthBox = FLATTEN_DEPTH.get();
@@ -1680,13 +2552,874 @@ public final class FastSurface extends SurfaceRules {
             SurfaceContextAccessor ctxAcc =
                     (ctxObj instanceof SurfaceContextAccessor acc) ? acc : null;
             SurfaceRule[] arr = flat.toArray(new SurfaceRule[sz]);
-            return sz <= 64 ? new FlatSequenceRule(arr, ctxAcc) : new LargeFlatSequenceRule(arr, ctxAcc);
+            return new FlatSequenceRule(arr, ctxAcc);
         } finally {
             if (useScratch) {
                 flat.clear();
             }
             depthBox[0]--;
         }
+    }
+
+    // Pre-compiled SequenceRuleSource AST + per-biome-set pruned rule plan cache.
+    // Eliminates per-chunk MethodHandle reads, ConditionSource tree walks, and intermediate
+    // FastTestRule/FastAnd2..4Rule/ArrayList allocations while preserving exact vanilla semantics.
+    private static final int SPEC_GENERIC = 0;
+    private static final int SPEC_BIOME = 1;
+    private static final int SPEC_NOT = 2;
+    private static final int SPEC_LITHO_ALL_OF = 3;
+    private static final int SPEC_LITHO_ANY_OF = 4;
+
+    private static final class ConditionSpec {
+        final int kind;
+        final ConditionSource raw;
+        final HolderSet<Biome> biomes;
+        final ConditionSpec inner;
+        final ConditionSpec[] children;
+
+        private ConditionSpec(
+                int kind,
+                ConditionSource raw,
+                HolderSet<Biome> biomes,
+                ConditionSpec inner,
+                ConditionSpec[] children
+        ) {
+            this.kind = kind;
+            this.raw = raw;
+            this.biomes = biomes;
+            this.inner = inner;
+            this.children = children;
+        }
+
+        @SuppressWarnings("unchecked")
+        static ConditionSpec compile(ConditionSource src) {
+            if (src == null) {
+                return null;
+            }
+            Class<?> cls = src.getClass();
+            if (BIOME_COND_SRC_CLASS != null && cls == BIOME_COND_SRC_CLASS && BIOME_SRC_BIOMES_GETTER != null) {
+                try {
+                    HolderSet<Biome> set = (HolderSet<Biome>) BIOME_SRC_BIOMES_GETTER.invokeExact((Object) src);
+                    if (set != null) {
+                        return new ConditionSpec(SPEC_BIOME, src, set, null, null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (LITHO_BIOME_SRC_CLASS != null && cls == LITHO_BIOME_SRC_CLASS && LITHO_BIOME_GETTER != null) {
+                try {
+                    HolderSet<Biome> set = (HolderSet<Biome>) LITHO_BIOME_GETTER.invokeExact((Object) src);
+                    if (set != null) {
+                        return new ConditionSpec(SPEC_BIOME, src, set, null, null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (NOT_COND_SRC_CLASS != null && cls == NOT_COND_SRC_CLASS && NOT_COND_SRC_TARGET_GETTER != null) {
+                try {
+                    ConditionSource target = (ConditionSource) NOT_COND_SRC_TARGET_GETTER.invokeExact((Object) src);
+                    if (target != null) {
+                        return new ConditionSpec(SPEC_NOT, src, null, compile(target), null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (LITHO_ALL_OF_SRC_CLASS != null && cls == LITHO_ALL_OF_SRC_CLASS && LITHO_ALL_OF_GETTER != null) {
+                try {
+                    List<ConditionSource> list = (List<ConditionSource>) LITHO_ALL_OF_GETTER.invokeExact((Object) src);
+                    if (list != null) {
+                        ConditionSpec[] ch = new ConditionSpec[list.size()];
+                        for (int i = 0; i < ch.length; i++) {
+                            ch[i] = compile(list.get(i));
+                        }
+                        return new ConditionSpec(SPEC_LITHO_ALL_OF, src, null, null, ch);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (LITHO_ANY_OF_SRC_CLASS != null && cls == LITHO_ANY_OF_SRC_CLASS && LITHO_ANY_OF_GETTER != null) {
+                try {
+                    List<ConditionSource> list = (List<ConditionSource>) LITHO_ANY_OF_GETTER.invokeExact((Object) src);
+                    if (list != null) {
+                        ConditionSpec[] ch = new ConditionSpec[list.size()];
+                        for (int i = 0; i < ch.length; i++) {
+                            ch[i] = compile(list.get(i));
+                        }
+                        return new ConditionSpec(SPEC_LITHO_ANY_OF, src, null, null, ch);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return new ConditionSpec(SPEC_GENERIC, src, null, null, null);
+        }
+
+        // Returns PRUNED_TRUE, PRUNED_FALSE, or a PrunedCond to instantiate per chunk.
+        Object prune(Holder<Biome>[] possible) {
+            return switch (this.kind) {
+                case SPEC_BIOME -> {
+                    if (possible == null) {
+                        yield new PrunedCond(this.raw, null, null, 0);
+                    }
+                    if (possible.length == 0) {
+                        yield PRUNED_FALSE;
+                    }
+                    boolean anyMatch = false;
+                    boolean allMatch = true;
+                    for (int i = 0; i < possible.length; i++) {
+                        if (this.biomes.contains(possible[i])) {
+                            anyMatch = true;
+                        } else {
+                            allMatch = false;
+                        }
+                        if (anyMatch && !allMatch) {
+                            break;
+                        }
+                    }
+                    if (!anyMatch) {
+                        yield PRUNED_FALSE;
+                    }
+                    if (allMatch) {
+                        yield PRUNED_TRUE;
+                    }
+                    yield new PrunedCond(this.raw, null, null, 0);
+                }
+                case SPEC_NOT -> {
+                    Object innerPruned = this.inner.prune(possible);
+                    if (innerPruned == PRUNED_FALSE) {
+                        yield PRUNED_TRUE;
+                    }
+                    if (innerPruned == PRUNED_TRUE) {
+                        yield PRUNED_FALSE;
+                    }
+                    yield new PrunedCond(this.raw, (PrunedCond) innerPruned, null, 1);
+                }
+                case SPEC_LITHO_ALL_OF -> {
+                    ConditionSpec[] ch = this.children;
+                    PrunedCond first = null;
+                    ArrayList<PrunedCond> kept = null;
+                    boolean changed = false;
+                    for (int i = 0; i < ch.length; i++) {
+                        Object p = ch[i].prune(possible);
+                        if (p == PRUNED_FALSE) {
+                            yield PRUNED_FALSE;
+                        }
+                        if (p == PRUNED_TRUE) {
+                            changed = true;
+                            continue;
+                        }
+                        PrunedCond pc = (PrunedCond) p;
+                        if (first == null) {
+                            first = pc;
+                        } else {
+                            if (kept == null) {
+                                kept = new ArrayList<>(ch.length - i + 1);
+                                kept.add(first);
+                            }
+                            kept.add(pc);
+                        }
+                    }
+                    if (first == null) {
+                        yield PRUNED_TRUE;
+                    }
+                    if (kept == null) {
+                        yield first;
+                    }
+                    if (!changed || LITHO_ALL_OF_COND_CTOR == null) {
+                        yield new PrunedCond(this.raw, null, null, 0);
+                    }
+                    yield new PrunedCond(this.raw, null, kept.toArray(PrunedCond[]::new), 2);
+                }
+                case SPEC_LITHO_ANY_OF -> {
+                    ConditionSpec[] ch = this.children;
+                    PrunedCond first = null;
+                    ArrayList<PrunedCond> kept = null;
+                    boolean changed = false;
+                    for (int i = 0; i < ch.length; i++) {
+                        Object p = ch[i].prune(possible);
+                        if (p == PRUNED_TRUE) {
+                            yield PRUNED_TRUE;
+                        }
+                        if (p == PRUNED_FALSE) {
+                            changed = true;
+                            continue;
+                        }
+                        PrunedCond pc = (PrunedCond) p;
+                        if (first == null) {
+                            first = pc;
+                        } else {
+                            if (kept == null) {
+                                kept = new ArrayList<>(ch.length - i + 1);
+                                kept.add(first);
+                            }
+                            kept.add(pc);
+                        }
+                    }
+                    if (first == null) {
+                        yield PRUNED_FALSE;
+                    }
+                    if (kept == null) {
+                        yield first;
+                    }
+                    if (!changed || LITHO_ANY_OF_COND_CTOR == null) {
+                        yield new PrunedCond(this.raw, null, null, 0);
+                    }
+                    yield new PrunedCond(this.raw, null, kept.toArray(PrunedCond[]::new), 3);
+                }
+                default -> new PrunedCond(this.raw, null, null, 0);
+            };
+        }
+    }
+
+    private static final Object PRUNED_TRUE = new Object();
+    private static final Object PRUNED_FALSE = new Object();
+
+    private static final class PrunedCond {
+        final ConditionSource raw;
+        final PrunedCond inner;
+        final PrunedCond[] list;
+        final int mode; // 0 = raw.apply(ctx), 1 = not(inner), 2 = lithoAllOf(list), 3 = lithoAnyOf(list)
+
+        PrunedCond(ConditionSource raw, PrunedCond inner, PrunedCond[] list, int mode) {
+            this.raw = raw;
+            this.inner = inner;
+            this.list = list;
+            this.mode = mode;
+        }
+
+        @SuppressWarnings("unchecked")
+        Object instantiate(Context ctx) {
+            return switch (this.mode) {
+                case 1 -> {
+                    if (canBuildNotCondition()) {
+                        Object innerCond = this.inner.instantiate(ctx);
+                        Object folded = foldNotCondition(innerCond);
+                        yield folded != null ? folded : newNotCondition(innerCond);
+                    }
+                    yield ((Function<Object, ?>) (Object) this.raw).apply(ctx);
+                }
+                case 2 -> {
+                    try {
+                        ArrayList<Object> built = new ArrayList<>(this.list.length);
+                        for (int i = 0; i < this.list.length; i++) {
+                            built.add(this.list[i].instantiate(ctx));
+                        }
+                        yield LITHO_ALL_OF_COND_CTOR.invokeExact((List<?>) built);
+                    } catch (Throwable ignored) {
+                        yield ((Function<Object, ?>) (Object) this.raw).apply(ctx);
+                    }
+                }
+                case 3 -> {
+                    try {
+                        ArrayList<Object> built = new ArrayList<>(this.list.length);
+                        for (int i = 0; i < this.list.length; i++) {
+                            built.add(this.list[i].instantiate(ctx));
+                        }
+                        yield LITHO_ANY_OF_COND_CTOR.invokeExact((List<?>) built);
+                    } catch (Throwable ignored) {
+                        yield ((Function<Object, ?>) (Object) this.raw).apply(ctx);
+                    }
+                }
+                default -> ((Function<Object, ?>) (Object) this.raw).apply(ctx);
+            };
+        }
+    }
+
+    private static final class BlueprintNode {
+        final ConditionSpec[] conds; // length 0..4
+        final BlockState directState;
+        final SurfaceRule directStateRule;
+        final RuleSource fallbackRule;
+        final SequenceBlueprint subSequence;
+
+        BlueprintNode(
+                ConditionSpec[] conds,
+                BlockState directState,
+                SurfaceRule directStateRule,
+                RuleSource fallbackRule,
+                SequenceBlueprint subSequence
+        ) {
+            this.conds = conds;
+            this.directState = directState;
+            this.directStateRule = directStateRule;
+            this.fallbackRule = fallbackRule;
+            this.subSequence = subSequence;
+        }
+    }
+
+    private static final class PrunedEntry {
+        final PrunedCond c1;
+        final PrunedCond c2;
+        final PrunedCond c3;
+        final PrunedCond c4;
+        final PrunedCond[] extraConds;
+        final BlockState directState;
+        final SurfaceRule stateRule;
+        final RuleSource fallbackRule;
+
+        PrunedEntry(
+                PrunedCond c1,
+                PrunedCond c2,
+                PrunedCond c3,
+                PrunedCond c4,
+                BlockState directState,
+                SurfaceRule stateRule,
+                RuleSource fallbackRule
+        ) {
+            this(c1, c2, c3, c4, null, directState, stateRule, fallbackRule);
+        }
+
+        PrunedEntry(
+                PrunedCond c1,
+                PrunedCond c2,
+                PrunedCond c3,
+                PrunedCond c4,
+                PrunedCond[] extraConds,
+                BlockState directState,
+                SurfaceRule stateRule,
+                RuleSource fallbackRule
+        ) {
+            this.c1 = c1;
+            this.c2 = c2;
+            this.c3 = c3;
+            this.c4 = c4;
+            this.extraConds = extraConds;
+            this.directState = directState;
+            this.stateRule = stateRule;
+            this.fallbackRule = fallbackRule;
+        }
+    }
+
+    private static final class PrunedPlan {
+        final PrunedEntry[] entries;
+
+        PrunedPlan(PrunedEntry[] entries) {
+            this.entries = entries;
+        }
+
+        SurfaceRule instantiate(Context ctx, SurfaceContextAccessor ctxAcc) {
+            PrunedEntry[] es = this.entries;
+            int len = es.length;
+            if (len == 0) {
+                return NEVER_MATCH_RULE;
+            }
+            if (len == 1) {
+                PrunedEntry e0 = es[0];
+                if (e0.c1 == null) {
+                    return e0.stateRule != null ? e0.stateRule : e0.fallbackRule.apply(ctx);
+                }
+            }
+            CompiledCond[] c1s = new CompiledCond[len];
+            CompiledCond[] c2s = new CompiledCond[len];
+            CompiledCond[] c3s = new CompiledCond[len];
+            CompiledCond[] c4s = new CompiledCond[len];
+            BlockState[] ds = new BlockState[len];
+            SurfaceRule[] th = new SurfaceRule[len];
+            SurfaceContextAccessor resolvedCtx = ctxAcc;
+            for (int i = 0; i < len; i++) {
+                PrunedEntry e = es[i];
+                if (e.c1 != null) {
+                    CompiledCond cc1 = CompiledCond.compile(e.c1.instantiate(ctx));
+                    c1s[i] = cc1;
+                    if (resolvedCtx == null && cc1 != null && cc1.ctx != null) resolvedCtx = cc1.ctx;
+                }
+                if (e.c2 != null) {
+                    CompiledCond cc2 = CompiledCond.compile(e.c2.instantiate(ctx));
+                    c2s[i] = cc2;
+                    if (resolvedCtx == null && cc2 != null && cc2.ctx != null) resolvedCtx = cc2.ctx;
+                }
+                if (e.c3 != null) {
+                    CompiledCond cc3 = CompiledCond.compile(e.c3.instantiate(ctx));
+                    c3s[i] = cc3;
+                    if (resolvedCtx == null && cc3 != null && cc3.ctx != null) resolvedCtx = cc3.ctx;
+                }
+                if (e.c4 != null) {
+                    CompiledCond cc4 = CompiledCond.compile(e.c4.instantiate(ctx));
+                    c4s[i] = cc4;
+                    if (resolvedCtx == null && cc4 != null && cc4.ctx != null) resolvedCtx = cc4.ctx;
+                }
+                if (e.extraConds != null) {
+                    SurfaceRule sr = e.directState != null ? e.stateRule : e.fallbackRule.apply(ctx);
+                    if (sr == null) {
+                        sr = NEVER_MATCH_RULE;
+                    }
+                    PrunedCond[] extras = e.extraConds;
+                    for (int j = extras.length - 1; j >= 0; j--) {
+                        sr = (SurfaceRule) newTestRule(extras[j].instantiate(ctx), sr);
+                    }
+                    ds[i] = null;
+                    th[i] = sr;
+                } else if (e.directState != null) {
+                    ds[i] = e.directState;
+                    th[i] = e.stateRule;
+                } else {
+                    SurfaceRule sr = e.fallbackRule.apply(ctx);
+                    ds[i] = extractStateRule(sr);
+                    th[i] = sr != null ? sr : NEVER_MATCH_RULE;
+                }
+            }
+            return new FlatSequenceRule(c1s, c2s, c3s, c4s, ds, th, resolvedCtx);
+        }
+    }
+
+    private static final class BiomeSetKey {
+        Holder<Biome>[] biomes;
+        int len;
+        int hash;
+
+        BiomeSetKey(Holder<Biome>[] biomes, int len, int hash) {
+            this.biomes = biomes;
+            this.len = len;
+            this.hash = hash;
+        }
+
+        void setProbe(Holder<Biome>[] buf, int len, int hash) {
+            this.biomes = buf;
+            this.len = len;
+            this.hash = hash;
+        }
+
+        BiomeSetKey copyImmutable() {
+            Holder<Biome>[] copy = Arrays.copyOf(this.biomes, this.len);
+            return new BiomeSetKey(copy, this.len, this.hash);
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof BiomeSetKey other)) return false;
+            if (this.hash != other.hash || this.len != other.len) return false;
+            Holder<Biome>[] a = this.biomes;
+            Holder<Biome>[] b = other.biomes;
+            int n = this.len;
+            for (int i = 0; i < n; i++) {
+                Holder<Biome> x = a[i];
+                boolean found = false;
+                for (int j = 0; j < n; j++) {
+                    if (x == b[j]) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        }
+    }
+
+    private static final ThreadLocal<BiomeSetKey> BIOME_PROBE_TL =
+            ThreadLocal.withInitial(() -> new BiomeSetKey(null, 0, 0));
+
+    @SuppressWarnings("unchecked")
+    private static final Holder<Biome>[] EMPTY_BIOMES = (Holder<Biome>[]) new Holder<?>[0];
+
+    public static final class SequenceBlueprint {
+        final List<RuleSource> rawSources;
+        final BlueprintNode[] nodes;
+        final ConcurrentHashMap<Holder<Biome>, PrunedPlan> singleBiomeCache = new ConcurrentHashMap<>(32);
+        final ConcurrentHashMap<BiomeSetKey, PrunedPlan> multiBiomeCache = new ConcurrentHashMap<>(64);
+        private volatile PrunedPlan emptyBiomePlan;
+        private volatile PrunedPlan unprunedPlan;
+
+        SequenceBlueprint(List<RuleSource> rawSources, BlueprintNode[] nodes) {
+            this.rawSources = rawSources;
+            this.nodes = nodes;
+        }
+
+        PrunedPlan getOrBuildEmptyBiomePlan() {
+            PrunedPlan p = this.emptyBiomePlan;
+            if (p != null) {
+                return p;
+            }
+            p = buildPlan(EMPTY_BIOMES);
+            this.emptyBiomePlan = p;
+            return p;
+        }
+
+        PrunedPlan getOrBuildUnprunedPlan() {
+            PrunedPlan p = this.unprunedPlan;
+            if (p != null) {
+                return p;
+            }
+            p = buildPlan(null);
+            this.unprunedPlan = p;
+            return p;
+        }
+
+        private boolean pruneInto(Holder<Biome>[] possible, PrunedCond[] prefix, int prefixLen, ArrayList<PrunedEntry> out) {
+            BlueprintNode[] ns = this.nodes;
+            for (int i = 0; i < ns.length; i++) {
+                BlueprintNode node = ns[i];
+                PrunedCond[] kept = null;
+                PrunedCond[] extraConds = null;
+                int extraCount = 0;
+                int keptCount = prefixLen;
+                boolean dead = false;
+                ConditionSpec[] cs = node.conds;
+                for (int c = 0; c < cs.length; c++) {
+                    Object p = cs[c].prune(possible);
+                    if (p == PRUNED_FALSE) {
+                        dead = true;
+                        break;
+                    }
+                    if (p == PRUNED_TRUE) {
+                        continue;
+                    }
+                    if (kept == null) {
+                        kept = new PrunedCond[4];
+                        if (prefixLen > 0) {
+                            System.arraycopy(prefix, 0, kept, 0, prefixLen);
+                        }
+                    }
+                    if (keptCount < 4) {
+                        kept[keptCount++] = (PrunedCond) p;
+                    } else {
+                        if (extraConds == null) {
+                            extraConds = new PrunedCond[Math.max(2, cs.length - c)];
+                        } else if (extraCount == extraConds.length) {
+                            extraConds = Arrays.copyOf(extraConds, extraConds.length << 1);
+                        }
+                        extraConds[extraCount++] = (PrunedCond) p;
+                    }
+                }
+                if (dead) {
+                    continue;
+                }
+                if (extraConds != null) {
+                    PrunedCond[] trimmedExtras = (extraCount == extraConds.length)
+                            ? extraConds : Arrays.copyOf(extraConds, extraCount);
+                    RuleSource base = node.subSequence != null
+                            ? new SequenceRuleSourceProxy(node.subSequence)
+                            : node.fallbackRule;
+                    out.add(new PrunedEntry(kept[0], kept[1], kept[2], kept[3], trimmedExtras,
+                            node.directState, node.directStateRule, base));
+                    continue;
+                }
+                PrunedCond[] eff = kept != null ? kept : prefix;
+                if (node.subSequence != null) {
+                    if (node.subSequence.pruneInto(possible, eff, keptCount, out)) {
+                        return true;
+                    }
+                    continue;
+                }
+                PrunedCond c1 = keptCount > 0 ? eff[0] : null;
+                PrunedCond c2 = keptCount > 1 ? eff[1] : null;
+                PrunedCond c3 = keptCount > 2 ? eff[2] : null;
+                PrunedCond c4 = keptCount > 3 ? eff[3] : null;
+                out.add(new PrunedEntry(c1, c2, c3, c4, node.directState, node.directStateRule, node.fallbackRule));
+                if (keptCount == 0 && node.directState != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        PrunedPlan getOrBuildPlan(Holder<Biome>[] possible) {
+            if (possible.length == 1) {
+                Holder<Biome> sole = possible[0];
+                PrunedPlan cached = this.singleBiomeCache.get(sole);
+                if (cached != null) {
+                    return cached;
+                }
+                PrunedPlan built = buildPlan(possible);
+                if (this.singleBiomeCache.size() < 512) {
+                    this.singleBiomeCache.put(sole, built);
+                }
+                return built;
+            }
+            int hash = 0;
+            for (int i = 0; i < possible.length; i++) {
+                hash += Integer.rotateLeft(System.identityHashCode(possible[i]), 3) ^ 0x9E3779B9;
+            }
+            BiomeSetKey probe = BIOME_PROBE_TL.get();
+            probe.setProbe(possible, possible.length, hash);
+            PrunedPlan cached = this.multiBiomeCache.get(probe);
+            if (cached != null) {
+                return cached;
+            }
+            PrunedPlan built = buildPlan(possible);
+            if (this.multiBiomeCache.size() > 8192) {
+                int removeTarget = this.multiBiomeCache.size() >>> 1;
+                var it = this.multiBiomeCache.keySet().iterator();
+                while (it.hasNext() && removeTarget-- > 0) {
+                    it.next();
+                    it.remove();
+                }
+            }
+            this.multiBiomeCache.put(probe.copyImmutable(), built);
+            return built;
+        }
+
+        private PrunedPlan buildPlan(Holder<Biome>[] possible) {
+            ArrayList<PrunedEntry> out = new ArrayList<>(Math.max(8, this.nodes.length));
+            pruneInto(possible, EMPTY_PRUNED_CONDS, 0, out);
+            return new PrunedPlan(out.toArray(PrunedEntry[]::new));
+        }
+    }
+
+    private static final PrunedCond[] EMPTY_PRUNED_CONDS = new PrunedCond[0];
+
+    private static final class SequenceRuleSourceProxy implements RuleSource {
+        final SequenceBlueprint bp;
+
+        SequenceRuleSourceProxy(SequenceBlueprint bp) {
+            this.bp = bp;
+        }
+
+        @Override
+        public com.mojang.serialization.MapCodec<? extends RuleSource> codec() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public SurfaceRule apply(Context ctx) {
+            return (SurfaceRule) applySequenceBlueprint(this.bp, ctx);
+        }
+    }
+
+    private static final ConditionSpec[] EMPTY_COND_SPECS = new ConditionSpec[0];
+
+    private static boolean collectBlueprintNodes(List<RuleSource> sources, ArrayList<BlueprintNode> out) {
+        int n = sources.size();
+        for (int i = 0; i < n; i++) {
+            RuleSource src = sources.get(i);
+            if (src == null) {
+                continue;
+            }
+            if (src instanceof SequenceSourceAccess subSeq) {
+                if (collectBlueprintNodes(subSeq.chunking$sequence(), out)) {
+                    return true;
+                }
+                continue;
+            }
+            if (BLOCK_RULE_SRC_CLASS != null && src.getClass() == BLOCK_RULE_SRC_CLASS
+                    && BLOCK_RULE_STATE_GETTER != null && BLOCK_RULE_RULE_GETTER != null) {
+                try {
+                    BlockState bs = (BlockState) BLOCK_RULE_STATE_GETTER.invokeExact((Object) src);
+                    SurfaceRule sr = (SurfaceRule) BLOCK_RULE_RULE_GETTER.invokeExact((Object) src);
+                    if (bs != null && sr != null) {
+                        out.add(new BlueprintNode(EMPTY_COND_SPECS, bs, sr, src, null));
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (TEST_RULE_SRC_CLASS != null && src.getClass() == TEST_RULE_SRC_CLASS
+                    && TEST_RULE_IF_TRUE_GETTER != null && TEST_RULE_THEN_RUN_GETTER != null) {
+                try {
+                    ConditionSpec[] conds = new ConditionSpec[4];
+                    int count = 0;
+                    RuleSource cur = src;
+                    while (cur != null && cur.getClass() == TEST_RULE_SRC_CLASS) {
+                        ConditionSource ifTrue = (ConditionSource) TEST_RULE_IF_TRUE_GETTER.invokeExact((Object) cur);
+                        if (count == conds.length) {
+                            conds = Arrays.copyOf(conds, conds.length << 1);
+                        }
+                        conds[count++] = ConditionSpec.compile(ifTrue);
+                        cur = (RuleSource) TEST_RULE_THEN_RUN_GETTER.invokeExact((Object) cur);
+                    }
+                    ConditionSpec[] trimmed = Arrays.copyOf(conds, count);
+                    if (cur instanceof SequenceSourceAccess subSeq) {
+                        SequenceBlueprint subBp = compileSequenceBlueprint(subSeq.chunking$sequence());
+                        out.add(new BlueprintNode(trimmed, null, null, null, subBp));
+                        continue;
+                    }
+                    if (BLOCK_RULE_SRC_CLASS != null && cur != null && cur.getClass() == BLOCK_RULE_SRC_CLASS
+                            && BLOCK_RULE_STATE_GETTER != null && BLOCK_RULE_RULE_GETTER != null) {
+                        BlockState bs = (BlockState) BLOCK_RULE_STATE_GETTER.invokeExact((Object) cur);
+                        SurfaceRule sr = (SurfaceRule) BLOCK_RULE_RULE_GETTER.invokeExact((Object) cur);
+                        if (bs != null && sr != null) {
+                            out.add(new BlueprintNode(trimmed, bs, sr, cur, null));
+                            continue;
+                        }
+                    }
+                    out.add(new BlueprintNode(trimmed, null, null, cur, null));
+                    continue;
+                } catch (Throwable ignored) {
+                }
+            }
+            out.add(new BlueprintNode(EMPTY_COND_SPECS, null, null, src, null));
+        }
+        return false;
+    }
+
+    public static SequenceBlueprint compileSequenceBlueprint(List<RuleSource> sources) {
+        if (sources == null || sources.isEmpty()) {
+            return new SequenceBlueprint(List.of(), new BlueprintNode[0]);
+        }
+        ArrayList<BlueprintNode> nodes = new ArrayList<>(sources.size());
+        collectBlueprintNodes(sources, nodes);
+        return new SequenceBlueprint(sources, nodes.toArray(BlueprintNode[]::new));
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger SESSION_GEN =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    public static void clearSessionCaches() {
+        SESSION_GEN.incrementAndGet();
+        TOP_MATERIAL_CACHE_TL.remove();
+    }
+
+    private static final class TopMaterialCache {
+        int gen;
+        WeakReference<ChunkAccess> chunkRef;
+        WeakReference<SurfaceSystem> systemRef;
+        WeakReference<RuleSource> ruleSourceRef;
+        WeakReference<NoiseChunk> noiseChunkRef;
+        WeakReference<WorldGenerationContext> genCtxRef;
+        @SuppressWarnings("unchecked")
+        final Holder<Biome>[] biomes = (Holder<Biome>[]) new Holder<?>[4];
+        final Context[] ctxs = new Context[4];
+        final SurfaceRule[] rules = new SurfaceRule[4];
+        int count;
+        int nextEvict;
+
+        void resetFor(
+                int curGen,
+                ChunkAccess chunk,
+                SurfaceSystem system,
+                RuleSource ruleSource,
+                NoiseChunk noiseChunk,
+                WorldGenerationContext genCtx
+        ) {
+            this.gen = curGen;
+            this.chunkRef = new WeakReference<>(chunk);
+            this.systemRef = new WeakReference<>(system);
+            this.ruleSourceRef = new WeakReference<>(ruleSource);
+            this.noiseChunkRef = new WeakReference<>(noiseChunk);
+            this.genCtxRef = new WeakReference<>(genCtx);
+            for (int i = 0; i < this.count; i++) {
+                this.biomes[i] = null;
+                this.ctxs[i] = null;
+                this.rules[i] = null;
+            }
+            this.count = 0;
+            this.nextEvict = 0;
+        }
+    }
+
+    private static final ThreadLocal<TopMaterialCache> TOP_MATERIAL_CACHE_TL =
+            ThreadLocal.withInitial(TopMaterialCache::new);
+
+    public static void clearTopMaterialCache() {
+        TopMaterialCache cache = TOP_MATERIAL_CACHE_TL.get();
+        cache.chunkRef = null;
+        cache.systemRef = null;
+        cache.ruleSourceRef = null;
+        cache.noiseChunkRef = null;
+        cache.genCtxRef = null;
+        for (int i = 0; i < cache.count; i++) {
+            cache.biomes[i] = null;
+            cache.ctxs[i] = null;
+            cache.rules[i] = null;
+        }
+        cache.count = 0;
+        cache.nextEvict = 0;
+    }
+
+    // Caches per-chunk single-biome SurfaceRules.Context + pruned rule so WorldCarver.carveBlock
+    // does not re-compile 1,000+ modded surface rules for every carved surface block.
+    public static Optional<BlockState> topMaterialFast(
+            SurfaceSystem system,
+            RuleSource ruleSource,
+            CarvingContext carvingCtx,
+            Function<BlockPos, Holder<Biome>> biomeGetter,
+            ChunkAccess chunk,
+            NoiseChunk noiseChunk,
+            BlockPos pos,
+            boolean hasFluid
+    ) {
+        if (CTX_CTOR == null) {
+            return null;
+        }
+        Holder<Biome> singleBiome = biomeGetter.apply(pos);
+        if (singleBiome == null) {
+            return null;
+        }
+        int curGen = SESSION_GEN.get();
+        TopMaterialCache cache = TOP_MATERIAL_CACHE_TL.get();
+        ChunkAccess cachedChunk = cache.chunkRef != null ? cache.chunkRef.get() : null;
+        if (cache.gen != curGen
+                || cachedChunk != chunk
+                || (cache.systemRef == null || cache.systemRef.get() != system)
+                || (cache.ruleSourceRef == null || cache.ruleSourceRef.get() != ruleSource)
+                || (cache.noiseChunkRef == null || cache.noiseChunkRef.get() != noiseChunk)
+                || (cache.genCtxRef == null || cache.genCtxRef.get() != carvingCtx)) {
+            cache.resetFor(curGen, chunk, system, ruleSource, noiseChunk, carvingCtx);
+        }
+        Context ctx = null;
+        SurfaceRule rule = null;
+        for (int i = 0; i < cache.count; i++) {
+            if (cache.biomes[i] == singleBiome) {
+                ctx = cache.ctxs[i];
+                rule = cache.rules[i];
+                if (ctx == null || rule == null) {
+                    ctx = null;
+                    rule = null;
+                }
+                break;
+            }
+        }
+        if (ctx == null) {
+            final Holder<Biome> captured = singleBiome;
+            Function<BlockPos, Holder<Biome>> constBiomeFn = p -> captured;
+            try {
+                ctx = (Context) CTX_CTOR.invokeExact(
+                        system,
+                        carvingCtx.randomState(),
+                        chunk,
+                        noiseChunk,
+                        constBiomeFn,
+                        (WorldGenerationContext) carvingCtx,
+                        Set.of(captured)
+                );
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable t) {
+                return null;
+            }
+            rule = ruleSource.apply(ctx);
+            int slot;
+            if (cache.count < 4) {
+                slot = cache.count++;
+            } else {
+                slot = cache.nextEvict;
+                cache.nextEvict = (slot + 1) & 3;
+            }
+            cache.biomes[slot] = singleBiome;
+            cache.ctxs[slot] = ctx;
+            cache.rules[slot] = rule;
+        }
+        SurfaceContextAccessor ctxAcc = (SurfaceContextAccessor) (Object) ctx;
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        ctxAcc.chunking$updateXZ(x, z);
+        ctxAcc.chunking$updateY(1, 1, hasFluid ? y + 1 : Integer.MIN_VALUE, y);
+        return Optional.ofNullable(rule.tryApply(x, y, z));
+    }
+
+    public static Object applySequenceBlueprint(SequenceBlueprint bp, Object ctxObj) {
+        if (!(ctxObj instanceof Context ctx)) {
+            return buildFlattenedSequence(bp.rawSources, ctxObj);
+        }
+        if (!(ctxObj instanceof SurfaceContextAccessor ctxAcc)) {
+            return bp.getOrBuildUnprunedPlan().instantiate(ctx, null);
+        }
+        Set<Holder<Biome>> possible = ctxAcc.chunking$getPossibleBiomes();
+        if (possible == null) {
+            return bp.getOrBuildUnprunedPlan().instantiate(ctx, ctxAcc);
+        }
+        if (possible.isEmpty()) {
+            return bp.getOrBuildEmptyBiomePlan().instantiate(ctx, ctxAcc);
+        }
+        Holder<Biome>[] arr = possibleBiomesArray(possible);
+        PrunedPlan plan = bp.getOrBuildPlan(arr);
+        return plan.instantiate(ctx, ctxAcc);
     }
 
     public static Object compileRuleList(List<?> rules) {
@@ -1702,13 +3435,13 @@ public final class FastSurface extends SurfaceRules {
                 continue;
             }
             if (child instanceof FlatSequenceRule fseq) {
-                for (SurfaceRule sr : fseq.rules) {
+                for (SurfaceRule sr : fseq.materializeRules()) {
                     if (sr == null || sr == NEVER_MATCH_RULE) continue;
                     flat.add(sr);
                     if (extractStateRule(sr) != null) break outer;
                 }
             } else if (child instanceof LargeFlatSequenceRule lfseq) {
-                for (SurfaceRule sr : lfseq.rules) {
+                for (SurfaceRule sr : lfseq.materializeRules()) {
                     if (sr == null || sr == NEVER_MATCH_RULE) continue;
                     flat.add(sr);
                     if (extractStateRule(sr) != null) break outer;
@@ -1733,7 +3466,7 @@ public final class FastSurface extends SurfaceRules {
             return flat.get(0);
         }
         SurfaceRule[] arr = flat.toArray(new SurfaceRule[sz]);
-        return sz <= 64 ? new FlatSequenceRule(arr, null) : new LargeFlatSequenceRule(arr, null);
+        return new FlatSequenceRule(arr, null);
     }
 
     public static BlockState evalSequence(Object[] arrObj, int x, int y, int z) {
@@ -1928,11 +3661,17 @@ public final class FastSurface extends SurfaceRules {
         private int lastQy = Integer.MIN_VALUE;
         private int lastQz = Integer.MIN_VALUE;
         private Holder<Biome> lastQuartUniform;
+        private boolean lastQuartChecked;
 
         private int lastX = Integer.MIN_VALUE;
         private int lastY = Integer.MIN_VALUE;
         private int lastZ = Integer.MIN_VALUE;
         private Holder<Biome> lastBiome;
+        // 16-entry direct-mapped exact-block cache for border columns and multi-biome boundaries
+        // (avoids repeated BiomeManager.getBiome calls when multiple surface rules query the same pos).
+        private final long[] blockCacheKeys = new long[16];
+        @SuppressWarnings("unchecked")
+        private final Holder<Biome>[] blockCacheVals = (Holder<Biome>[]) new Holder<?>[16];
 
         @SuppressWarnings("unchecked")
         FastBiomeLookup(
@@ -1988,51 +3727,69 @@ public final class FastSurface extends SurfaceRules {
                 int qx = (bx - 2) >> 2;
                 int qy = (by - 2) >> 2;
                 int qz = (bz - 2) >> 2;
-                if (qx == this.lastQx && qy == this.lastQy && qz == this.lastQz && this.lastQuartUniform != null) {
+                boolean sameQuart = qx == this.lastQx && qy == this.lastQy && qz == this.lastQz;
+                if (sameQuart && this.lastQuartUniform != null) {
                     return this.lastQuartUniform;
                 }
-                int secIdx = (qy >> 2) - this.minSecY;
-                if (secIdx >= 0 && secIdx < this.biomeContainers.length) {
-                    int lqy = qy & 3;
-                    Holder<Biome> single = this.uniformBiomes[secIdx];
-                    if (single != null
-                            && (lqy < 3
-                                || (secIdx + 1 < this.uniformBiomes.length
-                                    && this.uniformBiomes[secIdx + 1] == single))) {
-                        this.lastQx = qx;
-                        this.lastQy = qy;
-                        this.lastQz = qz;
-                        this.lastQuartUniform = single;
-                        return single;
-                    }
-                    if (lqy < 3 || secIdx + 1 < this.biomeContainers.length) {
-                        int lqx = (lx - 2) >> 2;
-                        int lqz = (lz - 2) >> 2;
-                        PalettedContainerRO<Holder<Biome>> c0 = this.biomeContainers[secIdx];
-                        PalettedContainerRO<Holder<Biome>> c1 = (lqy < 3) ? c0 : this.biomeContainers[secIdx + 1];
-                        int lqy1 = (lqy < 3) ? (lqy + 1) : 0;
-                        Holder<Biome> b0 = c0.get(lqx, lqy, lqz);
-                        if (b0 == c0.get(lqx + 1, lqy, lqz)
-                                && b0 == c0.get(lqx, lqy, lqz + 1)
-                                && b0 == c0.get(lqx + 1, lqy, lqz + 1)
-                                && b0 == c1.get(lqx, lqy1, lqz)
-                                && b0 == c1.get(lqx + 1, lqy1, lqz)
-                                && b0 == c1.get(lqx, lqy1, lqz + 1)
-                                && b0 == c1.get(lqx + 1, lqy1, lqz + 1)) {
+                if (!(sameQuart && this.lastQuartChecked)) {
+                    int secIdx = (qy >> 2) - this.minSecY;
+                    if (secIdx >= 0 && secIdx < this.biomeContainers.length) {
+                        int lqy = qy & 3;
+                        Holder<Biome> single = this.uniformBiomes[secIdx];
+                        if (single != null
+                                && (lqy < 3
+                                    || (secIdx + 1 < this.uniformBiomes.length
+                                        && this.uniformBiomes[secIdx + 1] == single))) {
                             this.lastQx = qx;
                             this.lastQy = qy;
                             this.lastQz = qz;
-                            this.lastQuartUniform = b0;
-                            return b0;
+                            this.lastQuartUniform = single;
+                            this.lastQuartChecked = true;
+                            return single;
                         }
-                        this.lastQx = qx;
-                        this.lastQy = qy;
-                        this.lastQz = qz;
-                        this.lastQuartUniform = null;
+                        if (lqy < 3 || secIdx + 1 < this.biomeContainers.length) {
+                            int lqx = (lx - 2) >> 2;
+                            int lqz = (lz - 2) >> 2;
+                            PalettedContainerRO<Holder<Biome>> c0 = this.biomeContainers[secIdx];
+                            PalettedContainerRO<Holder<Biome>> c1 = (lqy < 3) ? c0 : this.biomeContainers[secIdx + 1];
+                            int lqy1 = (lqy < 3) ? (lqy + 1) : 0;
+                            Holder<Biome> b0 = c0.get(lqx, lqy, lqz);
+                            if (b0 == c0.get(lqx + 1, lqy, lqz)
+                                    && b0 == c0.get(lqx, lqy, lqz + 1)
+                                    && b0 == c0.get(lqx + 1, lqy, lqz + 1)
+                                    && b0 == c1.get(lqx, lqy1, lqz)
+                                    && b0 == c1.get(lqx + 1, lqy1, lqz)
+                                    && b0 == c1.get(lqx, lqy1, lqz + 1)
+                                    && b0 == c1.get(lqx + 1, lqy1, lqz + 1)) {
+                                this.lastQx = qx;
+                                this.lastQy = qy;
+                                this.lastQz = qz;
+                                this.lastQuartUniform = b0;
+                                this.lastQuartChecked = true;
+                                return b0;
+                            }
+                            this.lastQx = qx;
+                            this.lastQy = qy;
+                            this.lastQz = qz;
+                            this.lastQuartUniform = null;
+                            this.lastQuartChecked = true;
+                        }
                     }
                 }
             }
+            long bKey = ((long) (bx & 0x3FFFFFF) << 38) | ((long) (bz & 0x3FFFFFF) << 12) | (by & 0xFFFL);
+            int slot = (bx * 73 + bz * 13 + by) & 15;
+            Holder<Biome> cached = this.blockCacheVals[slot];
+            if (cached != null && this.blockCacheKeys[slot] == bKey) {
+                this.lastX = bx;
+                this.lastY = by;
+                this.lastZ = bz;
+                this.lastBiome = cached;
+                return cached;
+            }
             Holder<Biome> b = this.biomeManager.getBiome(pos);
+            this.blockCacheKeys[slot] = bKey;
+            this.blockCacheVals[slot] = b;
             this.lastX = bx;
             this.lastY = by;
             this.lastZ = bz;
@@ -2121,11 +3878,20 @@ public final class FastSurface extends SurfaceRules {
         } catch (Throwable t) {
             throw new RuntimeException("Failed to create SurfaceRules.Context", t);
         }
-        SurfaceRules.SurfaceRule rule = ruleSource.apply(context);
+        SurfaceRules.SurfaceRule rawRule = ruleSource.apply(context);
         SurfaceContextAccessor ctxAcc = (SurfaceContextAccessor) (Object) context;
+        SurfaceRules.SurfaceRule rule = unwrapNamespacedRule(rawRule, ctxAcc, possibleBiomes);
 
-        FlatSequenceRule flatBelowFast = (rule instanceof FlatSequenceRule fsr && fsr.belowPrelimPureVertGrad)
-                ? fsr : null;
+        FlatSequenceRule flatBelowFast;
+        if (rule instanceof FlatSequenceRule fsr && fsr.belowPrelimPureVertGrad) {
+            flatBelowFast = fsr;
+        } else if (rule instanceof FallbackPairRule fpr) {
+            flatBelowFast = fpr.belowPrelimFast;
+        } else if (rule instanceof FastNamespacedRule fnr) {
+            flatBelowFast = fnr.belowPrelimFast;
+        } else {
+            flatBelowFast = null;
+        }
         boolean fastDirectUniformFill = flatBelowFast != null
                 && flatBelowFast.hasUniformFill
                 && allowDirectWrite
@@ -2270,14 +4036,14 @@ public final class FastSurface extends SurfaceRules {
                     BlockState next = rule.tryApply(wx, y, wz);
                     if (next != null && next != state) {
                         if (allowDirectWrite && defIsFastSolid && canDirectSectionWrite(next)) {
-                            sections[(y >> 4) - minSecY].setBlockState(lx, y & 15, lz, next, false);
+                            ((LevelChunkSectionAccess) sections[(y >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, y & 15, lz, next);
                         } else {
                             pc.setBlockState(colPos.setY(y), next, 0);
                         }
                     }
                 }
 
-                if (flatBelowFast != null && flatBelowFast.belowPrelimMask != 0L) {
+                if (flatBelowFast != null && flatBelowFast.belowPrelimIndices != null) {
                     int startBelowY = Math.min(topY, Math.min(minSurfY - 1, Math.min(maxY, flatBelowFast.belowPrelimMaxY - 1)));
                     if (startBelowY >= minY) {
                         if (flatBelowFast.hasUniformFill) {
@@ -2290,7 +4056,7 @@ public final class FastSurface extends SurfaceRules {
                                 BlockState next = flatBelowFast.tryApplyBelowPrelimVertGrad(by);
                                 if (next != null && next != defBlock) {
                                     if (allowDirectWrite && defIsFastSolid && canDirectSectionWrite(next)) {
-                                        sections[(by >> 4) - minSecY].setBlockState(lx, by & 15, lz, next, false);
+                                        ((LevelChunkSectionAccess) sections[(by >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, by & 15, lz, next);
                                     } else {
                                         pc.setBlockState(colPos.setY(by), next, 0);
                                     }
@@ -2302,7 +4068,7 @@ public final class FastSurface extends SurfaceRules {
                                     if (fastDirectUniformFill) {
                                         for (int by = uMax; by >= uMin; by--) {
                                             if (colBuf[by - minY] == defBlock) {
-                                                sections[(by >> 4) - minSecY].setBlockState(lx, by & 15, lz, fillState, false);
+                                                ((LevelChunkSectionAccess) sections[(by >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, by & 15, lz, fillState);
                                             }
                                         }
                                     } else {
@@ -2322,7 +4088,7 @@ public final class FastSurface extends SurfaceRules {
                                 BlockState next = flatBelowFast.tryApplyBelowPrelimVertGrad(by);
                                 if (next != null && next != defBlock) {
                                     if (allowDirectWrite && defIsFastSolid && canDirectSectionWrite(next)) {
-                                        sections[(by >> 4) - minSecY].setBlockState(lx, by & 15, lz, next, false);
+                                        ((LevelChunkSectionAccess) sections[(by >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, by & 15, lz, next);
                                     } else {
                                         pc.setBlockState(colPos.setY(by), next, 0);
                                     }
@@ -2336,7 +4102,7 @@ public final class FastSurface extends SurfaceRules {
                                 BlockState next = flatBelowFast.tryApplyBelowPrelimVertGrad(by);
                                 if (next != null && next != defBlock) {
                                     if (allowDirectWrite && defIsFastSolid && canDirectSectionWrite(next)) {
-                                        sections[(by >> 4) - minSecY].setBlockState(lx, by & 15, lz, next, false);
+                                        ((LevelChunkSectionAccess) sections[(by >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, by & 15, lz, next);
                                     } else {
                                         pc.setBlockState(colPos.setY(by), next, 0);
                                     }
@@ -2386,7 +4152,11 @@ public final class FastSurface extends SurfaceRules {
         if (state == AIR_STATE || state == CAVE_AIR_STATE || state == WATER_STATE || state == LAVA_STATE) {
             return false;
         }
-        if (state.isAir() || !state.blocksMotion() || state.getBlock() instanceof LeavesBlock || state.hasBlockEntity()) {
+        if (state.isAir()
+                || !state.blocksMotion()
+                || state.getBlock() instanceof LeavesBlock
+                || state.hasBlockEntity()
+                || state.getLightEmission() != 0) {
             return false;
         }
         FluidState fluid = state.getFluidState();

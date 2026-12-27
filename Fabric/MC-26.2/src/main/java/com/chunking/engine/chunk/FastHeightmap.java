@@ -32,6 +32,9 @@ public final class FastHeightmap {
         final long[] remCols = new long[4];
         final int[] hmRem = new int[32];
         final int[] palMasks = new int[256];
+        final Heightmap[] maps = new Heightmap[32];
+        @SuppressWarnings("unchecked")
+        final Predicate<BlockState>[] preds = (Predicate<BlockState>[]) new Predicate[32];
     }
 
     private static final ThreadLocal<Scratch> SCRATCH_TL = ThreadLocal.withInitial(Scratch::new);
@@ -44,22 +47,40 @@ public final class FastHeightmap {
             return;
         }
         int count = types.size();
-        Heightmap[] allMaps = new Heightmap[count];
-        Predicate<BlockState>[] allPreds = (Predicate<BlockState>[]) new Predicate[count];
-        int idx = 0;
-        for (Heightmap.Types type : types) {
-            Heightmap hm = chunk.getOrCreateHeightmapUnprimed(type);
-            allMaps[idx] = hm;
-            allPreds[idx] = ((Object) hm instanceof HeightmapAccessor acc)
-                    ? acc.chunking$getIsOpaque()
-                    : ReflectFallback.getIsOpaque(hm);
-            idx++;
-        }
+        Scratch tlScratch = count <= 32 ? SCRATCH_TL.get() : null;
+        Heightmap[] allMaps = tlScratch != null ? tlScratch.maps : new Heightmap[count];
+        Predicate<BlockState>[] allPreds = tlScratch != null ? tlScratch.preds : (Predicate<BlockState>[]) new Predicate[count];
+        try {
+            int idx = 0;
+            for (Heightmap.Types type : types) {
+                Heightmap hm = chunk.getOrCreateHeightmapUnprimed(type);
+                allMaps[idx] = hm;
+                allPreds[idx] = ((Object) hm instanceof HeightmapAccessor acc)
+                        ? acc.chunking$getIsOpaque()
+                        : ReflectFallback.getIsOpaque(hm);
+                idx++;
+            }
 
-        LevelChunkSection[] sections = chunk.getSections();
-        if (sections == null || sections.length == 0) {
-            return;
+            LevelChunkSection[] sections = chunk.getSections();
+            if (sections == null || sections.length == 0) {
+                return;
+            }
+            primeHeightmapsInner(chunk, count, allMaps, allPreds, sections);
+        } finally {
+            if (tlScratch != null) {
+                Arrays.fill(allMaps, 0, count, null);
+                Arrays.fill(allPreds, 0, count, null);
+            }
         }
+    }
+
+    private static void primeHeightmapsInner(
+            ChunkAccess chunk,
+            int count,
+            Heightmap[] allMaps,
+            Predicate<BlockState>[] allPreds,
+            LevelChunkSection[] sections
+    ) {
         int topSecIdx = -1;
         for (int s = sections.length - 1; s >= 0; s--) {
             LevelChunkSection sec = sections[s];
@@ -163,14 +184,14 @@ public final class FastHeightmap {
 
                         Strategy<BlockState> strat = palAcc.chunking$strategy();
                         long[] raw = simple.getRaw();
-                        boolean fast4 = simple.getBits() == 4
-                                && raw != null && raw.length == 256
+                        int bits = simple.getBits();
+                        boolean stdLayout = raw != null
                                 && strat != null
                                 && strat.getIndex(1, 0, 0) == 1
                                 && strat.getIndex(0, 0, 1) == 16
                                 && strat.getIndex(0, 1, 0) == 256;
 
-                        if (fast4) {
+                        if (stdLayout && bits == 4 && raw.length == 256) {
                             for (int ly = topLy; ly >= botLy && remainingCols > 0 && (sectionOrMask & unionMask) != 0; ly--) {
                                 int hitY = secBaseY + ly + 1;
                                 int yBase = ly << 4;
@@ -203,6 +224,87 @@ public final class FastHeightmap {
                                 }
                             }
                             continue;
+                        }
+
+                        if (stdLayout && bits == 8 && raw.length == 512) {
+                            for (int ly = topLy; ly >= botLy && remainingCols > 0 && (sectionOrMask & unionMask) != 0; ly--) {
+                                int hitY = secBaseY + ly + 1;
+                                int yBase = ly << 8;
+                                for (int w = 0; w < 4; w++) {
+                                    long word = remCols[w];
+                                    if (word == 0L) {
+                                        continue;
+                                    }
+                                    while (word != 0L) {
+                                        int bit = Long.numberOfTrailingZeros(word);
+                                        word &= word - 1L;
+                                        int col = (w << 6) | bit;
+                                        int x = col & 15;
+                                        int z = col >>> 4;
+                                        int pIdx = yBase | (z << 4) | x;
+                                        int palId = (int) ((raw[pIdx >>> 3] >>> ((pIdx & 7) << 3)) & 0xFFL);
+                                        if (palId >= palSize) {
+                                            continue;
+                                        }
+                                        int hitMask = palMasks[palId] & colMask[col];
+                                        if (hitMask != 0) {
+                                            unionMask = recordHits(allMaps, hmRem, unionMask, hitMask, x, z, hitY);
+                                            int newMask = colMask[col] & ~hitMask;
+                                            colMask[col] = newMask;
+                                            if (newMask == 0) {
+                                                remCols[w] &= ~(1L << bit);
+                                                remainingCols--;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (stdLayout && bits >= 5 && bits <= 7) {
+                            // Exact valuesPerLong and reciprocal multipliers matching LevelChunkSectionMixin.
+                            final int vpl = bits == 5 ? 12 : (bits == 6 ? 10 : 9);
+                            final int mul = bits == 5 ? 5462 : (bits == 6 ? 6554 : 7282);
+                            final long mask = (1L << bits) - 1L;
+                            final int reqLen = (4096 + vpl - 1) / vpl;
+                            if (raw.length == reqLen) {
+                                for (int ly = topLy; ly >= botLy && remainingCols > 0 && (sectionOrMask & unionMask) != 0; ly--) {
+                                    int hitY = secBaseY + ly + 1;
+                                    int yBase = ly << 8;
+                                    for (int w = 0; w < 4; w++) {
+                                        long word = remCols[w];
+                                        if (word == 0L) {
+                                            continue;
+                                        }
+                                        while (word != 0L) {
+                                            int bit = Long.numberOfTrailingZeros(word);
+                                            word &= word - 1L;
+                                            int col = (w << 6) | bit;
+                                            int x = col & 15;
+                                            int z = col >>> 4;
+                                            int pIdx = yBase | (z << 4) | x;
+                                            int cell = (pIdx * mul) >>> 16;
+                                            int bitOffset = (pIdx - cell * vpl) * bits;
+                                            int palId = (int) ((raw[cell] >>> bitOffset) & mask);
+                                            if (palId >= palSize) {
+                                                continue;
+                                            }
+                                            int hitMask = palMasks[palId] & colMask[col];
+                                            if (hitMask != 0) {
+                                                unionMask = recordHits(allMaps, hmRem, unionMask, hitMask, x, z, hitY);
+                                                int newMask = colMask[col] & ~hitMask;
+                                                colMask[col] = newMask;
+                                                if (newMask == 0) {
+                                                    remCols[w] &= ~(1L << bit);
+                                                    remainingCols--;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         }
 
                         if (strat != null) {

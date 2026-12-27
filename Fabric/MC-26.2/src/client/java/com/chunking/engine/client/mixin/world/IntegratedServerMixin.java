@@ -3,6 +3,8 @@ package com.chunking.engine.client.mixin.world;
 import com.chunking.engine.client.ClientRuntime;
 import com.chunking.engine.base.core.LiveStats;
 import com.chunking.engine.scheduler.FrameGuard;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.datafixers.DataFixer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.server.MinecraftServer;
@@ -77,7 +79,9 @@ public abstract class IntegratedServerMixin extends MinecraftServer {
         if (gov.level() == FrameGuard.Level.SEVERE
                 || gov.isInFrameHitch()
                 || ClientRuntime.isInLocalFrameSpike()
-                || ClientRuntime.isInGuiTransition()) {
+                || ClientRuntime.isInGuiTransition()
+                || gov.clientPacketQueueSize() >= 12
+                || gov.clientLightQueueSize() >= 128) {
             return;
         }
         PlayerList playerList = this.getPlayerList();
@@ -103,6 +107,60 @@ public abstract class IntegratedServerMixin extends MinecraftServer {
             }
             long delta = telemetry.totalServerChunksSent() - before;
             this.chunking$pausedChunksSent += delta > 0L ? (int) Math.min(delta, CHUNKING$MAX_PAUSED_CHUNKS) : 1;
+        }
+    }
+
+    @WrapOperation(
+            method = "halt",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/server/IntegratedServer;executeBlocking(Ljava/lang/Runnable;)V"
+            ),
+            require = 0
+    )
+    private void chunking$guardHaltExecuteBlocking(
+            IntegratedServer instance,
+            Runnable task,
+            Operation<Void> original
+    ) {
+        if (instance.isSameThread()) {
+            task.run();
+            return;
+        }
+        Thread srvThread = instance.getRunningThread();
+        if (!instance.isRunning() || instance.isStopped() || srvThread == null || !srvThread.isAlive()) {
+            return;
+        }
+        java.util.concurrent.CompletableFuture<Void> f = instance.submit(() -> {
+            if (instance.isSameThread()) {
+                task.run();
+            }
+        });
+        long notRunningSinceNs = 0L;
+        while (!f.isDone()) {
+            try {
+                f.get(100L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                return;
+            } catch (java.util.concurrent.TimeoutException ignored) {
+                if (!srvThread.isAlive() || instance.isStopped()) {
+                    return;
+                }
+                if (!instance.isRunning()) {
+                    long now = System.nanoTime();
+                    if (notRunningSinceNs == 0L) {
+                        notRunningSinceNs = now;
+                    } else if ((now - notRunningSinceNs) >= 5_000_000_000L) {
+                        return;
+                    }
+                } else {
+                    notRunningSinceNs = 0L;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (java.util.concurrent.ExecutionException ignored) {
+                return;
+            }
         }
     }
 

@@ -50,7 +50,7 @@ public abstract class LevelLightEngineMixin {
                         r -> {
                             Thread t = new Thread(r, "Chunking-BlockLight-" + CHUNKING$BLOCK_LIGHT_THREAD_IDS.getAndIncrement());
                             t.setDaemon(true);
-                            t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2));
+                            t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
                             return t;
                         }
                 );
@@ -71,6 +71,11 @@ public abstract class LevelLightEngineMixin {
             return;
         }
         if (this.blockEngine.hasLightWork() && this.skyEngine.hasLightWork()) {
+            if (this.blockEngine instanceof com.chunking.engine.lighting.access.LightEngineAccess ba
+                    && this.skyEngine instanceof com.chunking.engine.lighting.access.LightEngineAccess sa
+                    && (ba.chunking$pendingQueueSize() + sa.chunking$pendingQueueSize()) < 32) {
+                return;
+            }
             CompletableFuture<Integer> blockFuture =
                     CompletableFuture.supplyAsync(this.blockEngine::runLightUpdates, chunking$blockLightExec());
             int skyUpdates;

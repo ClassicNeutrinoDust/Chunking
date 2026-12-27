@@ -13,18 +13,20 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.feature.TreeFeature;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape;
 import net.minecraft.world.phys.shapes.DiscreteVoxelShape;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Arrays;
-import java.util.OptionalInt;
 import java.util.Set;
 
 // Eliminates per-tree 7x HashSet<BlockPos>, Sets.union, Direction.values() array clones, and per-leaf
@@ -33,44 +35,47 @@ import java.util.Set;
 @Mixin(TreeFeature.class)
 public abstract class TreeFeatureMixin {
     @Unique
-    private static final int CHUNKING$MAX_LEAF_VOLUME = 131_072;
+    private static final int CHUNKING$MAX_LEAF_VOLUME = 262_144;
 
     @Unique
     private static final Direction[] CHUNKING$DIRS = Direction.values();
 
-    @Inject(method = "isVine", at = @At("HEAD"), cancellable = true)
-    private static void chunking$fastIsVine(
-            LevelSimulatedReader level,
-            BlockPos pos,
-            CallbackInfoReturnable<Boolean> cir
-    ) {
+    /**
+     * @author Chunking
+     * @reason Avoid Predicate/CallbackInfoReturnable allocations on BlockGetter vine checks.
+     */
+    @Overwrite
+    public static boolean isVine(LevelSimulatedReader level, BlockPos pos) {
         if (level instanceof BlockGetter bg) {
-            cir.setReturnValue(bg.getBlockState(pos).is(Blocks.VINE));
+            return bg.getBlockState(pos).is(Blocks.VINE);
         }
+        return level.isStateAtPosition(pos, s -> s.is(Blocks.VINE));
     }
 
-    @Inject(method = "isAirOrLeaves", at = @At("HEAD"), cancellable = true)
-    private static void chunking$fastIsAirOrLeaves(
-            LevelSimulatedReader level,
-            BlockPos pos,
-            CallbackInfoReturnable<Boolean> cir
-    ) {
+    /**
+     * @author Chunking
+     * @reason Avoid Predicate/CallbackInfoReturnable allocations on BlockGetter air/leaves checks.
+     */
+    @Overwrite
+    public static boolean isAirOrLeaves(LevelSimulatedReader level, BlockPos pos) {
         if (level instanceof BlockGetter bg) {
             BlockState state = bg.getBlockState(pos);
-            cir.setReturnValue(state.isAir() || state.is(BlockTags.LEAVES));
+            return state.isAir() || state.is(BlockTags.LEAVES);
         }
+        return level.isStateAtPosition(pos, s -> s.isAir() || s.is(BlockTags.LEAVES));
     }
 
-    @Inject(method = "validTreePos", at = @At("HEAD"), cancellable = true)
-    private static void chunking$fastValidTreePos(
-            LevelSimulatedReader level,
-            BlockPos pos,
-            CallbackInfoReturnable<Boolean> cir
-    ) {
+    /**
+     * @author Chunking
+     * @reason Avoid Predicate/CallbackInfoReturnable allocations on BlockGetter tree-pos checks.
+     */
+    @Overwrite
+    public static boolean validTreePos(LevelSimulatedReader level, BlockPos pos) {
         if (level instanceof BlockGetter bg) {
             BlockState state = bg.getBlockState(pos);
-            cir.setReturnValue(state.isAir() || state.is(BlockTags.REPLACEABLE_BY_TREES));
+            return state.isAir() || state.is(BlockTags.REPLACEABLE_BY_TREES);
         }
+        return level.isStateAtPosition(pos, s -> s.isAir() || s.is(BlockTags.REPLACEABLE_BY_TREES));
     }
 
     @Inject(method = "updateLeaves", at = @At("HEAD"), cancellable = true)
@@ -113,7 +118,41 @@ public abstract class TreeFeatureMixin {
         }
 
         TreeLeafScratch scratch = TreeLeafScratch.acquire();
+        final boolean isWorldGenRegion = level instanceof WorldGenRegion;
+        ChunkAccess[] grid = null;
+        int centerCx = 0;
+        int centerCz = 0;
+        int chunkMinY = 0;
+        int chunkMaxY = 0;
+        int chunkMinSec = 0;
+        int lastGridIdx = -1;
+        int lastSecIdx = -1;
+        LevelChunkSection lastSec = null;
+        BlockState airState = Blocks.AIR.defaultBlockState();
         try {
+            if (isWorldGenRegion) {
+                WorldGenRegion wgr = (WorldGenRegion) level;
+                centerCx = wgr.getCenter().x();
+                centerCz = wgr.getCenter().z();
+                grid = scratch.grid;
+                for (int dz = -1; dz <= 1; dz++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        ChunkAccess c = wgr.hasChunk(centerCx + dx, centerCz + dz)
+                                ? wgr.getChunk(centerCx + dx, centerCz + dz)
+                                : null;
+                        grid[(dz + 1) * 3 + (dx + 1)] = c;
+                    }
+                }
+                ChunkAccess centerChunk = grid[4];
+                if (centerChunk != null) {
+                    chunkMinY = centerChunk.getMinY();
+                    chunkMaxY = chunkMinY + centerChunk.getHeight() - 1;
+                    chunkMinSec = chunkMinY >> 4;
+                } else {
+                    Arrays.fill(grid, null);
+                    grid = null;
+                }
+            }
             Arrays.fill(scratch.sizes, 0);
             byte[] queuedMask = scratch.queuedMask;
             if (queuedMask.length < vol) {
@@ -160,10 +199,34 @@ public abstract class TreeFeatureMixin {
                 int wz = minZ + rz;
                 if (dist != 0) {
                     curPos.set(wx, wy, wz);
-                    BlockState state = level.getBlockState(curPos);
-                    BlockState updated = state.setValue(BlockStateProperties.DISTANCE, dist);
-                    if (updated != state) {
-                        level.setBlock(level instanceof WorldGenRegion ? curPos : curPos.immutable(), updated, 19);
+                    BlockState state = null;
+                    if (grid != null && wy >= chunkMinY && wy <= chunkMaxY) {
+                        int dcx = (wx >> 4) - centerCx;
+                        int dcz = (wz >> 4) - centerCz;
+                        if (dcx >= -1 && dcx <= 1 && dcz >= -1 && dcz <= 1) {
+                            int gIdx = (dcz + 1) * 3 + (dcx + 1);
+                            int sIdx = (wy >> 4) - chunkMinSec;
+                            LevelChunkSection sec;
+                            if (gIdx == lastGridIdx && sIdx == lastSecIdx) {
+                                sec = lastSec;
+                            } else {
+                                ChunkAccess c = grid[gIdx];
+                                sec = (c != null) ? c.getSection(sIdx) : null;
+                                lastGridIdx = gIdx;
+                                lastSecIdx = sIdx;
+                                lastSec = sec;
+                            }
+                            state = (sec == null || sec.hasOnlyAir()) ? airState : sec.getBlockState(wx & 15, wy & 15, wz & 15);
+                        }
+                    }
+                    if (state == null) {
+                        state = level.getBlockState(curPos);
+                    }
+                    if (state.hasProperty(BlockStateProperties.DISTANCE)) {
+                        BlockState updated = state.setValue(BlockStateProperties.DISTANCE, dist);
+                        if (updated != state) {
+                            level.setBlock(isWorldGenRegion ? curPos : curPos.immutable(), updated, 19);
+                        }
                     }
                 }
                 shape.fill(rx, ry, rz);
@@ -179,16 +242,44 @@ public abstract class TreeFeatureMixin {
                     if (shape.isFull(nrx, nry, nrz)) {
                         continue;
                     }
-                    nbPos.set(minX + nrx, minY + nry, minZ + nrz);
-                    BlockState ns = level.getBlockState(nbPos);
+                    int nwx = minX + nrx;
+                    int nwy = minY + nry;
+                    int nwz = minZ + nrz;
+                    BlockState ns = null;
+                    if (grid != null && nwy >= chunkMinY && nwy <= chunkMaxY) {
+                        int dcx = (nwx >> 4) - centerCx;
+                        int dcz = (nwz >> 4) - centerCz;
+                        if (dcx >= -1 && dcx <= 1 && dcz >= -1 && dcz <= 1) {
+                            int gIdx = (dcz + 1) * 3 + (dcx + 1);
+                            int sIdx = (nwy >> 4) - chunkMinSec;
+                            LevelChunkSection sec;
+                            if (gIdx == lastGridIdx && sIdx == lastSecIdx) {
+                                sec = lastSec;
+                            } else {
+                                ChunkAccess c = grid[gIdx];
+                                sec = (c != null) ? c.getSection(sIdx) : null;
+                                lastGridIdx = gIdx;
+                                lastSecIdx = sIdx;
+                                lastSec = sec;
+                            }
+                            ns = (sec == null || sec.hasOnlyAir()) ? airState : sec.getBlockState(nwx & 15, nwy & 15, nwz & 15);
+                        }
+                    }
+                    if (ns == null) {
+                        nbPos.set(nwx, nwy, nwz);
+                        ns = level.getBlockState(nbPos);
+                    }
                     if (ns.isAir()) {
                         continue;
                     }
-                    OptionalInt opt = LeavesBlock.getOptionalDistanceAt(ns);
-                    if (opt.isEmpty()) {
+                    int optDist;
+                    if (ns.is(BlockTags.LOGS)) {
+                        optDist = 0;
+                    } else if (ns.hasProperty(BlockStateProperties.DISTANCE)) {
+                        optDist = ns.getValue(BlockStateProperties.DISTANCE);
+                    } else {
                         continue;
                     }
-                    int optDist = opt.getAsInt();
                     int newDist = Math.min(optDist, dist + 1);
                     if (newDist < 7) {
                         int nIdx = (nry * zSpan + nrz) * xSpan + nrx;
@@ -204,6 +295,9 @@ public abstract class TreeFeatureMixin {
                 }
             }
         } finally {
+            if (grid != null) {
+                Arrays.fill(grid, null);
+            }
             scratch.inUse = false;
         }
         cir.setReturnValue(shape);

@@ -8,6 +8,7 @@ import com.chunking.engine.io.ShardedIo;
 import com.chunking.engine.io.access.PendingStoreAccess;
 import com.chunking.engine.io.access.RawFrameReadAccess;
 import com.chunking.engine.io.access.RegionStorageAccess;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.nbt.CompoundTag;
@@ -46,6 +47,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -67,6 +71,12 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
 
     @Unique
     private static final Object CHUNKING$IO_PARSE_LOCK = new Object();
+
+    @Unique
+    private static final FieldSelector CHUNKING$SEL_DATA_VERSION = new FieldSelector(IntTag.TYPE, "DataVersion");
+
+    @Unique
+    private static final FieldSelector CHUNKING$SEL_BLENDING_DATA = new FieldSelector(CompoundTag.TYPE, "blending_data");
 
     @Shadow
     @Final
@@ -101,7 +111,7 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
     }
 
     @Unique
-    private volatile ExecutorService chunking$dedicatedIoExecutor;
+    private static final ThreadPoolExecutor CHUNKING$SHARED_IO_POOL = chunking$createSharedIoPool();
 
     @Unique
     private volatile FrameCache chunking$frameCache;
@@ -110,13 +120,34 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
     private boolean chunking$frameCacheChecked;
 
     @Unique
+    private boolean chunking$frameCacheCleared;
+
+    @Unique
     private boolean chunking$drainingPendingWrites;
 
     @Unique
     private volatile Set<Long> chunking$writtenRegions;
 
     @Unique
+    private volatile com.chunking.engine.io.RegionMask chunking$writtenChunks;
+
+    @Unique
     private volatile ShardedIo chunking$shardedEngine;
+
+    @Unique
+    private com.chunking.engine.io.RegionMask chunking$ensureWrittenChunks() {
+        com.chunking.engine.io.RegionMask mask = this.chunking$writtenChunks;
+        if (mask == null) {
+            synchronized (this) {
+                mask = this.chunking$writtenChunks;
+                if (mask == null) {
+                    mask = new com.chunking.engine.io.RegionMask(64);
+                    this.chunking$writtenChunks = mask;
+                }
+            }
+        }
+        return mask;
+    }
 
     @Unique
     private Set<Long> chunking$ensureWrittenRegions() {
@@ -151,14 +182,9 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
                     boolean isClient = ModConfig.isClientEnvironment();
                     int cpus = Runtime.getRuntime().availableProcessors();
                     int threads = isClient ? 2 : Math.max(2, Math.min(32, cpus / 4));
-                    int prio = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
+                    int prio = com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(isClient);
                     exec = Executors.newFixedThreadPool(threads, r -> {
-                        Thread t = new Thread(() -> {
-                            if (isClient) {
-                                ThreadHints.enableClientBackgroundEcoQos();
-                            }
-                            r.run();
-                        }, "Chunking-IOParse-" + CHUNKING$IO_PARSE_THREAD_IDS.getAndIncrement());
+                        Thread t = new Thread(r, "Chunking-IOParse-" + CHUNKING$IO_PARSE_THREAD_IDS.getAndIncrement());
                         t.setDaemon(true);
                         t.setPriority(prio);
                         return t;
@@ -186,30 +212,26 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
     }
 
     @Unique
-    private ExecutorService chunking$getOrStartDedicatedIoExecutor() {
-        ExecutorService exec = this.chunking$dedicatedIoExecutor;
-        if (exec == null) {
-            synchronized (this) {
-                exec = this.chunking$dedicatedIoExecutor;
-                if (exec == null) {
-                    boolean isClient = ModConfig.isClientEnvironment();
-                    int prio = isClient ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1) : Thread.NORM_PRIORITY;
-                    exec = Executors.newSingleThreadExecutor(r -> {
-                        Thread t = new Thread(() -> {
-                            if (isClient) {
-                                ThreadHints.enableClientBackgroundEcoQos();
-                            }
-                            r.run();
-                        }, "Chunking-IOWorker-" + CHUNKING$IO_THREAD_IDS.getAndIncrement());
-                        t.setDaemon(true);
-                        t.setPriority(prio);
-                        return t;
-                    });
-                    this.chunking$dedicatedIoExecutor = exec;
+    private static ThreadPoolExecutor chunking$createSharedIoPool() {
+        boolean isClient = ModConfig.isClientEnvironment();
+        int cpus = Runtime.getRuntime().availableProcessors();
+        int max = isClient ? Math.max(4, Math.min(8, cpus)) : Math.max(8, Math.min(16, cpus));
+        int prio = com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(isClient);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                max,
+                max,
+                60L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "Chunking-IOWorker-" + CHUNKING$IO_THREAD_IDS.getAndIncrement());
+                    t.setDaemon(true);
+                    t.setPriority(prio);
+                    return t;
                 }
-            }
-        }
-        return exec;
+        );
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     @ModifyArg(
@@ -221,7 +243,7 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
             index = 1
     )
     private Executor chunking$useDedicatedIoExecutor(Executor original) {
-        return command -> this.chunking$getOrStartDedicatedIoExecutor().execute(command);
+        return CHUNKING$SHARED_IO_POOL;
     }
 
     @Inject(
@@ -249,45 +271,36 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
                     this.consecutiveExecutor.close();
                 } catch (Throwable ignored) {
                 }
-                ExecutorService dedicated = this.chunking$dedicatedIoExecutor;
-                if (dedicated != null) {
-                    dedicated.shutdown();
-                }
+                chunking$clearFrameCacheOnce();
+            }
+        }
+        ci.cancel();
+    }
+
+    @Unique
+    private void chunking$clearFrameCacheOnce() {
+        synchronized (this) {
+            if (!this.chunking$frameCacheCleared) {
+                this.chunking$frameCacheCleared = true;
                 FrameCache fc = this.chunking$frameCache;
                 if (fc != null) {
                     fc.clear();
                 }
             }
         }
-        ci.cancel();
     }
 
-    @Inject(method = "close", at = @At("RETURN"))
-    private void chunking$shutdownDedicatedIoExecutor(CallbackInfo ci) {
-        ExecutorService dedicated = this.chunking$dedicatedIoExecutor;
-        if (dedicated != null) {
-            dedicated.shutdown();
-        }
-        FrameCache fc = this.chunking$frameCache;
-        if (fc != null) {
-            fc.clear();
-        }
-    }
-
-    @Inject(method = "tellStorePending", at = @At("HEAD"))
-    private void chunking$drainPendingWritesWhenBackedUp(CallbackInfo ci) {
-        if (this.shutdownRequested.get() || this.chunking$drainingPendingWrites || this.pendingWrites.size() <= 16) {
-            return;
-        }
-        this.chunking$drainingPendingWrites = true;
-        try {
-            int maxDrain = this.pendingWrites.size() > 64 ? 16 : 8;
-            while (maxDrain-- > 0 && this.pendingWrites.size() > 4) {
-                this.storePendingChunk();
-            }
-        } finally {
-            this.chunking$drainingPendingWrites = false;
-        }
+    @Inject(
+            method = "close",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/chunk/storage/RegionFileStorage;close()V",
+                    shift = At.Shift.AFTER
+            ),
+            require = 0
+    )
+    private void chunking$clearFrameCacheAfterStorageClose(CallbackInfo ci) {
+        chunking$clearFrameCacheOnce();
     }
 
     @WrapOperation(
@@ -332,6 +345,7 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
                 cir.setReturnValue(sharded.store(pos, dataSupplier, this.shutdownRequested));
                 return;
             }
+            this.chunking$ensureWrittenChunks().add(pos.x(), pos.z());
             Set<Long> written = this.chunking$ensureWrittenRegions();
             Long regionKey = Long.valueOf(ChunkPos.pack(pos.getRegionX(), pos.getRegionZ()));
             if (!written.contains(regionKey)) {
@@ -536,20 +550,32 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
             return;
         }
 
+        ShardedIo sharded = this.chunking$shardedEngine;
+        byte[] header = sharded != null ? sharded.readRegionLocationHeader(regionX, regionZ) : null;
+
         BitSet bitSet = new BitSet(1024);
-        CompletableFuture<?>[] futures = new CompletableFuture<?>[1024];
+        java.util.ArrayList<CompletableFuture<?>> futures = new java.util.ArrayList<>(header != null ? 128 : 1024);
         int minCx = regionX << 5;
         int minCz = regionZ << 5;
-        int idx = 0;
         for (int dz = 0; dz < 32; dz++) {
             for (int dx = 0; dx < 32; dx++) {
-                ChunkPos pos = new ChunkPos(minCx + dx, minCz + dz);
-                CollectFields collector = new CollectFields(
-                        new FieldSelector(IntTag.TYPE, "DataVersion"),
-                        new FieldSelector(CompoundTag.TYPE, "blending_data")
-                );
                 final int bitIndex = dz * 32 + dx;
-                futures[idx++] = this.scanChunk(pos, collector)
+                ChunkPos pos = new ChunkPos(minCx + dx, minCz + dz);
+                if (header != null) {
+                    int off = bitIndex << 2;
+                    int loc = ((header[off] & 0xFF) << 24)
+                            | ((header[off + 1] & 0xFF) << 16)
+                            | ((header[off + 2] & 0xFF) << 8)
+                            | (header[off + 3] & 0xFF);
+                    if (loc == 0 && !sharded.hasPendingWrite(pos)) {
+                        continue;
+                    }
+                }
+                CollectFields collector = new CollectFields(
+                        CHUNKING$SEL_DATA_VERSION,
+                        CHUNKING$SEL_BLENDING_DATA
+                );
+                futures.add(this.scanChunk(pos, collector)
                         .thenRun(() -> {
                             if (collector.getResult() instanceof CompoundTag tag && this.isOldChunk(tag)) {
                                 synchronized (bitSet) {
@@ -557,10 +583,14 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
                                 }
                             }
                         })
-                        .exceptionally(err -> null);
+                        .exceptionally(err -> null));
             }
         }
-        cir.setReturnValue(CompletableFuture.allOf(futures).thenApply(ignored -> bitSet));
+        if (futures.isEmpty()) {
+            cir.setReturnValue(CompletableFuture.completedFuture(bitSet));
+            return;
+        }
+        cir.setReturnValue(CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0])).thenApply(ignored -> bitSet));
     }
 
     @Override
@@ -585,5 +615,18 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
         }
         return (Object) this.storage instanceof RegionStorageAccess access
                 && access.chunking$hasRegionFileOnDisk(regionX, regionZ);
+    }
+
+    @Override
+    public boolean chunking$hasChunkInStorage(int chunkX, int chunkZ) {
+        ShardedIo sharded = this.chunking$shardedEngine;
+        if (sharded != null) {
+            return sharded.hasChunkInStorage(chunkX, chunkZ);
+        }
+        com.chunking.engine.io.RegionMask mask = this.chunking$writtenChunks;
+        if (mask != null && mask.contains(chunkX, chunkZ)) {
+            return true;
+        }
+        return chunking$hasPreExistingRegionFile(chunkX >> 5, chunkZ >> 5);
     }
 }

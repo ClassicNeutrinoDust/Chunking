@@ -94,6 +94,9 @@ public abstract class NoiseChunkOreInitMixin {
     @Overwrite
     public void updateForY(int by, double ty) {
         this.inCellY = by - this.cellStartBlockY;
+        if (ModConfig.SIMD_NOISE) {
+            return;
+        }
         for (int i = 0, n = this.interpolators.size(); i < n; i++) {
             ((NoiseInterpolatorAccess) this.interpolators.get(i)).chunking$updateForY(ty);
         }
@@ -106,6 +109,9 @@ public abstract class NoiseChunkOreInitMixin {
     @Overwrite
     public void updateForX(int bx, double tx) {
         this.inCellX = bx - this.cellStartBlockX;
+        if (ModConfig.SIMD_NOISE) {
+            return;
+        }
         for (int i = 0, n = this.interpolators.size(); i < n; i++) {
             ((NoiseInterpolatorAccess) this.interpolators.get(i)).chunking$updateForX(tx);
         }
@@ -119,6 +125,9 @@ public abstract class NoiseChunkOreInitMixin {
     public void updateForZ(int bz, double tz) {
         this.inCellZ = bz - this.cellStartBlockZ;
         this.interpolationCounter++;
+        if (ModConfig.SIMD_NOISE) {
+            return;
+        }
         for (int i = 0, n = this.interpolators.size(); i < n; i++) {
             ((NoiseInterpolatorAccess) this.interpolators.get(i)).chunking$updateForZ(tz);
         }

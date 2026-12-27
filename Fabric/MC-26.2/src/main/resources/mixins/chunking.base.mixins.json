@@ -1,5 +1,5 @@
 {
-  "required": true,
+  "required": false,
   "package": "com.chunking.engine.base.mixin",
   "plugin": "com.chunking.engine.base.MixinPlugin",
   "compatibilityLevel": "JAVA_25",

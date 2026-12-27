@@ -283,7 +283,11 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
         }
         java.lang.foreign.MemorySegment nativeOcts = this.chunking$nativeOcts;
         if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && count >= 4 && NativeAvx2.isAvailable()) {
-            NativeAvx2.evalNormalBatch3DInt(nativeOcts, octs.length, bx, by, bz, xzScale, yScale, out, count);
+            if (isCell128 && bx[0] == bx[3] && bz[0] == bz[4] && NativeAvx2.hasNormalCell4x8x4Kernel()) {
+                NativeAvx2.evalNormalCell4x8x4(nativeOcts, octs.length, bx, by, bz, xzScale, yScale, out);
+            } else {
+                NativeAvx2.evalNormalBatch3DInt(nativeOcts, octs.length, bx, by, bz, xzScale, yScale, out, count);
+            }
             return;
         }
         if (yScale == 0.0D) {

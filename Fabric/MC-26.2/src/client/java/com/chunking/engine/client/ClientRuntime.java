@@ -11,10 +11,9 @@ public final class ClientRuntime {
     private static final ClientRuntime INSTANCE = new ClientRuntime();
     private static final double FAST_MOVEMENT_THRESHOLD_BPS = 12.0D;
     private static final double FAST_TURN_THRESHOLD_DPS = 140.0D;
-    private static final double LOOKING_AROUND_THRESHOLD_DPS = 70.0D;
 
     // Smooth initial budget active immediately on world reset before the first rendered frame
-    private static final long INITIAL_WORLD_LOAD_BUDGET_NS = 2_500_000L;
+    private static final long INITIAL_WORLD_LOAD_BUDGET_NS = 750_000L;
 
     // Brief grace window when opening an in-game GUI (Inventory / Chest / Pause)
     private static final long GUI_TRANSITION_GRACE_NS = 140_000_000L;
@@ -35,10 +34,14 @@ public final class ClientRuntime {
     // Fast single-frame spike detector (written by render thread, read cross-thread by integrated server)
     private static long lastRenderFrameNs = 0L;
     private static long localFrameEwmaNs = 16_666_667L;
+    private static long renderPassEwmaNs = 4_000_000L;
     private static volatile int localSpikeCooldownFrames = 0;
 
     // Zero-allocation GUI-transition grace window (written by render thread, read cross-thread by integrated server)
     private static volatile long guiTransitionUntilNs = 0L;
+
+    // Instant snap-turn hold window (zero EWMA lag on rapid camera flicks)
+    private static volatile long snapTurnUntilNs = 0L;
 
     // Closed-loop render-pipeline backpressure telemetry (written on render thread, read cross-thread)
     private static volatile int clientPacketQueueSize = 0;
@@ -49,6 +52,13 @@ public final class ClientRuntime {
     private static long totalPktChunkNs = 0L;
     private static long totalLightPollNs = 0L;
     private static long totalLightRunNs = 0L;
+    private static volatile boolean irisProbeInit = false;
+    private static volatile java.lang.invoke.VarHandle irisShadowActiveHandle = null;
+    private static volatile java.lang.invoke.MethodHandle irisShadowsRenderingHandle = null;
+    private static volatile boolean irisApiProbeInit = false;
+    private static volatile Object irisApiInstance = null;
+    private static volatile java.lang.invoke.MethodHandle irisShaderPackInUseHandle = null;
+    private static volatile boolean irisProbeLoggedFailure = false;
 
     private ClientRuntime() {}
 
@@ -96,10 +106,92 @@ public final class ClientRuntime {
 
     public static void recordClientPacketQueueSize(int size) {
         clientPacketQueueSize = size;
+        FrameGuard.get().setClientPacketQueueSize(size);
     }
 
     public static void recordClientLightQueueSize(int size) {
         clientLightQueueSize = size;
+        FrameGuard.get().setClientLightQueueSize(size);
+    }
+
+    public static boolean isIrisShadowPass() {
+        if (!com.chunking.engine.base.MixinPlugin.isIrisLoaded()) {
+            return false;
+        }
+        if (!irisProbeInit) {
+            irisProbeInit = true;
+            try {
+                Class<?> sr = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer");
+                irisShadowActiveHandle = java.lang.invoke.MethodHandles.lookup()
+                        .findStaticVarHandle(sr, "ACTIVE", boolean.class);
+            } catch (Throwable t) {
+                irisShadowActiveHandle = null;
+                if (!irisProbeLoggedFailure) {
+                    irisProbeLoggedFailure = true;
+                    com.chunking.engine.ChunkingMod.LOGGER.warn("Chunking could not probe Iris ShadowRenderer.ACTIVE: {}", t.toString());
+                }
+            }
+            try {
+                Class<?> srs = Class.forName("net.irisshaders.iris.shadows.ShadowRenderingState");
+                irisShadowsRenderingHandle = java.lang.invoke.MethodHandles.publicLookup()
+                        .findStatic(srs, "areShadowsCurrentlyBeingRendered",
+                                java.lang.invoke.MethodType.methodType(boolean.class));
+            } catch (Throwable t) {
+                irisShadowsRenderingHandle = null;
+                if (!irisProbeLoggedFailure) {
+                    irisProbeLoggedFailure = true;
+                    com.chunking.engine.ChunkingMod.LOGGER.warn("Chunking could not probe Iris ShadowRenderingState.areShadowsCurrentlyBeingRendered: {}", t.toString());
+                }
+            }
+        }
+        java.lang.invoke.VarHandle h = irisShadowActiveHandle;
+        if (h != null) {
+            try {
+                if ((boolean) h.get()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        java.lang.invoke.MethodHandle mh = irisShadowsRenderingHandle;
+        if (mh != null) {
+            try {
+                if ((boolean) mh.invokeExact()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    public static boolean isIrisShadersInUse() {
+        if (!com.chunking.engine.base.MixinPlugin.isIrisLoaded()) {
+            return false;
+        }
+        if (!irisApiProbeInit) {
+            irisApiProbeInit = true;
+            try {
+                Class<?> apiCls = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+                Object api = apiCls.getMethod("getInstance").invoke(null);
+                irisApiInstance = api;
+                irisShaderPackInUseHandle = java.lang.invoke.MethodHandles.publicLookup()
+                        .findVirtual(apiCls, "isShaderPackInUse",
+                                java.lang.invoke.MethodType.methodType(boolean.class));
+            } catch (Throwable ignored) {
+                irisApiInstance = null;
+                irisShaderPackInUseHandle = null;
+            }
+        }
+        Object api = irisApiInstance;
+        java.lang.invoke.MethodHandle mh = irisShaderPackInUseHandle;
+        if (api != null && mh != null) {
+            try {
+                return (boolean) mh.invoke(api);
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     public static boolean isRecentlyMovedFast() {
@@ -130,6 +222,20 @@ public final class ClientRuntime {
 
     // Records render-frame cadence on the render thread to detect single-frame hitches immediately
     // (including high-refresh 120-240 Hz spikes below FrameGuard's 18 ms hitch floor).
+    // Records active LevelRenderer.render CPU+GL duration (excluding FramerateLimiter sleep) so
+    // Turbo-OFF or Sodium mesh-upload storms immediately register as render-pipeline load.
+    public static void recordRenderPassDurationNs(long durationNs) {
+        if (durationNs <= 0L || durationNs > 250_000_000L) {
+            return;
+        }
+        long prev = renderPassEwmaNs;
+        // Fast attack (1/4), smooth decay (1/8)
+        long next = durationNs > prev
+                ? prev + ((durationNs - prev) >> 2)
+                : prev + ((durationNs - prev) >> 3);
+        renderPassEwmaNs = Math.max(500_000L, next);
+    }
+
     public static void onRenderFrame(long nowNs, double governorBaselineMs) {
         long prevNs = lastRenderFrameNs;
         lastRenderFrameNs = nowNs;
@@ -141,58 +247,68 @@ public final class ClientRuntime {
         if (dtNs <= 0L || dtNs > 500_000_000L) {
             return;
         }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && !mc.isWindowActive() && !com.chunking.engine.client.bench.ClientBenchDriver.ENABLED) {
+            localSpikeCooldownFrames = 0;
+            return;
+        }
         long ewma = localFrameEwmaNs;
         ewma += (dtNs - ewma) >> 3;
         long floorNs = ModConfig.CLIENT_FPS_OPTIMIZATIONS ? 1_000_000L : 2_000_000L;
         localFrameEwmaNs = Math.max(floorNs, ewma);
 
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-            long govBaseNs = (long) (Math.max(1.0D, governorBaselineMs) * 1_000_000.0D);
-            long baseNs = Math.max(1_000_000L, Math.min(ewma, govBaseNs));
-            long spikeThresholdNs = Math.max(12_000_000L, (long) (baseNs * 2.0D));
+            long govBaseNs = (long) (Math.max(4.0D, governorBaselineMs) * 1_000_000.0D);
+            // Floor the ratio reference at 8.33 ms (120 FPS) so high stationary FPS (e.g. 300-500 FPS)
+            // dropping to 140-200 FPS while moving never self-chokes chunk generation.
+            long effectiveBaseNs = Math.max(8_333_333L, Math.min(ewma, govBaseNs));
+            long spikeThresholdNs = Math.max(18_000_000L, Math.max((long) (effectiveBaseNs * 2.0D), (long) (ewma * 1.60D)));
             if (dtNs > spikeThresholdNs) {
-                int cooldown = dtNs > (baseNs * 4L) ? 6 : 3;
+                int cooldown = dtNs > (effectiveBaseNs * 4L) ? 5 : 2;
                 if (cooldown > localSpikeCooldownFrames) {
                     localSpikeCooldownFrames = cooldown;
                 }
             } else if (localSpikeCooldownFrames > 0) {
                 localSpikeCooldownFrames--;
             }
-            double ratio = (double) ewma / (double) Math.max(1_000_000L, baseNs);
-            // Frame-time inflation relative to calm baseline (works at 60 FPS AND 200-600 FPS without a 9ms blind spot):
-            // ratio <= 1.25 => 0.0, ratio >= 2.05 => 1.0; also ramp if ewma > 10ms.
-            float frameLoad = (float) Math.max(0.0D, Math.min(1.0D, (ratio - 1.25D) / 0.80D));
-            if (ewma > 10_000_000L) {
-                float absLoad = (float) Math.min(1.0D, (ewma - 10_000_000L) / 8_000_000.0D);
+            double ratio = (double) ewma / (double) effectiveBaseNs;
+            float frameLoad = (float) Math.max(0.0D, Math.min(1.0D, (ratio - 1.35D) / 0.85D));
+            // Only apply an absolute emergency floor below 30 FPS so steady 60-75 FPS shader/iGPU
+            // baselines never pin clientRenderLoad at 1.00.
+            if (ewma > 33_333_333L) {
+                float absLoad = (float) Math.min(1.0D, (ewma - 33_333_333L) / 16_000_000.0D);
                 if (absLoad > frameLoad) {
                     frameLoad = absLoad;
                 }
             }
             float pktLoad = clientPacketQueueSize > 8
-                    ? Math.min(1.0F, (clientPacketQueueSize - 8) / 20.0F)
+                    ? Math.min(1.0F, (clientPacketQueueSize - 8) / 24.0F)
                     : 0.0F;
-            float lightLoad = clientLightQueueSize > 24
-                    ? Math.min(1.0F, (clientLightQueueSize - 24) / 72.0F)
+            float lightLoad = clientLightQueueSize > 256
+                    ? Math.min(0.65F, (clientLightQueueSize - 256) / 512.0F)
                     : 0.0F;
-            boolean activeTurn = INSTANCE.isTurningFast() && (INSTANCE.isMovingFast() || isRecentlyMovedFast());
-            float targetLoad = Math.max(frameLoad, Math.max(pktLoad, lightLoad));
-            if (activeTurn) {
+            // Active render-pass duty cycle only signals overload when render work alone exceeds
+            // 82% of the frame budget (so normal Sodium/Iris frames at 50-75% duty never self-choke CPS).
+            long dutyDenomNs = Math.max(ewma, 16_666_667L);
+            double renderDuty = (double) renderPassEwmaNs / (double) dutyDenomNs;
+            float dutyLoad = ewma > 20_000_000L
+                    ? (float) Math.max(0.0D, Math.min(1.0D, (renderDuty - 0.82D) / 0.35D))
+                    : 0.0F;
+            float targetLoad = Math.max(Math.max(frameLoad, dutyLoad), Math.max(pktLoad, lightLoad));
+            if (localSpikeCooldownFrames > 0) {
                 targetLoad = Math.max(targetLoad, 0.75F);
             }
-            if (localSpikeCooldownFrames > 0) {
-                targetLoad = Math.max(targetLoad, 0.85F);
-            }
-            // Asymmetric EWMA: fast attack (0.25) to catch forest entry, slow smooth decay (0.035) to prevent sawtooth oscillation.
+            // Asymmetric EWMA: quick attack (0.22) on real frame pressure, responsive decay (0.10) so recovery doesn't stall.
             float prevLoad = clientRenderLoad;
-            float alpha = targetLoad > prevLoad ? 0.25F : 0.035F;
+            float alpha = targetLoad > prevLoad ? 0.22F : 0.10F;
             float nextLoad = prevLoad + alpha * (targetLoad - prevLoad);
             clientRenderLoad = nextLoad;
 
-            // Schmitt-trigger hysteresis: enter busy >= 0.55, exit <= 0.30 (eliminates CALM<->busy oscillation).
+            // Schmitt-trigger hysteresis: enter busy >= 0.62, exit <= 0.34.
             boolean wasBusy = renderPipelineBusy;
             boolean busy = wasBusy
-                    ? (nextLoad > 0.30F || activeTurn || localSpikeCooldownFrames > 0)
-                    : (nextLoad >= 0.55F || activeTurn || localSpikeCooldownFrames > 0);
+                    ? (nextLoad > 0.34F || localSpikeCooldownFrames > 0)
+                    : (nextLoad >= 0.62F || localSpikeCooldownFrames > 0);
             renderPipelineBusy = busy;
             FrameGuard gov = FrameGuard.get();
             gov.setClientRenderLoad(nextLoad);
@@ -231,25 +347,29 @@ public final class ClientRuntime {
         boolean movingFast = rt.isMovingFast();
 
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-            long baselineNs = (long) (Math.max(1.0D, gov.frameBaselineMs()) * 1_000_000.0D);
-            if (lvl == FrameGuard.Level.SEVERE || hitch) {
+            long baselineNs = (long) (Math.max(4.0D, gov.frameBaselineMs()) * 1_000_000.0D);
+            if (initialLoad) {
                 long scaled = (long) (baselineNs * 0.16D);
-                return Math.max(450_000L, Math.min(1_200_000L, scaled));
+                return Math.max(550_000L, Math.min(1_300_000L, scaled));
             }
-            if (initialLoad || lvl == FrameGuard.Level.MILD || gov.isFramePressured() || localSpike) {
-                long scaled = (long) (baselineNs * (turningFast ? 0.18D : 0.22D));
-                return Math.max(450_000L, Math.min(1_600_000L, scaled));
+            if (lvl == FrameGuard.Level.SEVERE || hitch) {
+                long scaled = (long) (baselineNs * 0.14D);
+                return Math.max(450_000L, Math.min(1_100_000L, scaled));
+            }
+            if (lvl == FrameGuard.Level.MILD || gov.isFramePressured() || localSpike) {
+                long scaled = (long) (baselineNs * 0.20D);
+                return Math.max(650_000L, Math.min(2_400_000L, scaled));
             }
             if (turningFast) {
                 long scaled = (long) (baselineNs * 0.20D);
-                return Math.max(450_000L, Math.min(1_800_000L, scaled));
+                return Math.max(650_000L, Math.min(2_400_000L, scaled));
             }
             if (movingFast) {
-                long scaled = (long) (baselineNs * 0.35D);
-                return Math.max(750_000L, Math.min(3_000_000L, scaled));
+                long scaled = (long) (baselineNs * 0.24D);
+                return Math.max(850_000L, Math.min(3_500_000L, scaled));
             }
-            long scaled = (long) (baselineNs * 0.25D);
-            return Math.max(450_000L, Math.min(2_200_000L, scaled));
+            long scaled = (long) (baselineNs * 0.22D);
+            return Math.max(750_000L, Math.min(2_800_000L, scaled));
         }
 
         long baselineNs = (long) (Math.max(4.0D, gov.frameBaselineMs()) * 1_000_000.0D);
@@ -278,16 +398,14 @@ public final class ClientRuntime {
     }
 
     public static void beginFrameStreamingBudget(long totalBudgetNs) {
-        long nextTotal = Math.max(0L, totalBudgetNs);
-        long carryDebt = 0L;
-        if (streamingBudgetTotalNs > 0L && streamingBudgetSpentNs > streamingBudgetTotalNs) {
-            long overshoot = streamingBudgetSpentNs - streamingBudgetTotalNs;
-            // Carry over half of any previous-frame overshoot, capped at 45% of the new frame budget
-            // so back-to-back hitches are smoothed without ever starving streaming to zero.
-            carryDebt = Math.min(overshoot >>> 1, (nextTotal * 9L) / 20L);
+        long prevTotal = streamingBudgetTotalNs;
+        long prevSpent = streamingBudgetSpentNs;
+        long debtNs = 0L;
+        if (prevTotal > 0L && prevSpent > prevTotal) {
+            debtNs = Math.min(prevSpent - prevTotal, prevTotal >> 1);
         }
-        streamingBudgetTotalNs = nextTotal;
-        streamingBudgetSpentNs = carryDebt;
+        streamingBudgetTotalNs = Math.max(0L, totalBudgetNs);
+        streamingBudgetSpentNs = debtNs;
     }
 
     public static long remainingStreamingBudgetNs(long subsystemCapNs) {
@@ -318,11 +436,9 @@ public final class ClientRuntime {
     }
 
     public boolean isTurningFast() {
-        return this.smoothedTurnDegPerSec > FAST_TURN_THRESHOLD_DPS;
-    }
-
-    public boolean isLookingAround() {
-        return this.smoothedTurnDegPerSec > LOOKING_AROUND_THRESHOLD_DPS;
+        long until = snapTurnUntilNs;
+        return this.smoothedTurnDegPerSec > FAST_TURN_THRESHOLD_DPS
+                || (until != 0L && (until - System.nanoTime()) > 0L);
     }
 
     public void updateCameraMotion(
@@ -356,19 +472,26 @@ public final class ClientRuntime {
                         recentFastMoveUntilNs = until == 0L ? 1L : until;
                     }
                 }
-                if (!Float.isNaN(this.prevCamYaw)) {
+                if (!Float.isNaN(this.prevCamYaw) && Float.isFinite(yaw) && Float.isFinite(pitch)) {
                     double dYaw = yaw - this.prevCamYaw;
                     dYaw = ((dYaw + 180.0D) % 360.0D + 360.0D) % 360.0D - 180.0D;
                     double dPitch = pitch - this.prevCamPitch;
                     double deg = Math.sqrt(dYaw * dYaw + dPitch * dPitch);
-                    if (dtSec >= 1.0E-4D && dtSec <= 0.5D && deg < 180.0D) {
-                        double turnDps = deg / dtSec;
-                        double alpha = turnDps > this.smoothedTurnDegPerSec
-                                ? dtSec / (dtSec + 0.035D)
-                                : dtSec / (dtSec + 0.140D);
-                        this.smoothedTurnDegPerSec += alpha * (turnDps - this.smoothedTurnDegPerSec);
-                    } else if (dtSec > 0.5D) {
-                        this.smoothedTurnDegPerSec = 0.0D;
+                    if (Double.isFinite(deg)) {
+                        if (dtSec >= 1.0E-4D && dtSec <= 0.5D) {
+                            double clampedDeg = Math.min(deg, 180.0D);
+                            double turnDps = clampedDeg / dtSec;
+                            if (clampedDeg >= 6.0D || turnDps >= 180.0D) {
+                                long until = nowNs + 160_000_000L;
+                                snapTurnUntilNs = until == 0L ? 1L : until;
+                            }
+                            double alpha = turnDps > this.smoothedTurnDegPerSec
+                                    ? dtSec / (dtSec + 0.035D)
+                                    : dtSec / (dtSec + 0.140D);
+                            this.smoothedTurnDegPerSec += alpha * (turnDps - this.smoothedTurnDegPerSec);
+                        } else if (dtSec > 0.5D) {
+                            this.smoothedTurnDegPerSec = 0.0D;
+                        }
                     }
                 }
             }
@@ -376,8 +499,10 @@ public final class ClientRuntime {
         this.prevCamX = camX;
         this.prevCamY = camY;
         this.prevCamZ = camZ;
-        this.prevCamYaw = yaw;
-        this.prevCamPitch = pitch;
+        if (Float.isFinite(yaw) && Float.isFinite(pitch)) {
+            this.prevCamYaw = yaw;
+            this.prevCamPitch = pitch;
+        }
         this.prevCamNs = nowNs;
     }
 
@@ -397,8 +522,10 @@ public final class ClientRuntime {
         streamingBudgetSpentNs = 0L;
         lastRenderFrameNs = 0L;
         localFrameEwmaNs = 16_666_667L;
+        renderPassEwmaNs = 4_000_000L;
         localSpikeCooldownFrames = 0;
         guiTransitionUntilNs = 0L;
+        snapTurnUntilNs = 0L;
         clientPacketQueueSize = 0;
         clientLightQueueSize = 0;
         recentFastMoveUntilNs = 0L;

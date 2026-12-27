@@ -188,13 +188,13 @@ public final class TickBudget {
             return Long.MAX_VALUE;
         }
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && FrameGuard.get().hasActiveClientFrames()) {
-            if (effectiveTickMs >= 35.0D) {
-                return 2_000_000L;
-            }
-            if (effectiveTickMs >= 24.0D || serverPressured) {
+            if (effectiveTickMs >= 38.0D) {
                 return 4_000_000L;
             }
-            return 8_000_000L;
+            if (effectiveTickMs >= 28.0D || serverPressured) {
+                return 7_000_000L;
+            }
+            return 12_000_000L;
         }
         // Only throttle server main-thread pollTask() drain when ACTUAL server MSPT is high;
         // never let client render-frame jitter starve integrated-server chunk promotion!

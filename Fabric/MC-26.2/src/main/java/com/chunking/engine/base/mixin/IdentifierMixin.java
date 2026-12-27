@@ -25,7 +25,7 @@ public abstract class IdentifierMixin {
     @Unique
     private String chunking$cachedString;
 
-    @Inject(method = "toString", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "toString", at = @At("HEAD"), cancellable = true, require = 0)
     private void chunking$cachedToString(CallbackInfoReturnable<String> cir) {
         String cached = this.chunking$cachedString;
         if (cached == null) {

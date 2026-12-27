@@ -11,44 +11,41 @@ import net.minecraft.world.level.levelgen.feature.FeaturePlaceContext;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
 import net.minecraft.world.level.levelgen.feature.configurations.SimpleBlockConfiguration;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 // Fast path for SimpleBlockFeature.place (which drives all MC 26.2 grass, flower, and vegetation
-// patches) avoiding per-call origin.above() allocations on double plants and redundant
-// BlockState.getBlock() lookups while keeping exact RNG and placement parity.
+// patches) avoiding CallbackInfoReturnable<Boolean> boxing and per-call origin.above() allocations.
 @Mixin(SimpleBlockFeature.class)
 public abstract class SimpleBlockFeatureMixin {
     @Unique
     private static final ThreadLocal<BlockPos.MutableBlockPos> CHUNKING$ABOVE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
-    @Inject(method = "place", at = @At("HEAD"), cancellable = true)
-    private void chunking$fastPlace(
-            FeaturePlaceContext<SimpleBlockConfiguration> context,
-            CallbackInfoReturnable<Boolean> cir
-    ) {
-        if (!ModConfig.PARALLEL_STATUS_TASKS || ((Object) this).getClass() != SimpleBlockFeature.class) {
-            return;
-        }
+    /**
+     * @author Chunking
+     * @reason Eliminate CallbackInfoReturnable<Boolean> boxing and origin.above() allocations in SimpleBlockFeature.place.
+     */
+    @Overwrite
+    public boolean place(FeaturePlaceContext<SimpleBlockConfiguration> context) {
         SimpleBlockConfiguration config = context.config();
         WorldGenLevel level = context.level();
         BlockPos origin = context.origin();
         // Always evaluate toPlace() first so stateful/weighted providers consume identical RNG.
         BlockState state = config.toPlace().getOptionalState(level, context.random(), origin);
         if (state == null || !state.canSurvive(level, origin)) {
-            cir.setReturnValue(Boolean.FALSE);
-            return;
+            return false;
         }
         Block block = state.getBlock();
         if (block instanceof DoublePlantBlock) {
-            BlockPos.MutableBlockPos above = CHUNKING$ABOVE_POS.get();
-            above.set(origin.getX(), origin.getY() + 1, origin.getZ());
-            if (!level.isEmptyBlock(above)) {
-                cir.setReturnValue(Boolean.FALSE);
-                return;
+            if (ModConfig.PARALLEL_STATUS_TASKS && ((Object) this).getClass() == SimpleBlockFeature.class) {
+                BlockPos.MutableBlockPos above = CHUNKING$ABOVE_POS.get();
+                above.set(origin.getX(), origin.getY() + 1, origin.getZ());
+                if (!level.isEmptyBlock(above)) {
+                    return false;
+                }
+            } else if (!level.isEmptyBlock(origin.above())) {
+                return false;
             }
             DoublePlantBlock.placeAt(level, state, origin, 2);
         } else if (block instanceof MossyCarpetBlock) {
@@ -59,6 +56,6 @@ public abstract class SimpleBlockFeatureMixin {
         if (config.scheduleTick()) {
             level.scheduleTick(origin, level.getBlockState(origin).getBlock(), 1);
         }
-        cir.setReturnValue(Boolean.TRUE);
+        return true;
     }
 }

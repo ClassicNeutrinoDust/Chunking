@@ -4,6 +4,8 @@ import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.locks.StampedLock;
 
 // Single-writer, optimistic lock-free multi-reader hash table mirroring ChunkMap.visibleChunkMap.
@@ -173,21 +175,50 @@ public final class HolderTable<T> {
 
     public T get(long key) {
         long stamp = this.lock.tryOptimisticRead();
-        Table<T> t = this.table;
-        T val = t != null ? t.getOptimistic(key) : null;
-        if (this.lock.validate(stamp)) {
-            return val;
+        if (stamp != 0L) {
+            Table<T> t = this.table;
+            T val = t != null ? t.getOptimistic(key) : null;
+            if (this.lock.validate(stamp)) {
+                return val;
+            }
         }
         stamp = this.lock.tryOptimisticRead();
-        t = this.table;
-        val = t != null ? t.getOptimistic(key) : null;
-        if (this.lock.validate(stamp)) {
-            return val;
+        if (stamp != 0L) {
+            Table<T> t = this.table;
+            T val = t != null ? t.getOptimistic(key) : null;
+            if (this.lock.validate(stamp)) {
+                return val;
+            }
         }
         long readStamp = this.lock.readLock();
         try {
-            t = this.table;
+            Table<T> t = this.table;
             return t != null ? t.getOptimistic(key) : null;
+        } finally {
+            this.lock.unlockRead(readStamp);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<T> snapshotValues() {
+        long readStamp = this.lock.readLock();
+        try {
+            Table<T> t = this.table;
+            if (t == null) {
+                return new ArrayList<>(0);
+            }
+            ArrayList<T> out = new ArrayList<>(Math.max(0, t.totalSize()));
+            if (t.hasZero && t.zeroVal != null) {
+                out.add(t.zeroVal);
+            }
+            Object[] vs = t.vals;
+            for (int i = 0; i < vs.length; i++) {
+                Object v = vs[i];
+                if (v != null) {
+                    out.add((T) v);
+                }
+            }
+            return out;
         } finally {
             this.lock.unlockRead(readStamp);
         }

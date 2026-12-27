@@ -2,6 +2,8 @@ package com.chunking.engine.io.mixin;
 
 import com.chunking.engine.io.EncodedCache;
 import com.chunking.engine.io.access.RawFrameReadAccess;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
@@ -56,6 +58,15 @@ public abstract class RegionFileMixin implements RawFrameReadAccess {
     @Unique
     private Path chunking$externalFileDir;
 
+    @Unique
+    private boolean chunking$dirty;
+
+    @Unique
+    private boolean chunking$needsPad;
+
+    @Unique
+    private boolean chunking$syncMode;
+
     @Inject(
             method = "<init>(Lnet/minecraft/world/level/chunk/storage/RegionStorageInfo;Ljava/nio/file/Path;Ljava/nio/file/Path;Lnet/minecraft/world/level/chunk/storage/RegionFileVersion;Z)V",
             at = @At("RETURN")
@@ -68,6 +79,7 @@ public abstract class RegionFileMixin implements RawFrameReadAccess {
             boolean sync,
             CallbackInfo ci
     ) {
+        this.chunking$syncMode = sync;
         this.chunking$externalFileDir = externalFileDir;
         if (externalFileDir == null) {
             this.chunking$mayHaveExternalMcc = false;
@@ -109,6 +121,60 @@ public abstract class RegionFileMixin implements RawFrameReadAccess {
         }
     }
 
+    @Inject(method = "write(Lnet/minecraft/world/level/ChunkPos;Ljava/nio/ByteBuffer;)V", at = @At("HEAD"))
+    private void chunking$markDirtyOnWrite(ChunkPos pos, ByteBuffer buf, CallbackInfo ci) {
+        this.chunking$dirty = true;
+        this.chunking$needsPad = true;
+    }
+
+    @Inject(method = "clear(Lnet/minecraft/world/level/ChunkPos;)V", at = @At("HEAD"))
+    private void chunking$markDirtyOnClear(ChunkPos pos, CallbackInfo ci) {
+        this.chunking$dirty = true;
+        this.chunking$needsPad = true;
+    }
+
+    @Inject(method = "flush()V", at = @At("HEAD"), cancellable = true)
+    private void chunking$skipCleanFlush(CallbackInfo ci) {
+        if (!this.chunking$dirty) {
+            ci.cancel();
+            return;
+        }
+        this.chunking$dirty = false;
+    }
+
+    @WrapOperation(
+            method = "close()V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/chunk/storage/RegionFile;padToFullSector()V"
+            )
+    )
+    private void chunking$skipPadOnCleanClose(RegionFile self, Operation<Void> original) {
+        if (this.chunking$dirty || this.chunking$needsPad) {
+            original.call(self);
+            this.chunking$needsPad = false;
+            this.chunking$dirty = true;
+        }
+    }
+
+    @WrapOperation(
+            method = "close()V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Ljava/nio/channels/FileChannel;force(Z)V"
+            )
+    )
+    private void chunking$skipForceOnCleanOrAsyncEvict(FileChannel channel, boolean metaData, Operation<Void> original) {
+        if (!this.chunking$dirty) {
+            return;
+        }
+        if (!this.chunking$syncMode && Boolean.TRUE.equals(EncodedCache.LRU_EVICTING.get())) {
+            return;
+        }
+        this.chunking$dirty = false;
+        original.call(channel, metaData);
+    }
+
     @Override
     public synchronized byte[] chunking$readRawDeflateFrame(ChunkPos pos) throws IOException {
         int offset = this.offsets.get(getOffsetIndex(pos));
@@ -129,7 +195,7 @@ public abstract class RegionFileMixin implements RawFrameReadAccess {
                         CHUNKING$MAX_RETAINED_READ_BUF,
                         Math.max(16384, Integer.highestOneBit(maxBytes - 1) << 1)
                 );
-                buf = ByteBuffer.allocate(Math.max(maxBytes, allocCap));
+                buf = ByteBuffer.allocateDirect(Math.max(maxBytes, allocCap));
                 CHUNKING$READ_BUF.set(buf);
             }
             buf.clear();

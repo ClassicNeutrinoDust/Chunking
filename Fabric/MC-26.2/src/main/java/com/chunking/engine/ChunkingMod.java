@@ -25,18 +25,27 @@ public final class ChunkingMod implements ModInitializer {
         com.chunking.engine.scheduler.LoadPacer.resetSession();
         com.chunking.engine.scheduler.TickBudget.resetSession();
         com.chunking.engine.base.core.LiveStats.get().resetSession();
+        ChunkEngine.get().stageProfiler().reset();
         com.chunking.engine.base.compat.ModCompat.resetSession();
         com.chunking.engine.chunk.BlockTagBits.invalidateTagCache();
         com.chunking.engine.io.EncodedCache.clear();
-        com.chunking.engine.io.SectionWriter.clearBiomeCache();
-        com.chunking.engine.io.SectionReader.clearBiomeCache();
+        com.chunking.engine.io.SectionWriter.clearSessionCaches();
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.clearSessionCaches();
+        com.chunking.engine.io.SectionReader.clearSessionCaches();
+        com.chunking.engine.worldgen.surface.FastSurface.clearSessionCaches();
+        com.chunking.engine.noise.JitSupport.clearSessionCaches();
         com.chunking.engine.noise.NoiseJit.clearSessionCaches();
     }
 
     @Override
     public void onInitialize() {
-        if (Boolean.getBoolean("chunking.passive")) {
-            LOGGER.info("Chunking PASSIVE mode: all mixins disabled");
+        if (Boolean.getBoolean("chunking.passive") || Boolean.getBoolean("chunking.bench_only")) {
+            LOGGER.info("Chunking disabled (passive={}, bench_only={})",
+                    Boolean.getBoolean("chunking.passive"), Boolean.getBoolean("chunking.bench_only"));
+            return;
+        }
+        if (com.chunking.engine.base.MixinPlugin.isC2meLoaded()) {
+            LOGGER.warn("C2ME detected alongside Chunking; Chunking mixins are disabled to avoid conflicts.");
             return;
         }
         ChunkEngine engine = ChunkEngine.get();
@@ -59,7 +68,9 @@ public final class ChunkingMod implements ModInitializer {
                 ChunkEngine.get().close();
             }
         });
-        ServerTickEvents.START_SERVER_TICK.register(server -> serverTickStartNs = System.nanoTime());
+        ServerTickEvents.START_SERVER_TICK.register(server -> {
+            serverTickStartNs = System.nanoTime();
+        });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             long start = serverTickStartNs;
             if (start == 0L) {
@@ -68,9 +79,9 @@ public final class ChunkingMod implements ModInitializer {
             double fullMs = (System.nanoTime() - start) / 1_000_000.0D;
             int tick = server.getTickCount();
             com.chunking.engine.scheduler.TickBudget.recordFullTickMs(tick, fullMs);
-            if (ModConfig.ADAPTIVE_GOVERNOR
-                    && com.chunking.engine.scheduler.TickBudget.claimGovernorTick(tick)) {
+            if (ModConfig.ADAPTIVE_GOVERNOR) {
                 com.chunking.engine.scheduler.FrameGuard.get().onServerTick(
+                        tick,
                         Math.max(fullMs, com.chunking.engine.scheduler.TickBudget.measureEffectiveTickMs(server)));
             }
         });

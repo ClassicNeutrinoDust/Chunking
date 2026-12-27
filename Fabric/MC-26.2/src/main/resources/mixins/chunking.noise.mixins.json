@@ -8,6 +8,7 @@
     "BlendedNoiseMixin",
     "CubicSplineMultipointMixin",
     "DensityRecursiveVisitorMixin",
+    "DensitySplineCoordinateMixin",
     "DensitySplineMixin",
     "DisabledAquiferMixin",
     "EndIslandDensityMixin",

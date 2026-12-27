@@ -266,14 +266,21 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
     int32_t numOctaves,
     double xFixed,
     const int32_t* by,
+    int32_t startIdx,
     double yScale,
     double zFixed,
     double* out,
-    int32_t count
+    int32_t totalCount
 ) {
+    if (startIdx < 0) startIdx = 0;
+    int32_t count = totalCount - startIdx;
     if (count <= 0) return;
-    for (int32_t i = 0; i < count; i++) out[i] = 0.0;
-    if (numOctaves <= 0) return;
+    by += startIdx;
+    out += startIdx;
+    if (numOctaves <= 0) {
+        for (int32_t i = 0; i < count; i++) out[i] = 0.0;
+        return;
+    }
 
     for (int32_t o = 0; o < numOctaves; o++) {
         const OctaveDesc* oct = octs + o;
@@ -281,6 +288,7 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
         const double scale = oct->scale;
         const double yo = oct->yo;
         const uint8_t* perm = oct->perm;
+        const bool firstOct = (o == 0);
 
         ColumnXZ xz = prepare_column_xz(perm, xFixed * factor, zFixed * factor, oct->xo, oct->zo);
         double yFactor = yScale * factor;
@@ -292,7 +300,11 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
             double delta = eval_8corners_scalar(
                 perm, perm[xz.p0 + iy0], perm[xz.p0 + iy0 + 1], perm[xz.p1 + iy0], perm[xz.p1 + iy0 + 1],
                 xz.iz0, xz.iz1, xz.xf, xz.xf1, yf, yf - 1.0, xz.zf, xz.zf1, xz.u, smoothstep_d(yf), xz.w) * scale;
-            for (int32_t i = 0; i < count; i++) out[i] += delta;
+            if (firstOct) {
+                for (int32_t i = 0; i < count; i++) out[i] = delta;
+            } else {
+                for (int32_t i = 0; i < count; i++) out[i] += delta;
+            }
             continue;
         }
 
@@ -314,13 +326,11 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
             __m128i iy4 = _mm256_cvttpd_epi32(vyFloor);
 
             int32_t iy0 = _mm_cvtsi128_si32(iy4);
-            int32_t iy1 = _mm_extract_epi32(iy4, 1);
-            int32_t iy2 = _mm_extract_epi32(iy4, 2);
-            int32_t iy3 = _mm_extract_epi32(iy4, 3);
+            const bool uniformSlab = _mm_movemask_epi8(_mm_cmpeq_epi32(iy4, _mm_shuffle_epi32(iy4, 0))) == 0xFFFF;
 
             __m256d vv = smoothstep4(vyf);
             __m256d val;
-            if (iy1 == iy0 && iy2 == iy0 && iy3 == iy0) {
+            if (uniformSlab) {
                 if (iy0 != prevIy) {
                     prevIy = iy0;
                     slab = compute_y_slab(xz, perm, iy0);
@@ -329,6 +339,9 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
                 __m256d y1 = _mm256_add_pd(slab.vlc1, _mm256_mul_pd(slab.vls1, vyf));
                 val = _mm256_mul_pd(lerp4(vv, y0, y1), vscale);
             } else {
+                int32_t iy1 = _mm_extract_epi32(iy4, 1);
+                int32_t iy2 = _mm_extract_epi32(iy4, 2);
+                int32_t iy3 = _mm_extract_epi32(iy4, 3);
                 __m256d vyf1 = _mm256_sub_pd(vyf, vone);
                 int32_t a0 = iy0 & 255, a1 = iy1 & 255, a2 = iy2 & 255, a3 = iy3 & 255;
                 __m256d res = eval_8corners_avx2(
@@ -341,7 +354,11 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
                     vxf, vxf1, vyf, vyf1, vzf, vzf1, vu, vv, vw);
                 val = _mm256_mul_pd(res, vscale);
             }
-            _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), val));
+            if (firstOct) {
+                _mm256_storeu_pd(out + i, val);
+            } else {
+                _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), val));
+            }
         }
 
         for (; i < count; i++) {
@@ -352,7 +369,9 @@ CHUNKING_EXPORT void chunking_avx2_normal_col(
                 prevIy = iy;
                 slab = compute_y_slab(xz, perm, iy);
             }
-            out[i] += lerp_d(smoothstep_d(yf), slab.lc0 + slab.ls0 * yf, slab.lc1 + slab.ls1 * yf) * scale;
+            double val = lerp_d(smoothstep_d(yf), slab.lc0 + slab.ls0 * yf, slab.lc1 + slab.ls1 * yf) * scale;
+            if (firstOct) out[i] = val;
+            else out[i] += val;
         }
     }
 }
@@ -369,12 +388,15 @@ CHUNKING_EXPORT void chunking_avx2_normal_batch3d_int(
     int32_t count
 ) {
     if (count <= 0) return;
-    for (int32_t i = 0; i < count; i++) out[i] = 0.0;
-    if (numOctaves <= 0) return;
+    if (numOctaves <= 0) {
+        for (int32_t i = 0; i < count; i++) out[i] = 0.0;
+        return;
+    }
 
     const __m256d vone = _mm256_set1_pd(1.0);
     const __m256d vxzScale = _mm256_set1_pd(xzScale);
     const __m256d vyScale = _mm256_set1_pd(yScale);
+    const bool zeroYScale = (yScale == 0.0);
 
     for (int32_t o = 0; o < numOctaves; o++) {
         const OctaveDesc* oct = octs + o;
@@ -382,12 +404,83 @@ CHUNKING_EXPORT void chunking_avx2_normal_batch3d_int(
         const double scale = oct->scale;
         const double xo = oct->xo, yo = oct->yo, zo = oct->zo;
         const uint8_t* perm = oct->perm;
+        const bool firstOct = (o == 0);
 
         const __m256d vxFactor = _mm256_mul_pd(vxzScale, _mm256_set1_pd(factor));
-        const __m256d vyFactor = _mm256_mul_pd(vyScale, _mm256_set1_pd(factor));
-        const __m256d vxo = _mm256_set1_pd(xo), vyo = _mm256_set1_pd(yo), vzo = _mm256_set1_pd(zo);
+        const __m256d vxo = _mm256_set1_pd(xo), vzo = _mm256_set1_pd(zo);
         const __m256d vscale = _mm256_set1_pd(scale);
         const double xFactorS = xzScale * factor;
+
+        if (zeroYScale) {
+            const int32_t iyConst = fast_floor(yo);
+            const int32_t iy0Const = iyConst & 255;
+            const double yfConst = yo - (double)iyConst;
+            const double yf1Const = yfConst - 1.0;
+            const double vConst = smoothstep_d(yfConst);
+            const __m256d vyfC = _mm256_set1_pd(yfConst);
+            const __m256d vyf1C = _mm256_set1_pd(yf1Const);
+            const __m256d vvC = _mm256_set1_pd(vConst);
+
+            int32_t i = 0;
+            for (; i + 3 < count; i += 4) {
+                __m256d bxD = _mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i*)(bx + i)));
+                __m256d bzD = _mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i*)(bz + i)));
+
+                __m256d dx = _mm256_add_pd(wrap_coord4(_mm256_mul_pd(bxD, vxFactor)), vxo);
+                __m256d dz = _mm256_add_pd(wrap_coord4(_mm256_mul_pd(bzD, vxFactor)), vzo);
+
+                __m256d flX = _mm256_floor_pd(dx), flZ = _mm256_floor_pd(dz);
+                __m256d xf = _mm256_sub_pd(dx, flX), zf = _mm256_sub_pd(dz, flZ);
+                __m256d xf1 = _mm256_sub_pd(xf, vone), zf1 = _mm256_sub_pd(zf, vone);
+
+                __m128i ix4 = _mm256_cvttpd_epi32(flX), iz4 = _mm256_cvttpd_epi32(flZ);
+                int32_t ix0 = _mm_cvtsi128_si32(ix4) & 255, ix1 = _mm_extract_epi32(ix4, 1) & 255;
+                int32_t ix2 = _mm_extract_epi32(ix4, 2) & 255, ix3 = _mm_extract_epi32(ix4, 3) & 255;
+                int32_t iz0_0 = _mm_cvtsi128_si32(iz4) & 255,    iz1_0 = (iz0_0 + 1) & 255;
+                int32_t iz0_1 = _mm_extract_epi32(iz4, 1) & 255, iz1_1 = (iz0_1 + 1) & 255;
+                int32_t iz0_2 = _mm_extract_epi32(iz4, 2) & 255, iz1_2 = (iz0_2 + 1) & 255;
+                int32_t iz0_3 = _mm_extract_epi32(iz4, 3) & 255, iz1_3 = (iz0_3 + 1) & 255;
+
+                int32_t p0_0 = perm[ix0], p1_0 = perm[ix0 + 1];
+                int32_t p0_1 = perm[ix1], p1_1 = perm[ix1 + 1];
+                int32_t p0_2 = perm[ix2], p1_2 = perm[ix2 + 1];
+                int32_t p0_3 = perm[ix3], p1_3 = perm[ix3 + 1];
+
+                __m256d res = eval_8corners_avx2(
+                    perm,
+                    perm[p0_0 + iy0Const], perm[p0_1 + iy0Const], perm[p0_2 + iy0Const], perm[p0_3 + iy0Const],
+                    perm[p0_0 + iy0Const + 1], perm[p0_1 + iy0Const + 1], perm[p0_2 + iy0Const + 1], perm[p0_3 + iy0Const + 1],
+                    perm[p1_0 + iy0Const], perm[p1_1 + iy0Const], perm[p1_2 + iy0Const], perm[p1_3 + iy0Const],
+                    perm[p1_0 + iy0Const + 1], perm[p1_1 + iy0Const + 1], perm[p1_2 + iy0Const + 1], perm[p1_3 + iy0Const + 1],
+                    iz0_0, iz0_1, iz0_2, iz0_3, iz1_0, iz1_1, iz1_2, iz1_3,
+                    xf, xf1, vyfC, vyf1C, zf, zf1, smoothstep4(xf), vvC, smoothstep4(zf));
+                __m256d val = _mm256_mul_pd(res, vscale);
+                if (firstOct) {
+                    _mm256_storeu_pd(out + i, val);
+                } else {
+                    _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), val));
+                }
+            }
+
+            for (; i < count; i++) {
+                double dx = wrap_coord((double)bx[i] * xFactorS) + xo;
+                double dz = wrap_coord((double)bz[i] * xFactorS) + zo;
+                int32_t ix = fast_floor(dx), iz = fast_floor(dz);
+                double xf = dx - (double)ix, zf = dz - (double)iz;
+                int32_t ix0 = ix & 255, iz0 = iz & 255;
+                int32_t p0 = perm[ix0], p1 = perm[ix0 + 1];
+                double val = eval_8corners_scalar(
+                    perm, perm[p0 + iy0Const], perm[p0 + iy0Const + 1], perm[p1 + iy0Const], perm[p1 + iy0Const + 1],
+                    iz0, (iz0 + 1) & 255, xf, xf - 1.0, yfConst, yf1Const, zf, zf - 1.0,
+                    smoothstep_d(xf), vConst, smoothstep_d(zf)) * scale;
+                if (firstOct) out[i] = val;
+                else out[i] += val;
+            }
+            continue;
+        }
+
+        const __m256d vyFactor = _mm256_mul_pd(vyScale, _mm256_set1_pd(factor));
+        const __m256d vyo = _mm256_set1_pd(yo);
         const double yFactorS = yScale * factor;
 
         int32_t i = 0;
@@ -427,7 +520,12 @@ CHUNKING_EXPORT void chunking_avx2_normal_batch3d_int(
                 perm[p1_0 + iy0 + 1], perm[p1_1 + iy1 + 1], perm[p1_2 + iy2 + 1], perm[p1_3 + iy3 + 1],
                 iz0_0, iz0_1, iz0_2, iz0_3, iz1_0, iz1_1, iz1_2, iz1_3,
                 xf, xf1, yf, yf1, zf, zf1, smoothstep4(xf), smoothstep4(yf), smoothstep4(zf));
-            _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), _mm256_mul_pd(res, vscale)));
+            __m256d val = _mm256_mul_pd(res, vscale);
+            if (firstOct) {
+                _mm256_storeu_pd(out + i, val);
+            } else {
+                _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(out + i), val));
+            }
         }
 
         for (; i < count; i++) {
@@ -438,10 +536,191 @@ CHUNKING_EXPORT void chunking_avx2_normal_batch3d_int(
             double xf = dx - (double)ix, yf = dy - (double)iy, zf = dz - (double)iz;
             int32_t ix0 = ix & 255, iy0 = iy & 255, iz0 = iz & 255;
             int32_t p0 = perm[ix0], p1 = perm[ix0 + 1];
-            out[i] += eval_8corners_scalar(
+            double val = eval_8corners_scalar(
                 perm, perm[p0 + iy0], perm[p0 + iy0 + 1], perm[p1 + iy0], perm[p1 + iy0 + 1],
                 iz0, (iz0 + 1) & 255, xf, xf - 1.0, yf, yf - 1.0, zf, zf - 1.0,
                 smoothstep_d(xf), smoothstep_d(yf), smoothstep_d(zf)) * scale;
+            if (firstOct) out[i] = val;
+            else out[i] += val;
+        }
+    }
+}
+
+// Separable 4x8x4 lattice cell evaluator matching layout idx = (layer << 4) | (x << 2) | z.
+// Uses a single-cube fast path (12 perm lookups per octave) when all 128 samples lie in one lattice cell.
+CHUNKING_EXPORT void chunking_avx2_normal_cell4x8x4(
+    const OctaveDesc* octs,
+    int32_t numOctaves,
+    const int32_t* bx,
+    const int32_t* by,
+    const int32_t* bz,
+    double xzScale,
+    double yScale,
+    double* out
+) {
+    if (numOctaves <= 0) {
+        for (int32_t i = 0; i < 128; i++) out[i] = 0.0;
+        return;
+    }
+
+    for (int32_t o = 0; o < numOctaves; o++) {
+        const OctaveDesc* oct = octs + o;
+        const double factor = oct->factor;
+        const double scale = oct->scale;
+        const double xo = oct->xo, yo = oct->yo, zo = oct->zo;
+        const uint8_t* perm = oct->perm;
+        const bool firstOct = (o == 0);
+        const double xzFactor = xzScale * factor;
+        const double yFactor = yScale * factor;
+        const __m256d vscale = _mm256_set1_pd(scale);
+
+        int32_t ix[4], iz0[4], iz1[4], p0[4], p1[4];
+        double xf[4], xf1[4], u[4];
+        double zfArr[4], zf1Arr[4], wArr[4];
+        for (int32_t x = 0; x < 4; x++) {
+            double dx = wrap_coord((double)bx[x << 2] * xzFactor) + xo;
+            int32_t fx = fast_floor(dx);
+            ix[x] = fx;
+            int32_t mx = fx & 255;
+            p0[x] = perm[mx];
+            p1[x] = perm[mx + 1];
+            double rem = dx - (double)fx;
+            xf[x] = rem;
+            xf1[x] = rem - 1.0;
+            u[x] = smoothstep_d(rem);
+        }
+        for (int32_t z = 0; z < 4; z++) {
+            double dz = wrap_coord((double)bz[z] * xzFactor) + zo;
+            int32_t fz = fast_floor(dz);
+            int32_t mz = fz & 255;
+            iz0[z] = mz;
+            iz1[z] = (mz + 1) & 255;
+            double rem = dz - (double)fz;
+            zfArr[z] = rem;
+            zf1Arr[z] = rem - 1.0;
+            wArr[z] = smoothstep_d(rem);
+        }
+
+        const __m256d vzf = _mm256_loadu_pd(zfArr);
+        const __m256d vzf1 = _mm256_loadu_pd(zf1Arr);
+        const __m256d vw = _mm256_loadu_pd(wArr);
+
+        int32_t iy[8];
+        double yf[8], yf1[8], v[8];
+        for (int32_t y = 0; y < 8; y++) {
+            double dy = wrap_coord((double)by[y << 4] * yFactor) + yo;
+            int32_t fy = fast_floor(dy);
+            iy[y] = fy;
+            double rem = dy - (double)fy;
+            yf[y] = rem;
+            yf1[y] = rem - 1.0;
+            v[y] = smoothstep_d(rem);
+        }
+
+        const bool sameX = (ix[0] == ix[1]) && (ix[0] == ix[2]) && (ix[0] == ix[3]);
+        const bool sameZ = (iz0[0] == iz0[1]) && (iz0[0] == iz0[2]) && (iz0[0] == iz0[3]);
+        const bool sameY = (iy[0] == iy[1]) && (iy[0] == iy[2]) && (iy[0] == iy[3])
+                        && (iy[0] == iy[4]) && (iy[0] == iy[5]) && (iy[0] == iy[6]) && (iy[0] == iy[7]);
+
+        if (sameX && sameZ && sameY) {
+            // Single lattice cube: 12 perm lookups total for the entire 4x8x4 cell.
+            const int32_t my = iy[0] & 255;
+            const int32_t k = perm[p0[0] + my];
+            const int32_t l = perm[p0[0] + my + 1];
+            const int32_t m = perm[p1[0] + my];
+            const int32_t n = perm[p1[0] + my + 1];
+            const int32_t za = iz0[0];
+            const int32_t zb = iz1[0];
+
+            const int h000 = perm[k + za] & 15, h100 = perm[m + za] & 15;
+            const int h010 = perm[l + za] & 15, h110 = perm[n + za] & 15;
+            const int h001 = perm[k + zb] & 15, h101 = perm[m + zb] & 15;
+            const int h011 = perm[l + zb] & 15, h111 = perm[n + zb] & 15;
+
+            const __m256d vgz000 = _mm256_mul_pd(_mm256_set1_pd(GZ[h000]), vzf);
+            const __m256d vgz100 = _mm256_mul_pd(_mm256_set1_pd(GZ[h100]), vzf);
+            const __m256d vgz010 = _mm256_mul_pd(_mm256_set1_pd(GZ[h010]), vzf);
+            const __m256d vgz110 = _mm256_mul_pd(_mm256_set1_pd(GZ[h110]), vzf);
+            const __m256d vgz001 = _mm256_mul_pd(_mm256_set1_pd(GZ[h001]), vzf1);
+            const __m256d vgz101 = _mm256_mul_pd(_mm256_set1_pd(GZ[h101]), vzf1);
+            const __m256d vgz011 = _mm256_mul_pd(_mm256_set1_pd(GZ[h011]), vzf1);
+            const __m256d vgz111 = _mm256_mul_pd(_mm256_set1_pd(GZ[h111]), vzf1);
+
+            for (int32_t y = 0; y < 8; y++) {
+                const double gy0 = yf[y], gy1 = yf1[y];
+                const __m256d vv = _mm256_set1_pd(v[y]);
+                const double gy0_000 = GY[h000] * gy0, gy0_100 = GY[h100] * gy0;
+                const double gy1_010 = GY[h010] * gy1, gy1_110 = GY[h110] * gy1;
+                const double gy0_001 = GY[h001] * gy0, gy0_101 = GY[h101] * gy0;
+                const double gy1_011 = GY[h011] * gy1, gy1_111 = GY[h111] * gy1;
+                const int32_t yOff = y << 4;
+
+                for (int32_t x = 0; x < 4; x++) {
+                    const double x0 = xf[x], x1 = xf1[x];
+                    const __m256d vu = _mm256_set1_pd(u[x]);
+
+                    __m256d d000 = _mm256_add_pd(_mm256_set1_pd(GX[h000] * x0 + gy0_000), vgz000);
+                    __m256d d100 = _mm256_add_pd(_mm256_set1_pd(GX[h100] * x1 + gy0_100), vgz100);
+                    __m256d d010 = _mm256_add_pd(_mm256_set1_pd(GX[h010] * x0 + gy1_010), vgz010);
+                    __m256d d110 = _mm256_add_pd(_mm256_set1_pd(GX[h110] * x1 + gy1_110), vgz110);
+                    __m256d d001 = _mm256_add_pd(_mm256_set1_pd(GX[h001] * x0 + gy0_001), vgz001);
+                    __m256d d101 = _mm256_add_pd(_mm256_set1_pd(GX[h101] * x1 + gy0_101), vgz101);
+                    __m256d d011 = _mm256_add_pd(_mm256_set1_pd(GX[h011] * x0 + gy1_011), vgz011);
+                    __m256d d111 = _mm256_add_pd(_mm256_set1_pd(GX[h111] * x1 + gy1_111), vgz111);
+
+                    __m256d x00 = lerp4(vu, d000, d100);
+                    __m256d x10 = lerp4(vu, d010, d110);
+                    __m256d x01 = lerp4(vu, d001, d101);
+                    __m256d x11 = lerp4(vu, d011, d111);
+                    __m256d res = _mm256_mul_pd(lerp4(vw, lerp4(vv, x00, x10), lerp4(vv, x01, x11)), vscale);
+
+                    double* dst = out + yOff + (x << 2);
+                    if (firstOct) {
+                        _mm256_storeu_pd(dst, res);
+                    } else {
+                        _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), res));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // General straddling 4x8x4 cell with separable Z/X/Y AVX2 blending.
+        for (int32_t y = 0; y < 8; y++) {
+            const int32_t my = iy[y] & 255;
+            const __m256d vyf = _mm256_set1_pd(yf[y]);
+            const __m256d vyf1 = _mm256_set1_pd(yf1[y]);
+            const __m256d vv = _mm256_set1_pd(v[y]);
+            const int32_t yOff = y << 4;
+
+            for (int32_t x = 0; x < 4; x++) {
+                const int32_t k = perm[p0[x] + my];
+                const int32_t l = perm[p0[x] + my + 1];
+                const int32_t m = perm[p1[x] + my];
+                const int32_t n = perm[p1[x] + my + 1];
+
+                const __m256d vxf = _mm256_set1_pd(xf[x]);
+                const __m256d vxf1 = _mm256_set1_pd(xf1[x]);
+                const __m256d vu = _mm256_set1_pd(u[x]);
+
+                __m256d res = eval_8corners_avx2(
+                    perm,
+                    k, k, k, k,
+                    l, l, l, l,
+                    m, m, m, m,
+                    n, n, n, n,
+                    iz0[0], iz0[1], iz0[2], iz0[3],
+                    iz1[0], iz1[1], iz1[2], iz1[3],
+                    vxf, vxf1, vyf, vyf1, vzf, vzf1,
+                    vu, vv, vw);
+                __m256d val = _mm256_mul_pd(res, vscale);
+                double* dst = out + yOff + (x << 2);
+                if (firstOct) {
+                    _mm256_storeu_pd(dst, val);
+                } else {
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), val));
+                }
+            }
         }
     }
 }
@@ -508,13 +787,11 @@ static CHUNKING_FORCEINLINE void eval_blended_octave_avx2(
 
         __m128i iy4 = _mm256_cvttpd_epi32(vyFloor);
         int32_t iy0 = _mm_cvtsi128_si32(iy4);
-        int32_t iy1 = _mm_extract_epi32(iy4, 1);
-        int32_t iy2 = _mm_extract_epi32(iy4, 2);
-        int32_t iy3 = _mm_extract_epi32(iy4, 3);
+        const bool uniformSlab = _mm_movemask_epi8(_mm_cmpeq_epi32(iy4, _mm_shuffle_epi32(iy4, 0))) == 0xFFFF;
 
         __m256d vv = smoothstep4(vyf);
         __m256d val;
-        if (iy1 == iy0 && iy2 == iy0 && iy3 == iy0) {
+        if (uniformSlab) {
             if (iy0 != prevIy) {
                 prevIy = iy0;
                 slab = compute_y_slab(xz, perm, iy0);
@@ -523,6 +800,9 @@ static CHUNKING_FORCEINLINE void eval_blended_octave_avx2(
             __m256d y1 = _mm256_add_pd(slab.vlc1, _mm256_mul_pd(slab.vls1, vWeirdY));
             val = _mm256_mul_pd(lerp4(vv, y0, y1), vInvWeight);
         } else {
+            int32_t iy1 = _mm_extract_epi32(iy4, 1);
+            int32_t iy2 = _mm_extract_epi32(iy4, 2);
+            int32_t iy3 = _mm_extract_epi32(iy4, 3);
             __m256d vwy1 = _mm256_sub_pd(vWeirdY, vone);
             int32_t a0 = iy0 & 255, a1 = iy1 & 255, a2 = iy2 & 255, a3 = iy3 & 255;
             __m256d res = eval_8corners_avx2(

@@ -216,6 +216,9 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
         if (chunk instanceof EmptyLevelChunk) {
             return Blocks.VOID_AIR.defaultBlockState();
         }
+        if (chunk instanceof ImposterProtoChunk imp) {
+            chunk = imp.getWrapped();
+        }
         if (chunk instanceof ChunkAccess ca && !(ca instanceof LevelChunk lc && lc.getLevel().isDebug())) {
             int secIdx = ca.getSectionIndex(y);
             LevelChunkSection[] secs = ca.getSections();
@@ -328,5 +331,10 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
     @Override
     public void chunking$enqueueDecrease(long pos, long entry) {
         this.enqueueDecrease(pos, entry);
+    }
+
+    @Override
+    public int chunking$pendingQueueSize() {
+        return this.increaseQueue.size() + this.decreaseQueue.size();
     }
 }

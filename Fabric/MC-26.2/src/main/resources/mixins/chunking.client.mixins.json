@@ -6,6 +6,7 @@
   "client": [
     "accessor.OptionInstanceAccessor",
     "accessor.ParticlePositionAccessor",
+    "accessor.SectionBlocksUpdatePacketAccessor",
     "net.ClientPacketListenerMixin",
     "net.ListenerAndPacketMixin",
     "net.PacketProcessorMixin",

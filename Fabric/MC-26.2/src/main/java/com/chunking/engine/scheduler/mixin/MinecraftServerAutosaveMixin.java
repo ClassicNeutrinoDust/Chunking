@@ -38,6 +38,12 @@ public abstract class MinecraftServerAutosaveMixin {
     @Unique
     private boolean chunking$hasAutosaveTick;
 
+    @Unique
+    private int chunking$lastFastMoveTick;
+
+    @Unique
+    private boolean chunking$hasFastMoveTick;
+
     @Inject(method = "pollTaskInternal", at = @At("RETURN"), cancellable = true)
     private void chunking$idleSlackAutosave(CallbackInfoReturnable<Boolean> cir) {
         if (cir.getReturnValueZ()
@@ -49,7 +55,8 @@ public abstract class MinecraftServerAutosaveMixin {
         if (this.chunking$hasAutosaveTick && curTick == this.chunking$lastAutosaveTick) {
             return;
         }
-        if (TaskQueue.inFlightCount() > 2) {
+        int activeWorldgen = TaskQueue.inFlightCount();
+        if (activeWorldgen > 2) {
             return;
         }
         FrameGuard gov = FrameGuard.get();
@@ -66,20 +73,20 @@ public abstract class MinecraftServerAutosaveMixin {
             for (int i = 0; i < motions.length; i++) {
                 MoveTracker.PlayerMotion m = motions[i];
                 if (m != null && m.speedXZ >= 0.8D) {
+                    this.chunking$lastFastMoveTick = curTick;
+                    this.chunking$hasFastMoveTick = true;
                     return;
                 }
             }
         }
+        if (this.chunking$hasFastMoveTick && (curTick - this.chunking$lastFastMoveTick) < 40) {
+            return;
+        }
         this.chunking$lastAutosaveTick = curTick;
         this.chunking$hasAutosaveTick = true;
-        long deadlineNs = Util.getNanos() + 2_000_000L;
-        int saved = 0;
         for (ServerLevel level : this.getAllLevels()) {
             if (((Object) level.getChunkSource().chunkMap) instanceof IdleAutosaveAccess access) {
-                while (saved < 2 && Util.getNanos() < deadlineNs && access.chunking$saveOneEagerChunkIfIdle()) {
-                    saved++;
-                }
-                if (saved >= 2 || Util.getNanos() >= deadlineNs) {
+                if (access.chunking$saveOneEagerChunkIfIdle()) {
                     return;
                 }
             }

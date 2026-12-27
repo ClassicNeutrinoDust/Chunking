@@ -123,6 +123,7 @@ public abstract class ChunkHolderMixin implements ChunkHolderLightAccess {
         int[] extraSky = null;
         int[] extraBlock = null;
         synchronized (this) {
+            this.chunking$scheduledLightUndirty = false;
             sky = this.chunking$dirtySkyLightMask.getAndSet(0L);
             block = this.chunking$dirtyBlockLightMask.getAndSet(0L);
             if (this.chunking$overflowSkySections != null && !this.chunking$overflowSkySections.isEmpty()) {
@@ -133,7 +134,6 @@ public abstract class ChunkHolderMixin implements ChunkHolderLightAccess {
                 extraBlock = this.chunking$overflowBlockSections.toIntArray();
                 this.chunking$overflowBlockSections.clear();
             }
-            this.chunking$scheduledLightUndirty = false;
         }
 
         int minSection = this.lightEngine.getMinLightSection();

@@ -38,6 +38,29 @@ public abstract class ParticleMixin {
     private static final int CHUNKING$FULL_BLOCK_LIGHT = 15728640;
 
     @Unique
+    private static final boolean CHUNKING$LAMB_DYN_LIGHTS_LOADED =
+            chunking$detectLambDynamicLights();
+
+    @Unique
+    private static volatile Thread chunking$renderThread;
+
+    @Unique
+    private static boolean chunking$detectLambDynamicLights() {
+        try {
+            net.fabricmc.loader.api.FabricLoader fl = net.fabricmc.loader.api.FabricLoader.getInstance();
+            return fl.isModLoaded("lambdynlights")
+                    || fl.isModLoaded("sodiumdynamiclights")
+                    || fl.isModLoaded("ryoamiclights")
+                    || fl.isModLoaded("lucent");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @Unique
+    private static final BlockPos.MutableBlockPos CHUNKING$RENDER_LIGHT_POS = new BlockPos.MutableBlockPos();
+
+    @Unique
     private static final ThreadLocal<BlockPos.MutableBlockPos> CHUNKING$LIGHT_POS_TL =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
@@ -57,7 +80,7 @@ public abstract class ParticleMixin {
 
     @Inject(method = "getLightCoords", at = @At("HEAD"), cancellable = true)
     private void chunking$cachedLightCoords(float partialTick, CallbackInfoReturnable<Integer> cir) {
-        if (!ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+        if (!ModConfig.CLIENT_FPS_OPTIMIZATIONS || CHUNKING$LAMB_DYN_LIGHTS_LOADED) {
             return;
         }
         int bx = Mth.floor(this.x);
@@ -73,7 +96,16 @@ public abstract class ParticleMixin {
             cir.setReturnValue(this.chunking$cachedLight);
             return;
         }
-        BlockPos.MutableBlockPos pos = CHUNKING$LIGHT_POS_TL.get().set(bx, by, bz);
+        Thread cur = Thread.currentThread();
+        Thread rt = chunking$renderThread;
+        if (rt == null) {
+            net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+            if (mc != null && mc.isSameThread()) {
+                chunking$renderThread = rt = cur;
+            }
+        }
+        BlockPos.MutableBlockPos pos = (cur == rt ? CHUNKING$RENDER_LIGHT_POS : CHUNKING$LIGHT_POS_TL.get())
+                .set(bx, by, bz);
         int light = this.level.hasChunkAt(pos)
                 ? LightCoordsUtil.getLightCoords(this.level, pos)
                 : CHUNKING$FULL_BLOCK_LIGHT;

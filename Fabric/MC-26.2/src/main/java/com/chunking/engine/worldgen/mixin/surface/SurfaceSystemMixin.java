@@ -20,6 +20,7 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.SurfaceRules;
 import net.minecraft.world.level.levelgen.SurfaceSystem;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.carver.CarvingContext;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
@@ -34,7 +35,9 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 // Batch-evaluates surface noise per chunk and fast-paths empty fluids and common stone states.
 @Mixin(SurfaceSystem.class)
@@ -183,25 +186,7 @@ public abstract class SurfaceSystemMixin {
                         noiseChunk,
                         ruleSource,
                         possibleBiomes,
-                        new FastSurface.SurfaceExtensions() {
-                            @Override
-                            public void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level) {
-                                erodedBadlandsExtension(column, x, z, height, level);
-                            }
-
-                            @Override
-                            public void frozenOcean(
-                                    int minSurfaceLevel,
-                                    Biome biome,
-                                    BlockColumn column,
-                                    BlockPos.MutableBlockPos pos,
-                                    int x,
-                                    int z,
-                                    int height
-                            ) {
-                                frozenOceanExtension(minSurfaceLevel, biome, column, pos, x, z, height);
-                            }
-                        }
+                        this.chunking$getSurfaceExtensions()
                 );
             } else {
                 original.call(randomState, biomeManager, useLegacyRandom, generationContext, protoChunk, noiseChunk, ruleSource, possibleBiomes);
@@ -225,22 +210,48 @@ public abstract class SurfaceSystemMixin {
         return fluidState == CHUNKING$EMPTY_FLUID_STATE || fluidState.isEmpty();
     }
 
-    @Inject(method = "getSurfaceDepth", at = @At("HEAD"), cancellable = true)
-    private void chunking$fastGetSurfaceDepth(int x, int z, CallbackInfoReturnable<Integer> cir) {
-        if (!ModConfig.FAST_SURFACE_RULES || !(this.noiseRandom instanceof XoroshiroPositionalAccessor xoro)) {
+    @Inject(method = "topMaterial", at = @At("HEAD"), cancellable = true)
+    private void chunking$fastTopMaterial(
+            SurfaceRules.RuleSource ruleSource,
+            CarvingContext carvingContext,
+            Function<BlockPos, Holder<Biome>> biomeGetter,
+            ChunkAccess chunk,
+            NoiseChunk noiseChunk,
+            BlockPos pos,
+            boolean hasFluid,
+            CallbackInfoReturnable<Optional<BlockState>> cir
+    ) {
+        if (!ModConfig.FAST_SURFACE_RULES) {
             return;
         }
-        SurfaceNoiseCache cache = CHUNKING$SURFACE_NOISE_CACHE.get();
-        double d;
-        if (cache.active && cache.owner == this
-                && (x >> 4) == cache.chunkX
-                && (z >> 4) == cache.chunkZ) {
-            d = cache.primaryVals[((z & 15) << 4) | (x & 15)];
-        } else {
-            d = this.surfaceNoise.getValue(x, 0.0D, z);
+        Optional<BlockState> fast = FastSurface.topMaterialFast(
+                (SurfaceSystem) (Object) this, ruleSource, carvingContext, biomeGetter, chunk, noiseChunk, pos, hasFluid);
+        if (fast != null) {
+            cir.setReturnValue(fast);
         }
-        double rand = FastSurface.fastXoroshiroDoubleAt(xoro.chunking$getSeedLo(), xoro.chunking$getSeedHi(), x, 0, z);
-        cir.setReturnValue((int) (d * 2.75D + 3.0D + rand * 0.25D));
+    }
+
+    /**
+     * @author Chunking
+     * @reason Reuse chunk-local primary surface noise values without allocating CallbackInfoReturnable<Integer> or boxing Integer 256x/chunk.
+     */
+    @Overwrite
+    public int getSurfaceDepth(int x, int z) {
+        double d;
+        if (ModConfig.FAST_SURFACE_RULES && this.noiseRandom instanceof XoroshiroPositionalAccessor xoro) {
+            SurfaceNoiseCache cache = CHUNKING$SURFACE_NOISE_CACHE.get();
+            if (cache.active && cache.owner == this
+                    && (x >> 4) == cache.chunkX
+                    && (z >> 4) == cache.chunkZ) {
+                d = cache.primaryVals[((z & 15) << 4) | (x & 15)];
+            } else {
+                d = this.surfaceNoise.getValue(x, 0.0D, z);
+            }
+            double rand = FastSurface.fastXoroshiroDoubleAt(xoro.chunking$getSeedLo(), xoro.chunking$getSeedHi(), x, 0, z);
+            return (int) (d * 2.75D + 3.0D + rand * 0.25D);
+        }
+        d = this.surfaceNoise.getValue(x, 0.0D, z);
+        return (int) (d * 2.75D + 3.0D + this.noiseRandom.at(x, 0, z).nextDouble() * 0.25D);
     }
 
     @Redirect(
@@ -290,6 +301,37 @@ public abstract class SurfaceSystemMixin {
             }
         }
         return instance.getValue(x, y, z);
+    }
+
+    @Unique
+    private FastSurface.SurfaceExtensions chunking$surfaceExtensions;
+
+    @Unique
+    private FastSurface.SurfaceExtensions chunking$getSurfaceExtensions() {
+        FastSurface.SurfaceExtensions ext = this.chunking$surfaceExtensions;
+        if (ext == null) {
+            ext = new FastSurface.SurfaceExtensions() {
+                @Override
+                public void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level) {
+                    erodedBadlandsExtension(column, x, z, height, level);
+                }
+
+                @Override
+                public void frozenOcean(
+                        int minSurfaceLevel,
+                        Biome biome,
+                        BlockColumn column,
+                        BlockPos.MutableBlockPos pos,
+                        int x,
+                        int z,
+                        int height
+                ) {
+                    frozenOceanExtension(minSurfaceLevel, biome, column, pos, x, z, height);
+                }
+            };
+            this.chunking$surfaceExtensions = ext;
+        }
+        return ext;
     }
 
     /**

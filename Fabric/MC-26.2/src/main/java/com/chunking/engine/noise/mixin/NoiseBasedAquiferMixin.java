@@ -2,12 +2,16 @@ package com.chunking.engine.noise.mixin;
 
 import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.noise.access.AquiferAccess;
+import com.chunking.engine.worldgen.mixin.accessor.random.XoroshiroPositionalAccessor;
+import com.chunking.engine.worldgen.random.XoroshiroAccess;
 import net.minecraft.core.BlockPos;
+import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
+import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import org.apache.commons.lang3.mutable.MutableDouble;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,8 +29,31 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 @Mixin(targets = "net.minecraft.world.level.levelgen.Aquifer$NoiseBasedAquifer")
 public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
     @Unique
-    private static final ThreadLocal<MutableDouble> CHUNKING$TL_MUTABLE_DOUBLE =
-            ThreadLocal.withInitial(MutableDouble::new);
+    private XoroshiroRandomSource chunking$aqRng;
+
+    @Unique
+    private MutableDouble chunking$computeMd;
+
+    @Unique
+    private RandomSource chunking$fastPositionalAt(
+            PositionalRandomFactory factory,
+            int gx,
+            int gy,
+            int gz
+    ) {
+        if (ModConfig.SIMD_NOISE && factory instanceof XoroshiroPositionalAccessor xoro) {
+            XoroshiroRandomSource rng = this.chunking$aqRng;
+            if (rng == null) {
+                rng = new XoroshiroRandomSource(0L, 0L);
+                this.chunking$aqRng = rng;
+            }
+            long lo = Mth.getSeed(gx, gy, gz) ^ xoro.chunking$getSeedLo();
+            long hi = xoro.chunking$getSeedHi();
+            ((XoroshiroAccess) rng).chunking$reset128(lo, hi);
+            return rng;
+        }
+        return factory.at(gx, gy, gz);
+    }
 
     @Unique
     private static final double CHUNKING$FLOW_SIM = 1.0D - (double) (144 - 100) / 25.0D;
@@ -131,9 +158,31 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
         if (!ModConfig.SIMD_NOISE) {
             return new MutableDouble(initialValue);
         }
-        MutableDouble md = CHUNKING$TL_MUTABLE_DOUBLE.get();
-        md.setValue(initialValue);
+        MutableDouble md = this.chunking$computeMd;
+        if (md == null) {
+            md = new MutableDouble(initialValue);
+            this.chunking$computeMd = md;
+        } else {
+            md.setValue(initialValue);
+        }
         return md;
+    }
+
+    @Redirect(
+            method = "computeSubstance",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/levelgen/PositionalRandomFactory;at(III)Lnet/minecraft/util/RandomSource;"
+            ),
+            require = 0
+    )
+    private RandomSource chunking$reuseAquiferPositionalRandom(
+            PositionalRandomFactory factory,
+            int gx,
+            int gy,
+            int gz
+    ) {
+        return chunking$fastPositionalAt(factory, gx, gy, gz);
     }
 
     @Override
@@ -143,6 +192,9 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
 
     @Override
     public boolean chunking$isGlobalFluidAirRange(int bx, int minY, int maxY, int bz) {
+        if (!this.globalFluidPicker.getClass().getName().startsWith("net.minecraft.")) {
+            return false;
+        }
         BlockState low = this.globalFluidPicker.computeFluid(bx, minY, bz).at(minY);
         if (!low.is(Blocks.AIR)) {
             return false;
@@ -167,7 +219,8 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
         tl.owner = null;
         tl.allEqual = false;
         tl.candCount = 0;
-        if (net.minecraft.SharedConstants.DEBUG_DISABLE_FLUID_GENERATION) {
+        if (net.minecraft.SharedConstants.DEBUG_DISABLE_FLUID_GENERATION
+                || !this.globalFluidPicker.getClass().getName().startsWith("net.minecraft.")) {
             return tl.cacheBoxResult(this, x0, y0, z0, cw, ch, null);
         }
         int endY = y0 + ch - 1;
@@ -187,12 +240,14 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
         if (endY > this.skipSamplingAboveY) {
             return tl.cacheBoxResult(this, x0, y0, z0, cw, ch, null);
         }
-        int gxLo = (x0 - 5) >> 4;
-        int gxHi = ((x0 + cw - 6) >> 4) + 1;
+        int x1 = x0 + cw - 1;
+        int z1 = z0 + cw - 1;
+        int gxLo = Math.min((x0 - 5) >> 4, (x1 - 5) >> 4);
+        int gxHi = Math.max((x0 - 5) >> 4, (x1 - 5) >> 4) + 1;
         int gyLo = Math.floorDiv(y0 + 1, 12) - 1;
         int gyHi = Math.floorDiv(endY + 1, 12) + 1;
-        int gzLo = (z0 - 5) >> 4;
-        int gzHi = ((z0 + cw - 6) >> 4) + 1;
+        int gzLo = Math.min((z0 - 5) >> 4, (z1 - 5) >> 4);
+        int gzHi = Math.max((z0 - 5) >> 4, (z1 - 5) >> 4) + 1;
 
         int gridSizeY = this.aquiferLocationCache.length / (this.gridSizeX * this.gridSizeZ);
         if (gxLo < this.minGridX || gxHi >= this.minGridX + this.gridSizeX
@@ -213,15 +268,13 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
             return tl.cacheBoxResult(this, x0, y0, z0, cw, ch, null);
         }
         boolean sameWindow = (nx == 2 && ny == 3 && nz == 2);
-        int gxLoAll = (x0 + cw - 6) >> 4;
-        int gxHiAll = ((x0 - 5) >> 4) + 1;
+        int gxLoAll = Math.max((x0 - 5) >> 4, (x1 - 5) >> 4);
+        int gxHiAll = Math.min((x0 - 5) >> 4, (x1 - 5) >> 4) + 1;
         int gyLoAll = Math.floorDiv(endY + 1, 12) - 1;
         int gyHiAll = Math.floorDiv(y0 + 1, 12) + 1;
-        int gzLoAll = (z0 + cw - 6) >> 4;
-        int gzHiAll = ((z0 - 5) >> 4) + 1;
+        int gzLoAll = Math.max((z0 - 5) >> 4, (z1 - 5) >> 4);
+        int gzHiAll = Math.min((z0 - 5) >> 4, (z1 - 5) >> 4) + 1;
         int minOfMaxD2 = Integer.MAX_VALUE;
-        int x1 = x0 + cw - 1;
-        int z1 = z0 + cw - 1;
         int k = 0;
         for (int gx = gxLo; gx <= gxHi; gx++) {
             boolean commonX = gx >= gxLoAll && gx <= gxHiAll;
@@ -231,7 +284,7 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
                     int idx = this.chunking$getIndex(gx, gy, gz);
                     long loc = this.aquiferLocationCache[idx];
                     if (loc == Long.MAX_VALUE) {
-                        RandomSource rng = this.positionalRandomFactory.at(gx, gy, gz);
+                        RandomSource rng = chunking$fastPositionalAt(this.positionalRandomFactory, gx, gy, gz);
                         int rx = (gx << 4) + rng.nextInt(10);
                         int ry = gy * 12 + rng.nextInt(9);
                         int rz = (gz << 4) + rng.nextInt(10);
@@ -371,6 +424,14 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
     private void chunking$detectBarrierNoiseChunkDep(org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
         if (this.barrierNoise == null) {
             return;
+        }
+        // Fast-path common vanilla leaves to avoid per-chunk mapAll allocation.
+        if (com.chunking.engine.base.compat.ModCompat.isVanillaClass(this.barrierNoise.getClass())) {
+            String simple = this.barrierNoise.getClass().getSimpleName();
+            if ("Noise".equals(simple) || "Constant".equals(simple) || "Zero".equals(simple)) {
+                this.chunking$barrierNeedsChunk = false;
+                return;
+            }
         }
         boolean[] found = new boolean[1];
         try {
@@ -779,13 +840,15 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
                             barrierNeedsChunk ? noiseChunk : tl.barrierCtx.set(bx, by, bz);
                     md.setValue(Double.NaN);
                     double dens = fullVals[cellIdx];
-                    double p12 = sim12 * this.chunking$calculatePressure(pCtx, md, s1, s2);
-                    if (dens + p12 > 0.0D) {
-                        outStates[cellIdx] = null;
-                        continue;
+                    if (!s1.equals(s2)) {
+                        double p12 = sim12 * this.chunking$calculatePressure(pCtx, md, s1, s2);
+                        if (dens + p12 > 0.0D) {
+                            outStates[cellIdx] = null;
+                            continue;
+                        }
                     }
                     double sim13 = 1.0D - (double) (d3 - d1) / 25.0D;
-                    if (sim13 > 0.0D) {
+                    if (sim13 > 0.0D && !s1.equals(s3)) {
                         double p13 = sim12 * sim13 * this.chunking$calculatePressure(pCtx, md, s1, s3);
                         if (dens + p13 > 0.0D) {
                             outStates[cellIdx] = null;
@@ -793,7 +856,7 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
                         }
                     }
                     double sim23 = 1.0D - (double) (d3 - d2) / 25.0D;
-                    if (sim23 > 0.0D) {
+                    if (sim23 > 0.0D && !s2.equals(s3)) {
                         double p23 = sim12 * sim23 * this.chunking$calculatePressure(pCtx, md, s2, s3);
                         if (dens + p23 > 0.0D) {
                             outStates[cellIdx] = null;

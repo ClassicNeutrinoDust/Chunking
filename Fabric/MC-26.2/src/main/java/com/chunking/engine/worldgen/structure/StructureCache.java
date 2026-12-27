@@ -4,8 +4,8 @@ import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.AbstractLong2BooleanMap;
 import it.unimi.dsi.fastutil.longs.AbstractLong2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2BooleanFunction;
-import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2BooleanLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMaps;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
@@ -30,30 +30,14 @@ public final class StructureCache {
         }
 
         private static final class Stripe extends StripePad {
-            final Long2ObjectOpenHashMap<Object2IntMap<Structure>> map = new Long2ObjectOpenHashMap<>(64);
-            final long[] ring = new long[RING_CAP_PER_STRIPE];
-            int head;
-            boolean full;
+            final Long2ObjectLinkedOpenHashMap<Object2IntMap<Structure>> map = new Long2ObjectLinkedOpenHashMap<>(64);
             @SuppressWarnings("unused")
             long q0, q1, q2, q3, q4, q5, q6, q7;
 
             Object2IntMap<Structure> putBounded(long key, Object2IntMap<Structure> val) {
-                Object2IntMap<Structure> prev = this.map.put(key, val);
-                if (prev == null) {
-                    int idx = this.head;
-                    if (this.full) {
-                        long expired = this.ring[idx];
-                        if (expired != key) {
-                            this.map.remove(expired);
-                        }
-                    }
-                    this.ring[idx] = key;
-                    idx++;
-                    if (idx >= RING_CAP_PER_STRIPE) {
-                        idx = 0;
-                        this.full = true;
-                    }
-                    this.head = idx;
+                Object2IntMap<Structure> prev = this.map.putAndMoveToLast(key, val);
+                if (prev == null && this.map.size() > RING_CAP_PER_STRIPE) {
+                    this.map.removeFirst();
                 }
                 return prev;
             }
@@ -148,36 +132,17 @@ public final class StructureCache {
         }
 
         private static final class Stripe extends StripePad {
-            final Long2BooleanOpenHashMap map = new Long2BooleanOpenHashMap(32);
-            final long[] ring = new long[RING_CAP_PER_STRIPE];
-            int head;
-            boolean full;
+            final Long2BooleanLinkedOpenHashMap map = new Long2BooleanLinkedOpenHashMap(32);
             volatile int size;
             @SuppressWarnings("unused")
             long q0, q1, q2, q3, q4, q5, q6, q7;
 
             boolean putBounded(long key, boolean val) {
-                int before = this.map.size();
-                boolean prev = this.map.put(key, val);
-                int after = this.map.size();
-                if (after > before) {
-                    int idx = this.head;
-                    if (this.full) {
-                        long expired = this.ring[idx];
-                        if (expired != key) {
-                            this.map.remove(expired);
-                        }
-                    }
-                    this.ring[idx] = key;
-                    idx++;
-                    if (idx >= RING_CAP_PER_STRIPE) {
-                        idx = 0;
-                        this.full = true;
-                    }
-                    this.head = idx;
-                    after = this.map.size();
+                boolean prev = this.map.putAndMoveToLast(key, val);
+                if (this.map.size() > RING_CAP_PER_STRIPE) {
+                    this.map.removeFirstBoolean();
                 }
-                this.size = after;
+                this.size = this.map.size();
                 return prev;
             }
         }

@@ -51,28 +51,14 @@ import java.util.stream.LongStream;
 @Mixin(PalettedContainer.class)
 public abstract class PalettedContainerMixin<T> implements PalettedContainerAccess<T> {
     @Shadow
+    private volatile PalettedContainer.Data<T> data;
+
+    @Shadow
     @Final
     private Strategy<T> strategy;
 
     @Unique
-    private static final MethodHandle CHUNKING$DATA_GETTER = chunking$resolveDataGetter();
-
-    @Unique
     private static final MethodHandle CHUNKING$SINGLE_VAL_SETTER = chunking$resolveSingleValSetter();
-
-    @Unique
-    private static MethodHandle chunking$resolveDataGetter() {
-        try {
-            MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(PalettedContainer.class, MethodHandles.lookup());
-            for (Field f : PalettedContainer.class.getDeclaredFields()) {
-                if (f.getType().getSimpleName().equals("Data")) {
-                    return lookup.unreflectGetter(f).asType(MethodType.methodType(Object.class, Object.class));
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
 
     @Unique
     private static MethodHandle chunking$resolveSingleValSetter() {
@@ -130,9 +116,6 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
         if (palette instanceof HashMapPalette<E> hash) {
             return hash.valueFor(id);
         }
-        if (palette instanceof SingleValuePalette<E> single) {
-            return single.valueFor(id);
-        }
         return palette.valueFor(id);
     }
 
@@ -163,12 +146,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
      */
     @Overwrite
     public T get(int index) {
-        PalettedDataAccess<T> d;
-        try {
-            d = chunking$data();
-        } catch (Throwable t) {
-            throw new IllegalStateException("PalettedContainer data unavailable", t);
-        }
+        PalettedDataAccess<T> d = chunking$data();
         BitStorage storage = d.chunking$storage();
         Palette<T> palette = d.chunking$palette();
         if (storage instanceof ZeroBitStorage) {
@@ -187,6 +165,15 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
                 id = (int) ((simple.getRaw()[index >>> 5] >>> ((index & 31) << 1)) & 3L);
             } else if (bits == 1) {
                 id = (int) ((simple.getRaw()[index >>> 6] >>> (index & 63)) & 1L);
+            } else if (bits == 5 && (index & ~4095) == 0) {
+                int cellIndex = (index * 5462) >>> 16;
+                id = (int) ((simple.getRaw()[cellIndex] >>> ((index - cellIndex * 12) * 5)) & 31L);
+            } else if (bits == 6 && (index & ~4095) == 0) {
+                int cellIndex = (index * 6554) >>> 16;
+                id = (int) ((simple.getRaw()[cellIndex] >>> ((index - cellIndex * 10) * 6)) & 63L);
+            } else if (bits == 7 && (index & ~4095) == 0) {
+                int cellIndex = (index * 7282) >>> 16;
+                id = (int) ((simple.getRaw()[cellIndex] >>> ((index - cellIndex * 9) * 7)) & 127L);
             } else {
                 id = simple.get(index);
             }
@@ -220,7 +207,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     @Override
     public boolean chunking$trySetUniformSingleValue(T value) {
-        if (value == null || CHUNKING$DATA_GETTER == null) {
+        if (value == null) {
             return false;
         }
         try {
@@ -250,9 +237,6 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     @Override
     public T chunking$getSingleUniformValue() {
-        if (CHUNKING$DATA_GETTER == null) {
-            return null;
-        }
         try {
             PalettedDataAccess<T> d = chunking$data();
             if (d.chunking$storage() instanceof ZeroBitStorage) {
@@ -329,16 +313,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             Consumer<T> nonAirOverwriteHandler
     ) {
-        if (CHUNKING$DATA_GETTER == null) {
-            return -1;
-        }
-        PalettedDataAccess<T> d;
-        try {
-            Object raw = CHUNKING$DATA_GETTER.invokeExact((Object) this);
-            d = (PalettedDataAccess<T>) raw;
-        } catch (Throwable t) {
-            return -1;
-        }
+        PalettedDataAccess<T> d = chunking$data();
         if (d.chunking$storage() instanceof ZeroBitStorage && d.chunking$palette().valueFor(0) == value) {
             return 0;
         }
@@ -466,9 +441,8 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     @Unique
     @SuppressWarnings("unchecked")
-    private PalettedDataAccess<T> chunking$data() throws Throwable {
-        Object raw = CHUNKING$DATA_GETTER.invokeExact((Object) this);
-        return (PalettedDataAccess<T>) raw;
+    private PalettedDataAccess<T> chunking$data() {
+        return (PalettedDataAccess<T>) (Object) this.data;
     }
 
     @Override
@@ -478,14 +452,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     @Override
     public PalettedDataAccess<T> chunking$dataAccess() {
-        if (CHUNKING$DATA_GETTER == null) {
-            return null;
-        }
-        try {
-            return chunking$data();
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return chunking$data();
     }
 
     @Override
@@ -504,43 +471,38 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             Consumer<T> nonAirOverwriteHandler
     ) {
-        if (CHUNKING$DATA_GETTER == null) {
-            return -1L;
-        }
-        PalettedDataAccess<T> d;
-        try {
-            d = chunking$data();
-        } catch (Throwable t) {
-            return -1L;
-        }
+        PalettedDataAccess<T> d = chunking$data();
         Palette<T> curPal = d.chunking$palette();
         PaletteResize<T> resize = (PaletteResize<T>) (Object) this;
         int defaultId;
         int airId;
         int fluidId = -1;
         try {
+            PalettedDataAccess<T> dAfterDefault;
             if (curPal == this.chunking$idCachePalette
                     && defaultVal == this.chunking$idCacheDefVal
                     && airValue == this.chunking$idCacheAirVal) {
                 defaultId = this.chunking$idCacheDefId;
                 airId = this.chunking$idCacheAirId;
+                dAfterDefault = d;
             } else {
                 defaultId = curPal.idFor(defaultVal, resize);
-                d = chunking$data();
-                airId = d.chunking$palette().idFor(airValue, resize);
-                d = chunking$data();
+                dAfterDefault = chunking$data();
+                airId = dAfterDefault.chunking$palette().idFor(airValue, resize);
             }
             if (fluidVal != null && fluidVal != airValue) {
-                fluidId = d.chunking$palette().idFor(fluidVal, resize);
+                fluidId = chunking$data().chunking$palette().idFor(fluidVal, resize);
             }
             PalettedDataAccess<T> dAfter = chunking$data();
-            if (dAfter != d) {
+            if (dAfter != dAfterDefault) {
                 d = dAfter;
                 airId = d.chunking$palette().idFor(airValue, resize);
                 defaultId = d.chunking$palette().idFor(defaultVal, resize);
                 if (fluidVal != null && fluidVal != airValue) {
                     fluidId = d.chunking$palette().idFor(fluidVal, resize);
                 }
+            } else {
+                d = dAfter;
             }
         } catch (Throwable t) {
             return -1L;
@@ -662,15 +624,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             int[] outExtraCounts
     ) {
-        if (CHUNKING$DATA_GETTER == null) {
-            return -1;
-        }
-        PalettedDataAccess<T> d;
-        try {
-            d = chunking$data();
-        } catch (Throwable t) {
-            return -1;
-        }
+        PalettedDataAccess<T> d = chunking$data();
         Palette<T> curPal = d.chunking$palette();
         PaletteResize<T> resize = (PaletteResize<T>) (Object) this;
         int airId;

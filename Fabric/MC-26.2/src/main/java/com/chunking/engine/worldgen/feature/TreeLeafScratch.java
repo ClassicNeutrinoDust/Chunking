@@ -14,6 +14,7 @@ public final class TreeLeafScratch {
     public byte[] queuedMask = new byte[1024];
     public final BlockPos.MutableBlockPos curPos = new BlockPos.MutableBlockPos();
     public final BlockPos.MutableBlockPos nbPos = new BlockPos.MutableBlockPos();
+    public final net.minecraft.world.level.chunk.ChunkAccess[] grid = new net.minecraft.world.level.chunk.ChunkAccess[9];
     public boolean inUse;
 
     public TreeLeafScratch() {

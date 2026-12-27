@@ -18,15 +18,46 @@ public final class ThreadHints {
     private static final int THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
     private static final int THREAD_PRIORITY_LOWEST = -2;
     private static final int THREAD_PRIORITY_BELOW_NORMAL = -1;
+    private static final int THREAD_PRIORITY_NORMAL = 0;
+    private static final String CLIENT_WORKER_PRIORITY_MODE =
+            System.getProperty("chunking.client_worker_priority", "normal").trim().toLowerCase(Locale.ROOT);
+    private static final int CLIENT_WINDOWS_PRIORITY = resolveClientWindowsPriority();
+    private static final int CLIENT_JAVA_PRIORITY = resolveClientJavaPriority();
+
+    private static int resolveClientWindowsPriority() {
+        if ("normal".equals(CLIENT_WORKER_PRIORITY_MODE)) {
+            return THREAD_PRIORITY_NORMAL;
+        }
+        if ("lowest".equals(CLIENT_WORKER_PRIORITY_MODE)) {
+            return THREAD_PRIORITY_LOWEST;
+        }
+        return THREAD_PRIORITY_BELOW_NORMAL;
+    }
+
+    private static int resolveClientJavaPriority() {
+        if ("normal".equals(CLIENT_WORKER_PRIORITY_MODE)) {
+            return Thread.NORM_PRIORITY;
+        }
+        if ("lowest".equals(CLIENT_WORKER_PRIORITY_MODE)) {
+            return Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 3);
+        }
+        return Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
+    }
+
+    public static int clientWorkerJavaPriority() {
+        return CLIENT_JAVA_PRIORITY;
+    }
 
     private static final int QOS_CLASS_USER_INITIATED = 0x19;
     private static final int QOS_CLASS_DEFAULT = 0x15;
     private static final int QOS_CLASS_UTILITY = 0x11;
 
     private static final String MODE_P_THEN_ANY = "p_then_any";
+    private static final String MODE_P_THEN_E = "p_then_e";
     private static final String MODE_P_ALL = "p_all";
     private static final String MODE_HINT_ONLY = "hint_only";
 
+    private static final String CLIENT_MODE_HYBRID_ECORE = "hybrid_ecore";
     private static final String CLIENT_MODE_ECO_QOS = "eco_qos";
     private static final String CLIENT_MODE_HYBRID_RESERVE = "hybrid_reserve";
     private static final String CLIENT_MODE_E_CORES = "e_cores";
@@ -184,48 +215,55 @@ public final class ThreadHints {
         setPowerThrottlingState(THREAD_POWER_THROTTLING_EXECUTION_SPEED);
     }
 
-    // Configures safepoint-safe client background scheduling: Java priority NORM_PRIORITY - 1 (4) and
-    // Windows THREAD_PRIORITY_BELOW_NORMAL (-1) with zero hard CPU-set pinning and without Windows 11
-    // EcoQoS throttling (which starves runnable JVM threads during safepoints and causes 20-90 ms
-    // Time-To-Safepoint priority inversion on the Render and Server threads).
+    // Configures safepoint-safe client background scheduling: EcoQoS is ALWAYS disabled (preventing
+    // 20-122 ms Windows 11 Time-To-Safepoint freezes), while OS thread priority defaults to
+    // NORMAL (0 / Java 5) so workers keep full scheduling responsiveness unless explicitly lowered
+    // via -Dchunking.client_worker_priority=below_normal|lowest.
     public static void enableClientBackgroundEcoQos() {
+        preferHighPerformanceCurrentThread();
         try {
-            Thread.currentThread().setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+            Thread.currentThread().setPriority(CLIENT_JAVA_PRIORITY);
         } catch (Throwable ignored) {
         }
         if (WINDOWS_PRIORITY_AVAILABLE) {
-            setWindowsThreadPriority(THREAD_PRIORITY_BELOW_NORMAL);
+            setWindowsThreadPriority(CLIENT_WINDOWS_PRIORITY);
         }
-        if (MACOS_QOS_AVAILABLE) {
+        if (MACOS_QOS_AVAILABLE && CLIENT_WINDOWS_PRIORITY < THREAD_PRIORITY_NORMAL) {
             setMacOsQos(QOS_CLASS_UTILITY);
         }
     }
 
     private static String resolvePCoreMode() {
-        String raw = System.getProperty("chunking.p_core_mode", MODE_P_THEN_ANY);
+        // Dedicated servers default to p_then_any (P-primaries -> E-cores -> overflow) for scaling;
+        // live clients default to hint_only (no SetThreadSelectedCpuSets pinning) so Windows 11 ITD
+        // schedules Render, Server, Sodium, GPU driver, and BELOW_NORMAL workers without CPU-set stalls.
+        String fallback = ModConfig.isClientEnvironment() ? MODE_HINT_ONLY : MODE_P_THEN_ANY;
+        String raw = System.getProperty("chunking.p_core_mode", fallback);
         if (raw == null) {
-            return MODE_P_THEN_ANY;
+            return fallback;
         }
         String mode = raw.trim().toLowerCase(Locale.ROOT);
-        if (MODE_P_ALL.equals(mode) || MODE_HINT_ONLY.equals(mode)) {
+        if (MODE_P_ALL.equals(mode) || MODE_P_THEN_E.equals(mode) || MODE_HINT_ONLY.equals(mode)) {
             return mode;
         }
-        return MODE_P_THEN_ANY;
+        return fallback;
     }
 
     private static String resolveClientWorkerAffinity() {
-        String raw = System.getProperty("chunking.client_worker_affinity", CLIENT_MODE_ECO_QOS);
+        String raw = System.getProperty("chunking.client_worker_affinity", CLIENT_MODE_HYBRID_ECORE);
         if (raw == null) {
-            return CLIENT_MODE_ECO_QOS;
+            return CLIENT_MODE_HYBRID_ECORE;
         }
         String mode = raw.trim().toLowerCase(Locale.ROOT);
         if (CLIENT_MODE_HYBRID_RESERVE.equals(mode)
+                || CLIENT_MODE_HYBRID_ECORE.equals(mode)
+                || CLIENT_MODE_ECO_QOS.equals(mode)
                 || CLIENT_MODE_E_CORES.equals(mode)
                 || CLIENT_MODE_UNPINNED.equals(mode)
                 || MODE_P_THEN_ANY.equals(mode)) {
             return mode;
         }
-        return CLIENT_MODE_ECO_QOS;
+        return CLIENT_MODE_HYBRID_ECORE;
     }
 
     // Applies tier-based CPU core affinity for a worker pool slot using CpuTopology. Modes via
@@ -240,12 +278,36 @@ public final class ThreadHints {
             enableClientBackgroundEcoQos();
             return;
         }
-        preferHighPerformanceCurrentThread();
+        if (ModConfig.isClientEnvironment()) {
+            enableClientBackgroundEcoQos();
+        } else {
+            preferHighPerformanceCurrentThread();
+        }
         CpuTopology topology = CpuTopology.get();
         if (!ModConfig.PREFER_P_CORES || !topology.isAvailable() || MODE_HINT_ONLY.equals(P_CORE_MODE)) {
             return;
         }
         if (ModConfig.isClientEnvironment() && topology.isHybrid() && topology.eCoreCount() > 0) {
+            if (CLIENT_MODE_HYBRID_ECORE.equals(CLIENT_WORKER_AFFINITY)) {
+                // Keep EcoQoS OFF (safepoint-safe) with resolved client background priority on E-cores.
+                if (topology.eCoreCount() >= 4 && workerSlotIndex < topology.eCoreCount()) {
+                    selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
+                } else if (topology.eCoreCount() >= 4) {
+                    int[] pPrimary = topology.pCorePrimaryIds();
+                    int[] eIds = topology.eCoreIds();
+                    int reservedP = Math.min(2, pPrimary.length);
+                    int spillP = Math.max(0, pPrimary.length - reservedP);
+                    int[] merged = new int[eIds.length + spillP];
+                    System.arraycopy(eIds, 0, merged, 0, eIds.length);
+                    if (spillP > 0) {
+                        System.arraycopy(pPrimary, reservedP, merged, eIds.length, spillP);
+                    }
+                    selectCpuIds(merged, QOS_CLASS_UTILITY);
+                } else {
+                    clearCpuSelection(topology.allIds());
+                }
+                return;
+            }
             if (CLIENT_MODE_E_CORES.equals(CLIENT_WORKER_AFFINITY)) {
                 selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
                 return;
@@ -255,15 +317,53 @@ public final class ThreadHints {
                 return;
             }
             if (CLIENT_MODE_HYBRID_RESERVE.equals(CLIENT_WORKER_AFFINITY)) {
-                int reserve = Math.min(4, Math.max(2, topology.pCoreCount() / 2));
-                int clientPSlots = Math.max(1, topology.pCoreCount() - reserve);
-                if (workerSlotIndex >= 0 && workerSlotIndex < clientPSlots) {
-                    selectCpuIds(topology.pCoreAllIds(), QOS_CLASS_USER_INITIATED);
+                // Reserve 1-2 physical P-cores (and their SMT siblings) exclusively for Render/Server,
+                // then fill spare physical P-core primaries first, E-cores second, spare P-core SMT
+                // siblings third, and unpinned overflow beyond that — all at client background priority
+                // with EcoQoS OFF so Render/Sodium/Server always preempt workers instantly.
+                int[] pPrimary = topology.pCorePrimaryIds();
+                int[] pSmt = topology.pCoreSmtIds();
+                int[] eIds = topology.eCoreIds();
+                int reservedP = pPrimary.length >= 4 ? 2 : (pPrimary.length >= 2 ? 1 : 0);
+                int sparePPrimCount = Math.max(0, pPrimary.length - reservedP);
+                int reservedSmt = Math.min(reservedP, pSmt.length);
+                int sparePSmtCount = Math.max(0, pSmt.length - reservedSmt);
+                int physicalPoolCount = sparePPrimCount + eIds.length;
+                if (workerSlotIndex >= 0 && workerSlotIndex < sparePPrimCount) {
+                    int[] sparePPrim = new int[sparePPrimCount];
+                    System.arraycopy(pPrimary, reservedP, sparePPrim, 0, sparePPrimCount);
+                    selectCpuIds(sparePPrim, QOS_CLASS_USER_INITIATED);
+                } else if (workerSlotIndex >= 0 && workerSlotIndex < physicalPoolCount) {
+                    selectCpuIds(eIds, QOS_CLASS_UTILITY);
+                } else if (workerSlotIndex >= 0 && workerSlotIndex < physicalPoolCount + sparePSmtCount) {
+                    int[] sparePAll = new int[sparePPrimCount + sparePSmtCount];
+                    System.arraycopy(pPrimary, reservedP, sparePAll, 0, sparePPrimCount);
+                    System.arraycopy(pSmt, reservedSmt, sparePAll, sparePPrimCount, sparePSmtCount);
+                    selectCpuIds(sparePAll, QOS_CLASS_USER_INITIATED);
                 } else {
-                    selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
+                    clearCpuSelection(topology.allIds());
                 }
                 return;
             }
+        }
+        if ((MODE_P_THEN_E.equals(P_CORE_MODE)
+                || (MODE_P_THEN_ANY.equals(P_CORE_MODE) && !ModConfig.isClientEnvironment()))
+                && topology.isHybrid()
+                && topology.eCoreCount() > 0) {
+            if (!ModConfig.isClientEnvironment()
+                    && MODE_P_THEN_ANY.equals(P_CORE_MODE)
+                    && totalWorkers > topology.pCoreCount() + topology.eCoreCount()) {
+                clearCpuSelection(topology.allIds());
+                return;
+            }
+            if (workerSlotIndex >= 0 && workerSlotIndex < topology.pCoreCount()) {
+                selectCpuIds(topology.pCorePrimaryIds(), QOS_CLASS_USER_INITIATED);
+            } else if (workerSlotIndex < topology.pCoreCount() + topology.eCoreCount()) {
+                selectCpuIds(topology.eCoreIds(), QOS_CLASS_USER_INITIATED);
+            } else {
+                clearCpuSelection(topology.allIds());
+            }
+            return;
         }
         int pSlotLimit = MODE_P_ALL.equals(P_CORE_MODE) ? topology.pCoreLogicalCount() : topology.pCoreCount();
         if (workerSlotIndex >= 0 && workerSlotIndex < pSlotLimit) {
@@ -274,21 +374,67 @@ public final class ThreadHints {
     }
 
     // Disables EcoQoS and steers the calling thread onto P-core logical CPUs when hybrid topology is
-    // available (on live clients in eco_qos mode, disables EcoQoS without hard CPU-set pinning).
+    // available. In hybrid_reserve client mode, steers Render/Server strictly onto the reserved
+    // P-cores so they are 100% disjoint from worker P-cores (eliminating L1/L2 thrashing).
     public static void preferPCoreCurrentThread() {
         preferHighPerformanceCurrentThread();
-        if (ModConfig.isClientEnvironment() && CLIENT_MODE_ECO_QOS.equals(CLIENT_WORKER_AFFINITY)) {
+        if (ModConfig.isClientEnvironment()
+                && (CLIENT_MODE_ECO_QOS.equals(CLIENT_WORKER_AFFINITY)
+                || CLIENT_MODE_UNPINNED.equals(CLIENT_WORKER_AFFINITY))) {
             return;
         }
         CpuTopology topology = CpuTopology.get();
         if (ModConfig.PREFER_P_CORES && topology.isHybrid() && !MODE_HINT_ONLY.equals(P_CORE_MODE)) {
-            selectCpuIds(topology.pCoreAllIds(), QOS_CLASS_USER_INITIATED);
+            int[] pPrimary = topology.pCorePrimaryIds();
+            int[] pSmt = topology.pCoreSmtIds();
+            int[] pIds;
+            if (pPrimary.length >= 4) {
+                // Exclude CPU 0 (and its SMT sibling) to avoid OS/DPC interrupts while letting
+                // Render/Server migrate freely across all remaining P-cores.
+                int primKeep = pPrimary.length - 1;
+                int smtStart = (pSmt.length == pPrimary.length) ? 1 : 0;
+                int smtKeep = Math.max(0, pSmt.length - smtStart);
+                pIds = new int[primKeep + smtKeep];
+                System.arraycopy(pPrimary, 1, pIds, 0, primKeep);
+                if (smtKeep > 0) {
+                    System.arraycopy(pSmt, smtStart, pIds, primKeep, smtKeep);
+                }
+            } else if (ModConfig.isClientEnvironment() && CLIENT_MODE_HYBRID_RESERVE.equals(CLIENT_WORKER_AFFINITY)) {
+                int reservedP = pPrimary.length >= 2 ? 1 : 0;
+                if (reservedP > 0) {
+                    int[] reserved = new int[reservedP];
+                    System.arraycopy(pPrimary, 0, reserved, 0, reservedP);
+                    pIds = reserved;
+                } else {
+                    pIds = topology.pCoreAllIds();
+                }
+            } else if (ModConfig.isClientEnvironment() && CLIENT_MODE_HYBRID_ECORE.equals(CLIENT_WORKER_AFFINITY)) {
+                pIds = pPrimary;
+            } else {
+                pIds = topology.pCoreAllIds();
+            }
+            selectCpuIds(pIds.length > 0 ? pIds : topology.pCoreAllIds(), QOS_CLASS_USER_INITIATED);
         }
     }
 
     // Steers background work (e.g. compression/Deflate) onto spare E-cores without EcoQoS throttling.
     // No-op in hint_only mode for clean A/B comparison.
     public static void preferBackgroundECoreCurrentThread() {
+        if (!ModConfig.isClientEnvironment()) {
+            preferHighPerformanceCurrentThread();
+            if (MODE_HINT_ONLY.equals(P_CORE_MODE)) {
+                return;
+            }
+            CpuTopology topology = CpuTopology.get();
+            if (ModConfig.PREFER_P_CORES && topology.eCoreCount() > 0) {
+                if (ModConfig.WORLDGEN_WORKERS >= topology.pCoreCount() + topology.eCoreCount() - 2) {
+                    clearCpuSelection(topology.allIds());
+                    return;
+                }
+                selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
+            }
+            return;
+        }
         if (MODE_HINT_ONLY.equals(P_CORE_MODE)) {
             return;
         }

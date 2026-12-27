@@ -61,7 +61,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -79,13 +79,38 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     private static final AtomicInteger CHUNKING$SAVE_SERIALIZER_IDS = new AtomicInteger(1);
 
     @Unique
-    private static final ThreadLocal<Long> CHUNKING$SAVING_CHUNK_POS = new ThreadLocal<>();
+    private static final Object CHUNKING$CLIENT_SAVE_POOL_LOCK = new Object();
 
     @Unique
-    private static final ThreadLocal<SerializableChunkData> CHUNKING$SAVING_CHUNK_DATA = new ThreadLocal<>();
+    private static volatile ExecutorService chunking$sharedClientSaveSerializer;
 
     @Unique
-    private static final ThreadLocal<CompletableFuture<CompoundTag>> CHUNKING$SAVE_TAG_FUTURE = new ThreadLocal<>();
+    private static final Object CHUNKING$SERVER_SAVE_POOL_LOCK = new Object();
+
+    @Unique
+    private static volatile ExecutorService chunking$sharedServerSaveSerializer;
+
+    @Unique
+    private static final Object CHUNKING$LIGHT_POOL_LOCK = new Object();
+
+    @Unique
+    private static volatile ExecutorService chunking$sharedLightPool;
+
+    // Single-thread save() state fields (no per-save ThreadLocalMap churn on Server thread).
+    @Unique
+    private boolean chunking$hasSavingChunkPos;
+
+    @Unique
+    private long chunking$savingChunkPos;
+
+    @Unique
+    private SerializableChunkData chunking$savingChunkData;
+
+    @Unique
+    private boolean chunking$savingChunkHasAttachments;
+
+    @Unique
+    private CompletableFuture<CompoundTag> chunking$saveTagFuture;
 
     @Shadow
     @Final
@@ -126,6 +151,19 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     @Shadow
     @Final
     private AtomicInteger activeChunkWrites;
+
+    @Shadow
+    @Final
+    private net.minecraft.server.level.ThreadedLevelLightEngine lightEngine;
+
+    @Unique
+    private boolean chunking$inProcessUnloads;
+
+    @Unique
+    private java.util.ArrayList<ChunkPos> chunking$deferredLightUnloads;
+
+    @Unique
+    private Operation<Void> chunking$deferredLightUpdateOp;
 
     @Unique
     private static final int CHUNKING$TYPE_RING_CAP = 8_192;
@@ -194,6 +232,91 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         }
     }
 
+    @WrapMethod(method = "allChunksWithAtLeastStatus")
+    private java.util.stream.Stream<ChunkHolder> chunking$threadSafeAllChunksWithAtLeastStatus(
+            net.minecraft.world.level.chunk.status.ChunkStatus status,
+            Operation<java.util.stream.Stream<ChunkHolder>> original
+    ) {
+        net.minecraft.server.MinecraftServer server = this.level != null ? this.level.getServer() : null;
+        if (server != null && Thread.currentThread() == server.getRunningThread()) {
+            return original.call(status);
+        }
+        HolderTable<ChunkHolder> conc = this.chunking$visibleConcurrent;
+        if (conc != null) {
+            int maxLevel = net.minecraft.server.level.ChunkLevel.byStatus(status);
+            return conc.snapshotValues().stream().filter(h -> h.getTicketLevel() <= maxLevel);
+        }
+        return original.call(status);
+    }
+
+    @WrapMethod(method = "forEachReadyToSendChunk")
+    private void chunking$threadSafeForEachReadyToSendChunk(
+            java.util.function.Consumer<LevelChunk> consumer,
+            Operation<Void> original
+    ) {
+        net.minecraft.server.MinecraftServer server = this.level != null ? this.level.getServer() : null;
+        if (server != null && Thread.currentThread() == server.getRunningThread()) {
+            original.call(consumer);
+            return;
+        }
+        HolderTable<ChunkHolder> conc = this.chunking$visibleConcurrent;
+        if (conc == null) {
+            original.call(consumer);
+            return;
+        }
+        for (ChunkHolder holder : conc.snapshotValues()) {
+            LevelChunk chunk = holder.getChunkToSend();
+            if (chunk != null) {
+                consumer.accept(chunk);
+            }
+        }
+    }
+
+    @WrapOperation(
+            method = "debugFuturesAndCreateReportedException",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap;values()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"
+            )
+    )
+    private it.unimi.dsi.fastutil.objects.ObjectCollection<ChunkHolder> chunking$threadSafeDebugFuturesValues(
+            Long2ObjectLinkedOpenHashMap<ChunkHolder> instance,
+            Operation<it.unimi.dsi.fastutil.objects.ObjectCollection<ChunkHolder>> original
+    ) {
+        HolderTable<ChunkHolder> conc = this.chunking$visibleConcurrent;
+        if (instance == this.visibleChunkMap && conc != null) {
+            return new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(conc.snapshotValues());
+        }
+        return original.call(instance);
+    }
+
+    @WrapOperation(
+            method = "dumpChunks",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectSortedMap$FastSortedEntrySet;iterator()Lit/unimi/dsi/fastutil/objects/ObjectBidirectionalIterator;"
+            )
+    )
+    private it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry<ChunkHolder>> chunking$threadSafeDumpChunksIterator(
+            it.unimi.dsi.fastutil.longs.Long2ObjectSortedMap.FastSortedEntrySet<ChunkHolder> instance,
+            Operation<it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry<ChunkHolder>>> original
+    ) {
+        HolderTable<ChunkHolder> conc = this.chunking$visibleConcurrent;
+        if (conc == null) {
+            return original.call(instance);
+        }
+        java.util.List<ChunkHolder> snap = conc.snapshotValues();
+        it.unimi.dsi.fastutil.objects.ObjectArrayList<it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry<ChunkHolder>> entries =
+                new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(snap.size());
+        for (int i = 0, n = snap.size(); i < n; i++) {
+            ChunkHolder h = snap.get(i);
+            if (h != null) {
+                entries.add(new it.unimi.dsi.fastutil.longs.AbstractLong2ObjectMap.BasicEntry<>(h.getPos().pack(), h));
+            }
+        }
+        return entries.iterator();
+    }
+
     @Inject(method = "size", at = @At("HEAD"), cancellable = true)
     private void chunking$fastSize(CallbackInfoReturnable<Integer> cir) {
         HolderTable<ChunkHolder> conc = this.chunking$visibleConcurrent;
@@ -243,6 +366,14 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
 
     @Unique
     private boolean chunking$typeRingFull;
+
+    @Unique
+    private static long chunking$mix64(long z) {
+        z += 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
+    }
 
     @Unique
     private ConcurrentHashMap<Long, CompletableFuture<Void>> chunking$inFlightSavesMap() {
@@ -322,25 +453,49 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             Operation<ConsecutiveExecutor> original
     ) {
         if ("light".equals(name)) {
-            boolean isClient = ModConfig.isClientEnvironment();
-            int prio = isClient
-                    ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)
-                    : Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
-            this.chunking$dedicatedLightExecutor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(() -> {
-                    if (isClient) {
-                        com.chunking.engine.base.core.ThreadHints.enableClientBackgroundEcoQos();
-                    } else {
-                        com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
-                        com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
+            if (com.chunking.engine.base.MixinPlugin.isScalableLuxLoaded()) {
+                return original.call(executor, name);
+            }
+            ExecutorService shared = chunking$sharedLightPool;
+            if (shared == null) {
+                synchronized (CHUNKING$LIGHT_POOL_LOCK) {
+                    shared = chunking$sharedLightPool;
+                    if (shared == null) {
+                        boolean isClient = ModConfig.isClientEnvironment();
+                        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+                        int threads = Math.max(2, Math.min(8, cpus / 2));
+                        int prio = isClient
+                                ? com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true)
+                                : Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
+                        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                                threads,
+                                threads,
+                                60L,
+                                TimeUnit.SECONDS,
+                                new LinkedBlockingQueue<>(),
+                                r -> {
+                                    Thread t = new Thread(() -> {
+                                        if (isClient) {
+                                            com.chunking.engine.base.core.ThreadHints.enableClientBackgroundEcoQos();
+                                        } else {
+                                            com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
+                                            com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
+                                        }
+                                        r.run();
+                                    }, "Chunking-Light-" + CHUNKING$LIGHT_THREAD_IDS.getAndIncrement());
+                                    t.setDaemon(true);
+                                    t.setPriority(prio);
+                                    return t;
+                                }
+                        );
+                        pool.allowCoreThreadTimeOut(true);
+                        shared = pool;
+                        chunking$sharedLightPool = pool;
                     }
-                    r.run();
-                }, "Chunking-Light-" + CHUNKING$LIGHT_THREAD_IDS.getAndIncrement());
-                t.setDaemon(true);
-                t.setPriority(prio);
-                return t;
-            });
-            return original.call(this.chunking$dedicatedLightExecutor, name);
+                }
+            }
+            this.chunking$dedicatedLightExecutor = shared;
+            return original.call(shared, name);
         }
         return original.call(executor, name);
     }
@@ -367,44 +522,87 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     private boolean chunking$inSaveAllFlush;
 
     @Unique
-    private void chunking$drainInFlightSaves(long timeoutSeconds) {
+    private void chunking$drainInFlightSaves(long stepSeconds) {
         ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
         if (inFlight == null || inFlight.isEmpty()) {
             return;
         }
-        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        long stepNs = TimeUnit.SECONDS.toNanos(Math.max(1L, stepSeconds));
+        long stallLimitNs = TimeUnit.SECONDS.toNanos(60L);
+        int lastRemaining = inFlight.size();
+        long lastProgressNs = System.nanoTime();
         while (!inFlight.isEmpty()) {
-            long remainingNs = deadlineNs - System.nanoTime();
-            if (remainingNs <= 0L) {
-                break;
-            }
             CompletableFuture<?>[] pending = inFlight.values().toArray(CompletableFuture[]::new);
             if (pending.length == 0) {
                 break;
             }
             try {
-                CompletableFuture.allOf(pending).get(remainingNs, TimeUnit.NANOSECONDS);
+                CompletableFuture.allOf(pending).get(stepNs, TimeUnit.NANOSECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
+            } catch (java.util.concurrent.TimeoutException e) {
+                int curRemaining = inFlight.size();
+                long now = System.nanoTime();
+                if (curRemaining < lastRemaining) {
+                    lastRemaining = curRemaining;
+                    lastProgressNs = now;
+                }
+                com.chunking.engine.ChunkingMod.LOGGER.info(
+                        "Waiting for {} in-flight chunk save(s) to finish...", curRemaining);
+                if (now - lastProgressNs >= stallLimitNs) {
+                    com.chunking.engine.ChunkingMod.LOGGER.warn(
+                            "Timed out waiting for {} stalled in-flight chunk save(s) after 60s", curRemaining);
+                    break;
+                }
             } catch (Throwable ignored) {
-                break;
+                // One future failed; continue draining any remaining healthy in-flight saves while progress continues.
+                for (CompletableFuture<?> f : pending) {
+                    if (f != null && !f.isDone()) {
+                        try {
+                            f.get(stepNs, TimeUnit.NANOSECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        } catch (Throwable ignoredEach) {
+                        }
+                    }
+                }
+                int curRemaining = inFlight.size();
+                long now = System.nanoTime();
+                if (curRemaining < lastRemaining) {
+                    lastRemaining = curRemaining;
+                    lastProgressNs = now;
+                } else if (now - lastProgressNs >= stallLimitNs) {
+                    break;
+                }
             }
         }
+    }
+
+    @Unique
+    private static boolean chunking$isEagerSaveCandidate(ChunkHolder holder, ChunkAccess chunk) {
+        return holder != null
+                && chunk != null
+                && holder.wasAccessibleSinceLastSave()
+                && chunk.isUnsaved()
+                && (chunk instanceof LevelChunk || chunk instanceof net.minecraft.world.level.chunk.ImposterProtoChunk);
     }
 
     @WrapMethod(method = "saveAllChunks")
     private void chunking$flushInFlightSavesOnSaveAll(boolean flush, Operation<Void> original) {
         if (!flush) {
-            if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && LoadPacer.isLiveGameplay()) {
+            if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && LoadPacer.isLiveGameplay()
+                    && FrameGuard.get().hasActiveClientFrames()) {
                 this.nextChunkSaveTime.clear();
                 long nowMs = net.minecraft.util.Util.getMillis();
                 long deadlineNs = System.nanoTime() + 4_000_000L;
                 int saved = 0;
                 ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
-                for (ChunkHolder holder : this.visibleChunkMap.values()) {
+                java.util.Collection<ChunkHolder> holders = this.visibleChunkMap.values();
+                for (ChunkHolder holder : holders) {
                     ChunkAccess chunk = holder.getLatestChunk();
-                    if (chunk == null || !chunk.isUnsaved()) {
+                    if (!chunking$isEagerSaveCandidate(holder, chunk)) {
                         continue;
                     }
                     long pos = holder.getPos().pack();
@@ -442,18 +640,19 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     )
     private void chunking$drainPendingSavesBeforeSynchronize(boolean flush, CallbackInfo ci) {
         if (flush) {
-            chunking$drainInFlightSaves(30L);
+            chunking$drainInFlightSaves(10L);
         }
     }
 
     @Inject(method = "close", at = @At("HEAD"))
     private void chunking$drainInFlightSavesBeforeClose(CallbackInfo ci) {
-        chunking$drainInFlightSaves(30L);
+        chunking$drainInFlightSaves(10L);
     }
 
     @Inject(method = "close", at = @At("TAIL"))
     private void chunking$shutdownDedicatedLightThread(CallbackInfo ci) {
-        if (this.chunking$dedicatedLightExecutor != null) {
+        if (this.chunking$dedicatedLightExecutor != null
+                && this.chunking$dedicatedLightExecutor != chunking$sharedLightPool) {
             this.chunking$dedicatedLightExecutor.shutdown();
             try {
                 this.chunking$dedicatedLightExecutor.awaitTermination(5L, TimeUnit.SECONDS);
@@ -461,7 +660,9 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                 Thread.currentThread().interrupt();
             }
         }
-        if (this.chunking$saveSerializerExecutor != null) {
+        if (this.chunking$saveSerializerExecutor != null
+                && this.chunking$saveSerializerExecutor != chunking$sharedClientSaveSerializer
+                && this.chunking$saveSerializerExecutor != chunking$sharedServerSaveSerializer) {
             this.chunking$saveSerializerExecutor.shutdown();
             try {
                 this.chunking$saveSerializerExecutor.awaitTermination(5L, TimeUnit.SECONDS);
@@ -582,19 +783,24 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     // headless Chunky pregeneration sweeps (no players online).
     @ModifyVariable(method = "processUnloads", at = @At("HEAD"), argsOnly = true)
     private BooleanSupplier chunking$budgetProcessUnloadsTime(BooleanSupplier hasTimeLeft) {
-        if (this.chunking$inSaveAllFlush) {
+        if (this.chunking$inSaveAllFlush
+                || (this.level != null && this.level.getServer() != null && !this.level.getServer().isRunning())) {
             return hasTimeLeft;
+        }
+        FrameGuard gov = FrameGuard.get();
+        ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
+        if (inFlight != null && inFlight.size() >= (gov.hasActiveClientFrames() ? 256 : 1024)) {
+            return () -> false;
         }
         int pending = this.pendingUnloads.size() + this.toDrop.size();
         long budgetNs;
-        FrameGuard gov = FrameGuard.get();
         if (gov.hasActiveClientFrames()) {
             if (pending > 2048) {
-                budgetNs = 8_000_000L;
+                budgetNs = gov.isServerTickPressured() ? 2_000_000L : 3_000_000L;
             } else if (pending > 512) {
-                budgetNs = gov.isServerTickPressured() ? 3_000_000L : 4_000_000L;
+                budgetNs = gov.isServerTickPressured() ? 1_500_000L : 2_250_000L;
             } else if (pending > 192) {
-                budgetNs = gov.isServerTickPressured() ? 1_250_000L : 1_750_000L;
+                budgetNs = gov.isServerTickPressured() ? 1_000_000L : 1_500_000L;
             } else if (gov.isServerTickPressured()) {
                 budgetNs = 500_000L;
             } else {
@@ -625,15 +831,24 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
 
     @WrapMethod(method = "save(Lnet/minecraft/world/level/chunk/ChunkAccess;)Z")
     private boolean chunking$wrapSaveWithCleanup(ChunkAccess chunk, Operation<Boolean> original) {
-        CHUNKING$SAVING_CHUNK_POS.set(Long.valueOf(chunk.getPos().pack()));
-        CHUNKING$SAVING_CHUNK_DATA.remove();
-        CHUNKING$SAVE_TAG_FUTURE.remove();
+        boolean prevHasPos = this.chunking$hasSavingChunkPos;
+        long prevPos = this.chunking$savingChunkPos;
+        SerializableChunkData prevData = this.chunking$savingChunkData;
+        boolean prevHasAtt = this.chunking$savingChunkHasAttachments;
+        CompletableFuture<CompoundTag> prevFuture = this.chunking$saveTagFuture;
+        this.chunking$hasSavingChunkPos = true;
+        this.chunking$savingChunkPos = chunk.getPos().pack();
+        this.chunking$savingChunkData = null;
+        this.chunking$savingChunkHasAttachments = false;
+        this.chunking$saveTagFuture = null;
         try {
             return original.call(chunk);
         } finally {
-            CHUNKING$SAVING_CHUNK_POS.remove();
-            CHUNKING$SAVING_CHUNK_DATA.remove();
-            CHUNKING$SAVE_TAG_FUTURE.remove();
+            this.chunking$hasSavingChunkPos = prevHasPos;
+            this.chunking$savingChunkPos = prevPos;
+            this.chunking$savingChunkData = prevData;
+            this.chunking$savingChunkHasAttachments = prevHasAtt;
+            this.chunking$saveTagFuture = prevFuture;
         }
     }
 
@@ -658,7 +873,9 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         } else {
             this.chunking$typeTable().setProto(packed);
         }
-        CHUNKING$SAVING_CHUNK_DATA.set(data);
+        this.chunking$savingChunkData = data;
+        this.chunking$savingChunkHasAttachments = DirectChunkEncoder.hasChunkAttachments(chunk)
+                || DirectChunkEncoder.hasSerializedAttachments(data);
         return data;
     }
 
@@ -675,53 +892,81 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             Supplier<T> supplier,
             Executor originalExecutor
     ) {
-        Long posObj = CHUNKING$SAVING_CHUNK_POS.get();
-        final long packedPos = posObj != null ? posObj.longValue() : Long.MIN_VALUE;
-        if (posObj != null) {
+        final long packedPos = this.chunking$hasSavingChunkPos ? this.chunking$savingChunkPos : Long.MIN_VALUE;
+        if (this.chunking$hasSavingChunkPos) {
             this.chunking$savedChunksSet().add(packedPos);
         }
         ExecutorService exec = this.chunking$saveSerializerExecutor;
         if (exec == null) {
-            synchronized (this) {
-                exec = this.chunking$saveSerializerExecutor;
+            boolean isClient = ModConfig.isClientEnvironment()
+                    || FrameGuard.get().hasActiveClientFrames();
+            if (isClient) {
+                exec = chunking$sharedClientSaveSerializer;
                 if (exec == null) {
-                    boolean isClient = ModConfig.isClientEnvironment()
-                            || FrameGuard.get().hasActiveClientFrames();
-                    int cpus = Runtime.getRuntime().availableProcessors();
-                    int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
-                    int threads = isClient
-                            ? Math.max(2, Math.min(3, cpus / 6))
-                            : Math.max(4, Math.min(16, Math.max(workers / 2, cpus / 3)));
-                    int queueCap = isClient ? 384 : 256;
-                    int prio = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
-                    exec = new ThreadPoolExecutor(
-                            threads,
-                            threads,
-                            0L,
-                            TimeUnit.MILLISECONDS,
-                            new ArrayBlockingQueue<>(queueCap),
-                            r -> {
-                                Thread t = new Thread(() -> {
-                                    if (isClient) {
-                                        com.chunking.engine.base.core.ThreadHints.enableClientBackgroundEcoQos();
-                                    } else {
-                                        com.chunking.engine.base.core.ThreadHints.preferBackgroundECoreCurrentThread();
+                    synchronized (CHUNKING$CLIENT_SAVE_POOL_LOCK) {
+                        exec = chunking$sharedClientSaveSerializer;
+                        if (exec == null) {
+                            int prio = com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true);
+                            exec = new ThreadPoolExecutor(
+                                    4,
+                                    4,
+                                    0L,
+                                    TimeUnit.MILLISECONDS,
+                                    new java.util.concurrent.LinkedBlockingQueue<>(),
+                                    r -> {
+                                        Thread t = new Thread(() -> {
+                                            com.chunking.engine.base.core.ThreadHints.preferBackgroundECoreCurrentThread();
+                                            r.run();
+                                        }, "Chunking-SaveSer-" + CHUNKING$SAVE_SERIALIZER_IDS.getAndIncrement());
+                                        t.setDaemon(true);
+                                        t.setPriority(prio);
+                                        return t;
                                     }
-                                    r.run();
-                                }, "Chunking-SaveSer-" + CHUNKING$SAVE_SERIALIZER_IDS.getAndIncrement());
-                                t.setDaemon(true);
-                                t.setPriority(prio);
-                                return t;
-                            },
-                            new ThreadPoolExecutor.CallerRunsPolicy()
-                    );
-                    this.chunking$saveSerializerExecutor = exec;
+                            );
+                            chunking$sharedClientSaveSerializer = exec;
+                        }
+                    }
                 }
+                this.chunking$saveSerializerExecutor = exec;
+            } else {
+                exec = chunking$sharedServerSaveSerializer;
+                if (exec == null) {
+                    synchronized (CHUNKING$SERVER_SAVE_POOL_LOCK) {
+                        exec = chunking$sharedServerSaveSerializer;
+                        if (exec == null) {
+                            int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
+                            int maxSaveThreads = workers >= 48 ? 16 : (workers >= 32 ? 12 : 8);
+                            int threads = Math.max(2, Math.min(maxSaveThreads, (workers + 2) / 3));
+                            int prio = Thread.NORM_PRIORITY;
+                            ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                                    threads,
+                                    threads,
+                                    60L,
+                                    TimeUnit.SECONDS,
+                                    new java.util.concurrent.LinkedBlockingQueue<>(),
+                                    r -> {
+                                        Thread t = new Thread(() -> {
+                                            com.chunking.engine.base.core.ThreadHints.preferBackgroundECoreCurrentThread();
+                                            r.run();
+                                        }, "Chunking-SaveSer-" + CHUNKING$SAVE_SERIALIZER_IDS.getAndIncrement());
+                                        t.setDaemon(true);
+                                        t.setPriority(prio);
+                                        return t;
+                                    }
+                            );
+                            pool.allowCoreThreadTimeOut(true);
+                            exec = pool;
+                            chunking$sharedServerSaveSerializer = pool;
+                        }
+                    }
+                }
+                this.chunking$saveSerializerExecutor = exec;
             }
         }
-        final SerializableChunkData savingData = CHUNKING$SAVING_CHUNK_DATA.get();
+        final SerializableChunkData savingData = this.chunking$savingChunkData;
+        final boolean hasAttachments = this.chunking$savingChunkHasAttachments;
         CompletableFuture<T> future = CompletableFuture.supplyAsync(() -> {
-            if (savingData != null && packedPos != Long.MIN_VALUE && ModConfig.FAST_ASYNC_SAVING) {
+            if (savingData != null && !hasAttachments && packedPos != Long.MIN_VALUE && ModConfig.FAST_ASYNC_SAVING) {
                 try {
                     byte[] directFrame = DirectChunkEncoder.tryEncodeDeflateFrame(savingData);
                     if (directFrame != null) {
@@ -743,7 +988,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             return result;
         }, exec);
         CompletableFuture<CompoundTag> tagFuture = (CompletableFuture<CompoundTag>) future;
-        CHUNKING$SAVE_TAG_FUTURE.set(tagFuture);
+        this.chunking$saveTagFuture = tagFuture;
         if (savingData != null && packedPos != Long.MIN_VALUE) {
             CompletableFuture<Void> doneSignal = tagFuture.thenRun(() -> {});
             this.chunking$recentCache().put(packedPos, savingData, doneSignal);
@@ -765,10 +1010,10 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             Supplier<CompoundTag> originalSupplier,
             Operation<CompletableFuture<Void>> original
     ) {
-        CompletableFuture<CompoundTag> tagFuture = CHUNKING$SAVE_TAG_FUTURE.get();
+        CompletableFuture<CompoundTag> tagFuture = this.chunking$saveTagFuture;
         if (tagFuture != null) {
-            CHUNKING$SAVE_TAG_FUTURE.remove();
-            Long key = Long.valueOf(pos.pack());
+            this.chunking$saveTagFuture = null;
+            Long key = Long.valueOf(chunking$mix64(pos.pack()));
             ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSavesMap();
             CompletableFuture<Void> enqueuedSignal = new CompletableFuture<>();
             CompletableFuture<Void> prev = inFlight.put(key, enqueuedSignal);
@@ -852,7 +1097,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         RecentChunks.LoadResult res = this.chunking$recentCache().acquireForLoad(packedPos);
         if (res == null) {
             ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
-            CompletableFuture<Void> pendingSave = inFlight != null ? inFlight.get(Long.valueOf(packedPos)) : null;
+            CompletableFuture<Void> pendingSave = inFlight != null ? inFlight.get(Long.valueOf(chunking$mix64(packedPos))) : null;
             if (pendingSave != null && !pendingSave.isDone()) {
                 return pendingSave.handle((v, e) -> null)
                         .thenComposeAsync(ignored -> original.call(pos), this.mainThreadExecutor);
@@ -903,19 +1148,14 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     )
     private int chunking$fastUnloadQueueSize(Queue<?> queue) {
         if (queue == this.unloadQueue) {
-            if (this.chunking$inSaveAllFlush) {
+            if (this.chunking$inSaveAllFlush
+                    || (this.level != null && this.level.getServer() != null && !this.level.getServer().isRunning())) {
                 return this.pendingUnloads.size();
             }
             int sz = this.pendingUnloads.size();
             FrameGuard gov = FrameGuard.get();
             if (gov.hasActiveClientFrames()) {
-                if (sz > 2048) {
-                    return 2000 + Math.min(64, ((sz - 2048) >> 5) + 16);
-                }
-                if (sz > 512) {
-                    return 2000 + Math.min(16, ((sz - 512) >> 5) + 4);
-                }
-                return sz > 192 ? 2000 + Math.min(4, ((sz - 192) >> 4) + 1) : 0;
+                return 0;
             }
             if (!this.level.players().isEmpty()) {
                 if (gov.isServerTickPressured() || TickBudget.lastRecordedTickMs() > 25.0D) {
@@ -937,7 +1177,33 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             require = 0
     )
     private void chunking$skipMidTickEagerAutosaveDuringMotion(ChunkMap instance, BooleanSupplier hasTimeLeft) {
-        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && LoadPacer.isLiveGameplay()) {
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && LoadPacer.isLiveGameplay()
+                && FrameGuard.get().hasActiveClientFrames()) {
+            int sz = this.chunksToEagerlySave.size();
+            if (sz > 64) {
+                chunking$drainEagerChunksBounded(2);
+                return;
+            }
+            if (sz > 0
+                    && !FrameGuard.get().isServerTickPressured()
+                    && TickBudget.lastRecordedTickMs() <= 20.0D
+                    && TaskQueue.inFlightCount() == 0) {
+                MoveTracker.PlayerMotion[] motions =
+                        ChunkEngine.get().velocityTracker().getAnyActiveMotions();
+                boolean moving = false;
+                if (motions != null) {
+                    for (int i = 0; i < motions.length; i++) {
+                        MoveTracker.PlayerMotion m = motions[i];
+                        if (m != null && m.speedXZ >= 0.15D) {
+                            moving = true;
+                            break;
+                        }
+                    }
+                }
+                if (!moving) {
+                    chunking$drainEagerChunksBounded(1);
+                }
+            }
             return;
         }
         if (this.activeChunkWrites.get() > 16
@@ -953,11 +1219,112 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             for (int i = 0; i < motions.length; i++) {
                 MoveTracker.PlayerMotion m = motions[i];
                 if (m != null && m.speedXZ >= 0.15D) {
+                    if (this.chunksToEagerlySave.size() > 64) {
+                        chunking$drainEagerChunksBounded(2);
+                    }
                     return;
                 }
             }
         }
         this.saveChunksEagerly(hasTimeLeft);
+    }
+
+    @Unique
+    private void chunking$drainEagerChunksBounded(int maxCount) {
+        if (this.level.noSave() || this.chunksToEagerlySave.isEmpty() || maxCount <= 0) {
+            return;
+        }
+        int writeCap = ModConfig.isClientEnvironment() ? 16 : 128;
+        if (this.activeChunkWrites.get() >= writeCap) {
+            return;
+        }
+        ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
+        if (inFlight != null && inFlight.size() >= writeCap) {
+            return;
+        }
+        long nowMs = net.minecraft.util.Util.getMillis();
+        it.unimi.dsi.fastutil.longs.LongIterator it = this.chunksToEagerlySave.iterator();
+        int saved = 0;
+        int scanned = 0;
+        while (it.hasNext() && scanned++ < 64 && saved < maxCount) {
+            long pos = it.nextLong();
+            ChunkHolder holder = this.visibleChunkMap.get(pos);
+            ChunkAccess chunk = holder != null ? holder.getLatestChunk() : null;
+            if (!chunking$isEagerSaveCandidate(holder, chunk)) {
+                it.remove();
+                continue;
+            }
+            if (this.saveChunkIfNeeded(holder, nowMs)) {
+                it.remove();
+                saved++;
+            }
+        }
+    }
+
+    @WrapMethod(method = "processUnloads")
+    private void chunking$deferLightEvictionDuringUnloadBatch(BooleanSupplier hasTimeLeft, Operation<Void> original) {
+        boolean prev = this.chunking$inProcessUnloads;
+        this.chunking$inProcessUnloads = true;
+        try {
+            original.call(hasTimeLeft);
+        } finally {
+            this.chunking$inProcessUnloads = prev;
+            if (!prev && this.chunking$deferredLightUnloads != null && !this.chunking$deferredLightUnloads.isEmpty()) {
+                java.util.ArrayList<ChunkPos> deferred = this.chunking$deferredLightUnloads;
+                Operation<Void> op = this.chunking$deferredLightUpdateOp;
+                if (op != null) {
+                    int n = deferred.size();
+                    for (int i = 0; i < n; i++) {
+                        op.call(this.lightEngine, deferred.get(i));
+                    }
+                    this.lightEngine.tryScheduleUpdate();
+                }
+                deferred.clear();
+                this.chunking$deferredLightUpdateOp = null;
+            }
+        }
+    }
+
+    @WrapOperation(
+            method = "lambda$scheduleUnload$0",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ThreadedLevelLightEngine;updateChunkStatus(Lnet/minecraft/world/level/ChunkPos;)V"
+            ),
+            require = 0
+    )
+    private void chunking$deferUnloadLightStatus(
+            net.minecraft.server.level.ThreadedLevelLightEngine engine,
+            ChunkPos pos,
+            Operation<Void> original
+    ) {
+        if (this.chunking$inProcessUnloads) {
+            if (this.chunking$deferredLightUnloads == null) {
+                this.chunking$deferredLightUnloads = new java.util.ArrayList<>(64);
+            }
+            this.chunking$deferredLightUpdateOp = original;
+            this.chunking$deferredLightUnloads.add(pos);
+            return;
+        }
+        original.call(engine, pos);
+    }
+
+    @WrapOperation(
+            method = "lambda$scheduleUnload$0",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ThreadedLevelLightEngine;tryScheduleUpdate()V"
+            ),
+            require = 0
+    )
+    private void chunking$deferUnloadLightSchedule(
+            net.minecraft.server.level.ThreadedLevelLightEngine engine,
+            Operation<Void> original
+    ) {
+        if (this.chunking$inProcessUnloads) {
+            return;
+        }
+        original.call(engine);
     }
 
     @WrapMethod(method = "move")
@@ -990,7 +1357,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             long pos = it.nextLong();
             ChunkHolder holder = this.visibleChunkMap.get(pos);
             ChunkAccess chunk = holder != null ? holder.getLatestChunk() : null;
-            if (chunk == null || !chunk.isUnsaved()) {
+            if (!chunking$isEagerSaveCandidate(holder, chunk)) {
                 it.remove();
                 continue;
             }

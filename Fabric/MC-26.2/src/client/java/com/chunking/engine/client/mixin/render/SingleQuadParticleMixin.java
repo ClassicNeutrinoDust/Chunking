@@ -35,7 +35,10 @@ public abstract class SingleQuadParticleMixin {
             float partialTick,
             CallbackInfo ci
     ) {
-        if (!ModConfig.CLIENT_FPS_OPTIMIZATIONS || !FrameGuard.get().isIntegratedGpu() || camera == null) {
+        if (!ModConfig.CLIENT_FPS_OPTIMIZATIONS
+                || !FrameGuard.get().isIntegratedGpu()
+                || camera == null
+                || com.chunking.engine.client.ClientRuntime.isIrisShadowPass()) {
             return;
         }
         ParticlePositionAccessor p = (ParticlePositionAccessor) this;
@@ -44,7 +47,7 @@ public abstract class SingleQuadParticleMixin {
         double dy = p.chunking$y() - cam.y;
         double dz = p.chunking$z() - cam.z;
         double distSq = dx * dx + dy * dy + dz * dz;
-        if (distSq > 1024.0D) {
+        if (distSq > 4096.0D) {
             ci.cancel();
             return;
         }
@@ -57,11 +60,13 @@ public abstract class SingleQuadParticleMixin {
         }
     }
 
-    @Redirect(
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = "extract",
             at = @At(value = "NEW", target = "org/joml/Quaternionf")
     )
-    private Quaternionf chunking$reuseQuaternion() {
+    private Quaternionf chunking$reuseQuaternion(
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Quaternionf> original
+    ) {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             Thread cur = Thread.currentThread();
             Thread rt = chunking$renderThread;
@@ -69,11 +74,14 @@ public abstract class SingleQuadParticleMixin {
                 return CHUNKING$RENDER_QUAT.identity();
             }
             if (rt == null) {
-                chunking$renderThread = cur;
-                return CHUNKING$RENDER_QUAT.identity();
+                net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+                if (mc != null && mc.isSameThread()) {
+                    chunking$renderThread = cur;
+                    return CHUNKING$RENDER_QUAT.identity();
+                }
             }
             return CHUNKING$QUAT_TL.get().identity();
         }
-        return new Quaternionf();
+        return original.call();
     }
 }

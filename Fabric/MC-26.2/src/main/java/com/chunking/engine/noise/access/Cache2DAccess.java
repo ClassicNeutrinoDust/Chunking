@@ -8,4 +8,6 @@ public interface Cache2DAccess {
     double chunking$sample2DFast(int bx, int bz);
 
     DensityFunction chunking$wrapped2DFunction();
+
+    void chunking$recycleCache2D();
 }

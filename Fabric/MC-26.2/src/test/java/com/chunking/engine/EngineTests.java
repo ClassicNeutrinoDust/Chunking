@@ -44,12 +44,23 @@ public final class EngineTests {
         SchedulerTests.testLightingEngineAndMultiDimTrackerOptimizations();
         SchedulerTests.testHighCoreServerScaling();
         CompatAndSafetyTests.testBugFixesAndCompatGuards();
+        CompatAndSafetyTests.homogenousDataLayerSnapshotPreservesImmutability();
+        CompatAndSafetyTests.soaringIslandSkyLightParity();
+        CompatAndSafetyTests.wave9ClientSmoothnessAndLightDeadline();
+        CompatAndSafetyTests.wave11SplineInterningAndJitGeneralFallback();
+        CompatAndSafetyTests.v36Wave2SplitColumnParity();
+        CompatAndSafetyTests.v36Wave3BoundFlatSplineAndBlueprintParity();
+        CompatAndSafetyTests.v36Wave4SurfaceRouterAndStructureTests();
+        CompatAndSafetyTests.testV37ElasticGovernorAndHeadroom();
+        CompatAndSafetyTests.testV38CpsArchitecture();
         WorldgenParityTests.testModdedWorldgenAndSpatialStructures();
         ClientAndConfigTests.testCarversAndConfigReload();
         ClientAndConfigTests.testBaseHeightCacheAndModIcon();
         ScalingConcurrencyTests.runAll();
         CpuTopologyTests.runAll();
+        com.chunking.engine.tests.V51AuditRegressionTests.runAll();
+        com.chunking.engine.tests.V51PrimeRegressionTests.runAll();
 
-        System.out.println("ALL 20 CHUNKING VERIFICATION SUITES + 16T SCALING CONCURRENCY + CPU TOPOLOGY PASSED SUCCESSFULLY.");
+        System.out.println("ALL 21 CHUNKING VERIFICATION SUITES + 16T SCALING CONCURRENCY + CPU TOPOLOGY PASSED SUCCESSFULLY.");
     }
 }

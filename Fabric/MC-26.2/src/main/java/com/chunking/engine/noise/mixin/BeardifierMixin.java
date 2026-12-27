@@ -2,6 +2,8 @@ package com.chunking.engine.noise.mixin;
 
 import com.chunking.engine.noise.access.BeardifierAccess;
 import com.chunking.engine.base.compat.ModCompat;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
@@ -28,6 +30,7 @@ import java.lang.invoke.MethodType;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 // Canonicalizes empty Beardifier instances to Beardifier.EMPTY, flattens vanilla pieces/junctions into
 // primitive arrays with tight AABB culling, and extracts tight union AABBs for modded beardifiers
@@ -64,6 +67,8 @@ public abstract class BeardifierMixin implements BeardifierAccess {
     @Unique
     private static final MethodHandle CHUNKING$MOOG_RIGID_BOX;
     @Unique
+    private static final MethodHandle CHUNKING$MOOG_RIGID_AREAS;
+    @Unique
     private static final MethodHandle CHUNKING$MOOG_RIGID_ADAPT;
     @Unique
     private static final MethodHandle CHUNKING$MOOG_RIGID_ROT;
@@ -93,6 +98,8 @@ public abstract class BeardifierMixin implements BeardifierAccess {
     private static final MethodHandle CHUNKING$MOOG_BAND_BOTTOM;
     @Unique
     private static final MethodHandle CHUNKING$MOOG_BAND_TOP;
+    @Unique
+    private static final MethodHandle CHUNKING$MOOG_COMPUTE_DENSITY;
 
     static {
         for (int s = 0; s < 144; s++) {
@@ -102,11 +109,12 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         }
         Class<?> dataCls = null;
         MethodHandle getPieces = null, getJunctions = null;
-        MethodHandle rigidBox = null, rigidAdapt = null, rigidRot = null;
+        MethodHandle rigidBox = null, rigidAreas = null, rigidAdapt = null, rigidRot = null;
         MethodHandle juncInner = null, juncAdapt = null;
         MethodHandle adaptRadius = null, adaptSize = null, adaptBottomOffset = null, adaptPadding = null, adaptBand = null;
         MethodHandle padX = null, padZ = null, padTop = null, padBottom = null;
         MethodHandle bandBottom = null, bandTop = null;
+        MethodHandle computeDensity = null;
         try {
             MethodHandles.Lookup lk = MethodHandles.publicLookup();
             dataCls = Class.forName(
@@ -126,6 +134,11 @@ public abstract class BeardifierMixin implements BeardifierAccess {
             getPieces = lk.findVirtual(dataCls, "moogs_structures_getEnhancedPieces", MethodType.methodType(objListCls));
             getJunctions = lk.findVirtual(dataCls, "moogs_structures_getEnhancedJunctions", MethodType.methodType(objListCls));
             rigidBox = lk.findVirtual(rigidCls, "pieceBoundingBox", MethodType.methodType(BoundingBox.class));
+            try {
+                rigidAreas = lk.findVirtual(rigidCls, "areas", MethodType.methodType(List.class));
+            } catch (Throwable ignored) {
+                rigidAreas = null;
+            }
             rigidAdapt = lk.findVirtual(rigidCls, "pieceTerrainAdaptation", MethodType.methodType(adaptCls));
             rigidRot = lk.findVirtual(rigidCls, "rotation", MethodType.methodType(Rotation.class));
             juncInner = lk.findVirtual(juncCls, "jigsawJunction", MethodType.methodType(JigsawJunction.class));
@@ -141,6 +154,17 @@ public abstract class BeardifierMixin implements BeardifierAccess {
             padBottom = lk.findVirtual(padCls, "bottom", MethodType.methodType(int.class));
             bandBottom = lk.findVirtual(bandCls, "bottom", MethodType.methodType(int.class));
             bandTop = lk.findVirtual(bandCls, "top", MethodType.methodType(int.class));
+            try {
+                Class<?> helperCls = Class.forName(
+                        "com.finndog.moogs_structures.world.structures.terrainadaptation.beardifier.EnhancedBeardifierHelper");
+                computeDensity = lk.findStatic(
+                                helperCls,
+                                "computeDensity",
+                                MethodType.methodType(double.class, DensityFunction.FunctionContext.class, double.class, dataCls))
+                        .asType(MethodType.methodType(double.class, DensityFunction.FunctionContext.class, double.class, Object.class));
+            } catch (Throwable ignored) {
+                computeDensity = null;
+            }
         } catch (Throwable ignored) {
             dataCls = null;
         }
@@ -148,6 +172,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         CHUNKING$MOOG_GET_PIECES = getPieces;
         CHUNKING$MOOG_GET_JUNCTIONS = getJunctions;
         CHUNKING$MOOG_RIGID_BOX = rigidBox;
+        CHUNKING$MOOG_RIGID_AREAS = rigidAreas;
         CHUNKING$MOOG_RIGID_ADAPT = rigidAdapt;
         CHUNKING$MOOG_RIGID_ROT = rigidRot;
         CHUNKING$MOOG_JUNC_INNER = juncInner;
@@ -163,6 +188,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         CHUNKING$MOOG_PAD_BOTTOM = padBottom;
         CHUNKING$MOOG_BAND_BOTTOM = bandBottom;
         CHUNKING$MOOG_BAND_TOP = bandTop;
+        CHUNKING$MOOG_COMPUTE_DENSITY = computeDensity;
     }
 
     @Shadow
@@ -236,6 +262,18 @@ public abstract class BeardifierMixin implements BeardifierAccess {
     private int[] chunking$jY;
     @Unique
     private int[] chunking$jZ;
+    @Unique
+    private int[] chunking$moogMinX;
+    @Unique
+    private int[] chunking$moogMaxX;
+    @Unique
+    private int[] chunking$moogMinY;
+    @Unique
+    private int[] chunking$moogMaxY;
+    @Unique
+    private int[] chunking$moogMinZ;
+    @Unique
+    private int[] chunking$moogMaxZ;
 
     @Override
     @Nullable
@@ -313,10 +351,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
 
     @Override
     public boolean chunking$intersectsBox(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        return chunking$hasUnionBox()
-                && maxY >= this.chunking$uMinY && minY <= this.chunking$uMaxY
-                && maxX >= this.chunking$uMinX && minX <= this.chunking$uMaxX
-                && maxZ >= this.chunking$uMinZ && minZ <= this.chunking$uMaxZ;
+        return chunking$intersectsAnyPiece(minX, minY, minZ, maxX, maxY, maxZ);
     }
 
     @Unique
@@ -346,6 +381,12 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         int uMinZ = this.chunking$hasWork ? this.chunking$uMinZ : Integer.MAX_VALUE;
         int uMaxZ = this.chunking$hasWork ? this.chunking$uMaxZ : Integer.MIN_VALUE;
         boolean any = this.chunking$hasWork;
+        IntArrayList mMinX = new IntArrayList();
+        IntArrayList mMaxX = new IntArrayList();
+        IntArrayList mMinY = new IntArrayList();
+        IntArrayList mMaxY = new IntArrayList();
+        IntArrayList mMinZ = new IntArrayList();
+        IntArrayList mMaxZ = new IntArrayList();
 
         try {
             Object piecesObj = CHUNKING$MOOG_GET_PIECES.invoke(this);
@@ -397,6 +438,52 @@ public abstract class BeardifierMixin implements BeardifierAccess {
                     if (maxY > uMaxY) uMaxY = maxY;
                     if (minZ < uMinZ) uMinZ = minZ;
                     if (maxZ > uMaxZ) uMaxZ = maxZ;
+                    mMinX.add(minX);
+                    mMaxX.add(maxX);
+                    mMinY.add(minY);
+                    mMaxY.add(maxY);
+                    mMinZ.add(minZ);
+                    mMaxZ.add(maxZ);
+                    if (CHUNKING$MOOG_RIGID_AREAS != null) {
+                        Object areasObj = CHUNKING$MOOG_RIGID_AREAS.invoke(rigid);
+                        if (areasObj instanceof List<?> areas) {
+                            for (int ai = 0, an = areas.size(); ai < an; ai++) {
+                                if (areas.get(ai) instanceof BoundingBox ab) {
+                                    int aMinX = ab.minX() - padX - radius;
+                                    int aMaxX = ab.maxX() + padX + radius;
+                                    int aMinZ = ab.minZ() - padZ - radius;
+                                    int aMaxZ = ab.maxZ() + padZ + radius;
+                                    int aMinY;
+                                    int aMaxY;
+                                    if (bandOpt != null && bandOpt.isPresent()) {
+                                        Object band = bandOpt.get();
+                                        int aBaseY = ab.minY() + bottomOffset;
+                                        int aBLo = aBaseY + (int) CHUNKING$MOOG_BAND_BOTTOM.invoke(band);
+                                        int aBHi = aBaseY + (int) CHUNKING$MOOG_BAND_TOP.invoke(band);
+                                        aMinY = Math.min(aBLo, aBHi) - radius;
+                                        aMaxY = Math.max(aBLo, aBHi) + radius;
+                                    } else {
+                                        int aPadTop = pad != null ? (int) CHUNKING$MOOG_PAD_TOP.invoke(pad) : 0;
+                                        int aPadBot = pad != null ? (int) CHUNKING$MOOG_PAD_BOTTOM.invoke(pad) : 0;
+                                        aMinY = ab.minY() + bottomOffset - Math.max(0, aPadBot) - radius;
+                                        aMaxY = ab.maxY() + bottomOffset + Math.max(0, aPadTop) + radius;
+                                    }
+                                    if (aMinX < uMinX) uMinX = aMinX;
+                                    if (aMaxX > uMaxX) uMaxX = aMaxX;
+                                    if (aMinY < uMinY) uMinY = aMinY;
+                                    if (aMaxY > uMaxY) uMaxY = aMaxY;
+                                    if (aMinZ < uMinZ) uMinZ = aMinZ;
+                                    if (aMaxZ > uMaxZ) uMaxZ = aMaxZ;
+                                    mMinX.add(aMinX);
+                                    mMaxX.add(aMaxX);
+                                    mMinY.add(aMinY);
+                                    mMaxY.add(aMaxY);
+                                    mMinZ.add(aMinZ);
+                                    mMaxZ.add(aMaxZ);
+                                }
+                            }
+                        }
+                    }
                     any = true;
                 }
             }
@@ -429,6 +516,12 @@ public abstract class BeardifierMixin implements BeardifierAccess {
                     if (jy + radius > uMaxY) uMaxY = jy + radius;
                     if (jz - radius < uMinZ) uMinZ = jz - radius;
                     if (jz + radius > uMaxZ) uMaxZ = jz + radius;
+                    mMinX.add(jx - radius);
+                    mMaxX.add(jx + radius);
+                    mMinY.add(jy - radius);
+                    mMaxY.add(jy + radius);
+                    mMinZ.add(jz - radius);
+                    mMaxZ.add(jz + radius);
                     any = true;
                 }
             }
@@ -438,6 +531,12 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         if (!any || uMinX > uMaxX || uMinY > uMaxY || uMinZ > uMaxZ) {
             return false;
         }
+        this.chunking$moogMinX = mMinX.isEmpty() ? CHUNKING$EMPTY_INTS : mMinX.toIntArray();
+        this.chunking$moogMaxX = mMaxX.isEmpty() ? CHUNKING$EMPTY_INTS : mMaxX.toIntArray();
+        this.chunking$moogMinY = mMinY.isEmpty() ? CHUNKING$EMPTY_INTS : mMinY.toIntArray();
+        this.chunking$moogMaxY = mMaxY.isEmpty() ? CHUNKING$EMPTY_INTS : mMaxY.toIntArray();
+        this.chunking$moogMinZ = mMinZ.isEmpty() ? CHUNKING$EMPTY_INTS : mMinZ.toIntArray();
+        this.chunking$moogMaxZ = mMaxZ.isEmpty() ? CHUNKING$EMPTY_INTS : mMaxZ.toIntArray();
         this.chunking$uMinX = uMinX;
         this.chunking$uMaxX = uMaxX;
         this.chunking$uMinY = uMinY;
@@ -627,54 +726,155 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         }
     }
 
-    @Inject(
-            method = "compute(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D",
-            at = @At("HEAD"),
-            cancellable = true
-    )
-    private void chunking$fastCompute(DensityFunction.FunctionContext ctx, CallbackInfoReturnable<Double> cir) {
+    @Override
+    public boolean chunking$hasMoogEnhanced() {
         if (!this.chunking$moogChecked) {
             this.chunking$hasMoog = ModCompat.hasMoogEnhancedBeardifier(this);
             this.chunking$moogChecked = true;
         }
-        if (this.chunking$hasMoog) {
+        return this.chunking$hasMoog;
+    }
+
+    @WrapMethod(method = "compute(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D")
+    private double chunking$fastCompute(DensityFunction.FunctionContext ctx, Operation<Double> original) {
+        if (chunking$hasMoogEnhanced()) {
             if (chunking$hasUnionBox()) {
                 int y = ctx.blockY();
                 if (y < this.chunking$uMinY || y > this.chunking$uMaxY) {
-                    cir.setReturnValue(0.0D);
-                    return;
+                    return 0.0D;
                 }
                 int x = ctx.blockX();
                 if (x < this.chunking$uMinX || x > this.chunking$uMaxX) {
-                    cir.setReturnValue(0.0D);
-                    return;
+                    return 0.0D;
                 }
                 int z = ctx.blockZ();
                 if (z < this.chunking$uMinZ || z > this.chunking$uMaxZ) {
-                    cir.setReturnValue(0.0D);
-                    return;
+                    return 0.0D;
                 }
             }
-            return;
+            if (CHUNKING$MOOG_COMPUTE_DENSITY != null) {
+                try {
+                    double base = chunking$computeDirect(ctx.blockX(), ctx.blockY(), ctx.blockZ());
+                    return (double) CHUNKING$MOOG_COMPUTE_DENSITY.invokeExact(ctx, base, (Object) this);
+                } catch (Throwable ignored) {
+                }
+            }
+            return original.call(ctx);
+        }
+        return chunking$computeDirect(ctx.blockX(), ctx.blockY(), ctx.blockZ());
+    }
+
+    @Unique
+    public boolean chunking$intersectsAnyPiece(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        if (chunking$hasMoogEnhanced()) {
+            if (!chunking$hasUnionBox()) {
+                return true;
+            }
+            if (maxY < this.chunking$uMinY || minY > this.chunking$uMaxY
+                    || maxX < this.chunking$uMinX || minX > this.chunking$uMaxX
+                    || maxZ < this.chunking$uMinZ || minZ > this.chunking$uMaxZ) {
+                return false;
+            }
+            int[] mMinX = this.chunking$moogMinX;
+            if (mMinX != null) {
+                int[] mMaxX = this.chunking$moogMaxX;
+                int[] mMinY = this.chunking$moogMinY;
+                int[] mMaxY = this.chunking$moogMaxY;
+                int[] mMinZ = this.chunking$moogMinZ;
+                int[] mMaxZ = this.chunking$moogMaxZ;
+                for (int i = 0, n = mMinX.length; i < n; i++) {
+                    if (maxY >= mMinY[i] && minY <= mMaxY[i]
+                            && maxX >= mMinX[i] && minX <= mMaxX[i]
+                            && maxZ >= mMinZ[i] && minZ <= mMaxZ[i]) {
+                        return true;
+                    }
+                }
+                return this.chunking$hasWork && chunking$intersectsVanillaPieces(minX, minY, minZ, maxX, maxY, maxZ);
+            }
+            return true;
         }
         if (!this.chunking$hasWork) {
-            cir.setReturnValue(0.0D);
-            return;
+            return false;
         }
-        int y = ctx.blockY();
-        if (y < this.chunking$uMinY || y > this.chunking$uMaxY) {
-            cir.setReturnValue(0.0D);
-            return;
+        if (maxY < this.chunking$uMinY || minY > this.chunking$uMaxY
+                || maxX < this.chunking$uMinX || minX > this.chunking$uMaxX
+                || maxZ < this.chunking$uMinZ || minZ > this.chunking$uMaxZ) {
+            return false;
         }
-        int x = ctx.blockX();
-        if (x < this.chunking$uMinX || x > this.chunking$uMaxX) {
-            cir.setReturnValue(0.0D);
-            return;
+        return chunking$intersectsVanillaPieces(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    @Unique
+    private boolean chunking$intersectsVanillaPieces(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        int[] pMinX = this.chunking$pMinX;
+        int pieceLen = pMinX.length;
+        if (pieceLen > 0) {
+            int[] pMaxX = this.chunking$pMaxX;
+            int[] pMinY = this.chunking$pMinY;
+            int[] pMaxY = this.chunking$pMaxY;
+            int[] pMinZ = this.chunking$pMinZ;
+            int[] pMaxZ = this.chunking$pMaxZ;
+            int[] pGroundY = this.chunking$pGroundY;
+            int[] pAdjKind = this.chunking$pAdjKind;
+            for (int i = 0; i < pieceLen; i++) {
+                int kind = pAdjKind[i];
+                if (kind == 0) {
+                    continue;
+                }
+                int r = CHUNKING$KERNEL_RADIUS;
+                int gy = pGroundY[i];
+                int yLo = (kind == CHUNKING$ADJ_ENCAPSULATE ? pMinY[i] : gy) - r;
+                int yHi = (kind == CHUNKING$ADJ_BEARD_BOX || kind == CHUNKING$ADJ_ENCAPSULATE ? Math.max(pMaxY[i], gy) : gy) + r;
+                if (maxY < yLo || minY > yHi) {
+                    continue;
+                }
+                if (maxX < pMinX[i] - r || minX > pMaxX[i] + r) {
+                    continue;
+                }
+                if (maxZ < pMinZ[i] - r || minZ > pMaxZ[i] + r) {
+                    continue;
+                }
+                return true;
+            }
         }
-        int z = ctx.blockZ();
-        if (z < this.chunking$uMinZ || z > this.chunking$uMaxZ) {
-            cir.setReturnValue(0.0D);
-            return;
+        int[] jX = this.chunking$jX;
+        int juncLen = jX.length;
+        if (juncLen > 0) {
+            int[] jY = this.chunking$jY;
+            int[] jZ = this.chunking$jZ;
+            int r = CHUNKING$KERNEL_RADIUS;
+            for (int i = 0; i < juncLen; i++) {
+                int jy = jY[i];
+                if (maxY < jy - r || minY > jy + r) {
+                    continue;
+                }
+                int jx = jX[i];
+                if (maxX < jx - r || minX > jx + r) {
+                    continue;
+                }
+                int jz = jZ[i];
+                if (maxZ < jz - r || minZ > jz + r) {
+                    continue;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Unique
+    private static final ThreadLocal<int[]> CHUNKING$ACTIVE_PIECES_TL =
+            ThreadLocal.withInitial(() -> new int[32]);
+
+    @Override
+    public double chunking$computeDirect(int x, int y, int z) {
+        if (!this.chunking$hasWork) {
+            return 0.0D;
+        }
+        if (y < this.chunking$uMinY || y > this.chunking$uMaxY
+                || x < this.chunking$uMinX || x > this.chunking$uMaxX
+                || z < this.chunking$uMinZ || z > this.chunking$uMaxZ) {
+            return 0.0D;
         }
 
         double total = 0.0D;
@@ -690,6 +890,12 @@ public abstract class BeardifierMixin implements BeardifierAccess {
             int[] pAdjKind = this.chunking$pAdjKind;
 
             for (int i = 0; i < pieceLen; i++) {
+                int gy = pGroundY[i];
+                int yLo = Math.min(pMinY[i], gy) - CHUNKING$KERNEL_RADIUS;
+                int yHi = Math.max(pMaxY[i], gy) + CHUNKING$KERNEL_RADIUS;
+                if (y < yLo || y > yHi) {
+                    continue;
+                }
                 int dx = Math.max(0, Math.max(pMinX[i] - x, x - pMaxX[i]));
                 if (dx >= CHUNKING$KERNEL_RADIUS) {
                     continue;
@@ -760,6 +966,6 @@ public abstract class BeardifierMixin implements BeardifierAccess {
             }
         }
 
-        cir.setReturnValue(total);
+        return total;
     }
 }

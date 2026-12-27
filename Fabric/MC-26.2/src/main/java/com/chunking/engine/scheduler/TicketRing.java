@@ -265,20 +265,101 @@ public final class TicketRing {
             Long2ByteMap chunks, Long2IntMap queueLevels,
             ActiveCheck activeCheck, LevelNotify activeNotify, TicketNotify ticketNotify
     ) {
-        for (int cx = minX; cx <= maxX; cx++) {
-            int dx = Math.abs(cx - nx);
-            for (int cz = minZ; cz <= maxZ; cz++) {
-                int dz = Math.abs(cz - nz);
-                int d = dx >= dz ? dx : dz;
-                long pos = ChunkPos.pack(cx, cz);
-                chunks.put(pos, (byte) d);
-                if (activeCheck.isActive(pos)) {
-                    activeNotify.notifyActive(pos, d);
-                } else {
-                    queueLevels.put(pos, d);
+        if (minX > maxX || minZ > maxZ) {
+            return;
+        }
+        int centerX = nx < minX ? minX : (nx > maxX ? maxX : nx);
+        int centerZ = nz < minZ ? minZ : (nz > maxZ ? maxZ : nz);
+        if (minX == maxX) {
+            int dx = Math.abs(minX - nx);
+            int maxOffZ = Math.max(centerZ - minZ, maxZ - centerZ);
+            addCell(minX, centerZ, dx, Math.abs(centerZ - nz),
+                    chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+            for (int oz = 1; oz <= maxOffZ; oz++) {
+                int czPos = centerZ + oz;
+                if (czPos <= maxZ) {
+                    addCell(minX, czPos, dx, Math.abs(czPos - nz),
+                            chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
                 }
-                ticketNotify.onTicketChange(pos, d, false, true);
+                int czNeg = centerZ - oz;
+                if (czNeg >= minZ) {
+                    addCell(minX, czNeg, dx, Math.abs(czNeg - nz),
+                            chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+                }
+            }
+            return;
+        }
+        if (minZ == maxZ) {
+            int dz = Math.abs(minZ - nz);
+            int maxOffX = Math.max(centerX - minX, maxX - centerX);
+            addCell(centerX, minZ, Math.abs(centerX - nx), dz,
+                    chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+            for (int ox = 1; ox <= maxOffX; ox++) {
+                int cxPos = centerX + ox;
+                if (cxPos <= maxX) {
+                    addCell(cxPos, minZ, Math.abs(cxPos - nx), dz,
+                            chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+                }
+                int cxNeg = centerX - ox;
+                if (cxNeg >= minX) {
+                    addCell(cxNeg, minZ, Math.abs(cxNeg - nx), dz,
+                            chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+                }
+            }
+            return;
+        }
+        int maxOffX = Math.max(centerX - minX, maxX - centerX);
+        int maxOffZ = Math.max(centerZ - minZ, maxZ - centerZ);
+        for (int ox = 0; ox <= maxOffX; ox++) {
+            int cxPos = centerX + ox;
+            if (cxPos <= maxX) {
+                addStripRowZ(cxPos, Math.abs(cxPos - nx), minZ, maxZ, centerZ, maxOffZ, nz,
+                        chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+            }
+            if (ox > 0) {
+                int cxNeg = centerX - ox;
+                if (cxNeg >= minX) {
+                    addStripRowZ(cxNeg, Math.abs(cxNeg - nx), minZ, maxZ, centerZ, maxOffZ, nz,
+                            chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+                }
             }
         }
+    }
+
+    private static void addStripRowZ(
+            int cx, int dx, int minZ, int maxZ, int centerZ, int maxOffZ, int nz,
+            Long2ByteMap chunks, Long2IntMap queueLevels,
+            ActiveCheck activeCheck, LevelNotify activeNotify, TicketNotify ticketNotify
+    ) {
+        addCell(cx, centerZ, dx, Math.abs(centerZ - nz),
+                chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+        for (int oz = 1; oz <= maxOffZ; oz++) {
+            int czPos = centerZ + oz;
+            if (czPos <= maxZ) {
+                addCell(cx, czPos, dx, Math.abs(czPos - nz),
+                        chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+            }
+            int czNeg = centerZ - oz;
+            if (czNeg >= minZ) {
+                addCell(cx, czNeg, dx, Math.abs(czNeg - nz),
+                        chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
+            }
+        }
+    }
+
+    private static void addCell(
+            int cx, int cz, int dx, int dz,
+            Long2ByteMap chunks, Long2IntMap queueLevels,
+            ActiveCheck activeCheck, LevelNotify activeNotify, TicketNotify ticketNotify
+    ) {
+        int d = dx >= dz ? dx : dz;
+        long pos = ChunkPos.pack(cx, cz);
+        chunks.put(pos, (byte) d);
+        if (activeCheck.isActive(pos)) {
+            activeNotify.notifyActive(pos, d);
+        } else {
+            queueLevels.put(pos, d);
+        }
+        ticketNotify.onTicketChange(pos, d, false, true);
     }
 }

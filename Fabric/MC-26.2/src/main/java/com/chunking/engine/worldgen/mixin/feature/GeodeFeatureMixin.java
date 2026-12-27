@@ -191,40 +191,16 @@ public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
         int minZ = originZ + minOffset;
         int maxZ = originZ + maxOffset;
 
-        double minThreshold = Math.min(Math.min(fillingThreshold, innerThreshold), Math.min(middleThreshold, outerThreshold));
         double maxNoiseContribution = (double) dpCount * CHUNKING$MAX_NORMAL_NOISE_ABS * Math.abs(noiseMultiplier);
-        double minNeededInvSqrt = minThreshold - maxNoiseContribution;
-        double minNeededCrackInvSqrt = crackThreshold - 3.0D * CHUNKING$MAX_NORMAL_NOISE_ABS * Math.abs(noiseMultiplier);
-        if (dpCount > 0 && minDpOff >= 0 && minNeededInvSqrt > 0.0D) {
-            int maxReach = Mth.ceil((double) dpCount / minNeededInvSqrt) + 1;
-            int clampMinX = minDpX - maxReach;
-            int clampMaxX = maxDpX + maxReach;
-            int clampMinY = minDpY - maxReach;
-            int clampMaxY = maxDpY + maxReach;
-            int clampMinZ = minDpZ - maxReach;
-            int clampMaxZ = maxDpZ + maxReach;
-            boolean canClamp = true;
-            if (generateCrack) {
-                if (crackPointOffset >= 0 && minNeededCrackInvSqrt > 0.0D) {
-                    int crackReach = Mth.ceil(3.0D / minNeededCrackInvSqrt) + 1;
-                    clampMinX = Math.min(clampMinX, cpX[0] - crackReach);
-                    clampMaxX = Math.max(clampMaxX, cpX[0] + crackReach);
-                    clampMinY = Math.min(clampMinY, cpY[2] - crackReach);
-                    clampMaxY = Math.max(clampMaxY, cpY[0] + crackReach);
-                    clampMinZ = Math.min(clampMinZ, cpZ[0] - crackReach);
-                    clampMaxZ = Math.max(clampMaxZ, cpZ[0] + crackReach);
-                } else {
-                    canClamp = false;
-                }
-            }
-            if (canClamp) {
-                minX = Math.max(minX, clampMinX);
-                maxX = Math.min(maxX, clampMaxX);
-                minY = Math.max(minY, clampMinY);
-                maxY = Math.min(maxY, clampMaxY);
-                minZ = Math.max(minZ, clampMinZ);
-                maxZ = Math.min(maxZ, clampMaxZ);
-            }
+        double minNeededOuterInvSqrt = outerThreshold - maxNoiseContribution;
+        if (dpCount > 0 && minDpOff >= 0 && minNeededOuterInvSqrt > 0.0D) {
+            int maxReach = Mth.ceil((double) dpCount / minNeededOuterInvSqrt) + 1;
+            minX = Math.max(minX, minDpX - maxReach);
+            maxX = Math.min(maxX, maxDpX + maxReach);
+            minY = Math.max(minY, minDpY - maxReach);
+            maxY = Math.min(maxY, maxDpY + maxReach);
+            minZ = Math.max(minZ, minDpZ - maxReach);
+            maxZ = Math.min(maxZ, maxDpZ + maxReach);
         }
 
         // Preserve exact BlockPos.betweenClosed Z -> Y -> X traversal order for RNG & placement parity.
@@ -238,18 +214,7 @@ public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
                         double dz = bz - dpZ[i];
                         invSqrtSum += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) dpOff[i]);
                     }
-                    double crackInvSqrtSum = 0.0D;
-                    boolean mayCrack = false;
-                    if (generateCrack) {
-                        for (int i = 0; i < 3; i++) {
-                            double dx = bx - cpX[i];
-                            double dy = by - cpY[i];
-                            double dz = bz - cpZ[i];
-                            crackInvSqrtSum += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) crackPointOffset);
-                        }
-                        mayCrack = crackInvSqrtSum >= minNeededCrackInvSqrt;
-                    }
-                    if (invSqrtSum < minNeededInvSqrt && !mayCrack) {
+                    if (invSqrtSum < minNeededOuterInvSqrt) {
                         continue;
                     }
 
@@ -257,13 +222,22 @@ public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
                             ? 0.0D
                             : normalNoise.getValue(bx, by, bz) * noiseMultiplier;
                     double distSum = invSqrtSum + (double) dpCount * noiseVal;
-                    double crackSum = mayCrack ? (crackInvSqrtSum + 3.0D * noiseVal) : 0.0D;
-                    if (distSum < minThreshold && (!mayCrack || crackSum < crackThreshold)) {
+                    if (distSum < outerThreshold) {
                         continue;
                     }
 
+                    double crackSum = 0.0D;
+                    if (generateCrack && distSum < fillingThreshold) {
+                        for (int i = 0; i < 3; i++) {
+                            double dx = bx - cpX[i];
+                            double dy = by - cpY[i];
+                            double dz = bz - cpZ[i];
+                            crackSum += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) crackPointOffset) + noiseVal;
+                        }
+                    }
+
                     mutPos.set(bx, by, bz);
-                    if (generateCrack && crackSum >= crackThreshold && distSum < fillingThreshold) {
+                    if (generateCrack && distSum < fillingThreshold && crackSum >= crackThreshold) {
                         this.safeSetBlock(level, mutPos, Blocks.AIR.defaultBlockState(), canReplace);
                         for (Direction dir : DIRECTIONS) {
                             adjPos.set(bx + dir.getStepX(), by + dir.getStepY(), bz + dir.getStepZ());
@@ -287,7 +261,7 @@ public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
                         }
                     } else if (distSum >= middleThreshold) {
                         this.safeSetBlock(level, mutPos, blockSettings.middleLayerProvider().getState(level, random, mutPos), canReplace);
-                    } else if (distSum >= outerThreshold) {
+                    } else {
                         this.safeSetBlock(level, mutPos, blockSettings.outerLayerProvider().getState(level, random, mutPos), canReplace);
                     }
                 }

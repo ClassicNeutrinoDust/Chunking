@@ -24,6 +24,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
 // Drives the frame-rate governor, initializes the unified per-frame streaming budget, and suppresses
 // render-thread synchronous section compiles during fast flight or non-CALM frame headroom without
 // injecting any custom draw passes (keeping Iris, Voxy, and Distant Horizons rendering pipelines 100%
@@ -47,6 +50,36 @@ public abstract class LevelRendererMixin {
 
     @Unique
     private boolean chunking$gpuProbed;
+
+    @Unique
+    private static volatile boolean chunking$irisProbeInit;
+
+    @Unique
+    private static volatile VarHandle chunking$irisShadowActiveHandle;
+
+    @Unique
+    private static boolean chunking$isIrisShadowPass() {
+        if (!MixinPlugin.isIrisLoaded()) {
+            return false;
+        }
+        if (!chunking$irisProbeInit) {
+            chunking$irisProbeInit = true;
+            try {
+                Class<?> sr = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer");
+                chunking$irisShadowActiveHandle = MethodHandles.lookup().findStaticVarHandle(sr, "ACTIVE", boolean.class);
+            } catch (Throwable ignored) {
+                chunking$irisShadowActiveHandle = null;
+            }
+        }
+        VarHandle h = chunking$irisShadowActiveHandle;
+        if (h != null) {
+            try {
+                return (boolean) h.get();
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
 
     @Inject(method = "compileSections", at = @At("HEAD"), require = 0)
     private void chunking$beginCompileSectionsFrame(CameraRenderState cameraRenderState, CallbackInfo ci) {
@@ -133,6 +166,12 @@ public abstract class LevelRendererMixin {
     @Unique
     private long chunking$lastRenderPassNs;
 
+    @Unique
+    private long chunking$renderPassStartNs;
+
+    @Unique
+    private int chunking$renderPassDepth;
+
     @Inject(method = "render", at = @At("HEAD"))
     private void chunking$updateCameraAndGovernor(
             GraphicsResourceAllocator allocator,
@@ -148,9 +187,15 @@ public abstract class LevelRendererMixin {
         if (!this.chunking$boostedRenderPriority) {
             this.chunking$boostedRenderPriority = true;
             try {
-                Thread cur = Thread.currentThread();
-                if (cur.getPriority() < Thread.MAX_PRIORITY) {
-                    cur.setPriority(Thread.MAX_PRIORITY);
+                // Keep Render thread at NORM_PRIORITY (matching Server, Workers, ZGC, and OpenGL
+                // driver threads) by default to prevent Windows priority-inversion stalls.
+                // -Dchunking.client_render_boost=true remains available as an opt-in override.
+                if (Boolean.parseBoolean(System.getProperty("chunking.client_render_boost", "false"))) {
+                    Thread cur = Thread.currentThread();
+                    int targetPrio = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
+                    if (cur.getPriority() != targetPrio) {
+                        cur.setPriority(targetPrio);
+                    }
                 }
                 com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
             } catch (Throwable ignored) {
@@ -187,19 +232,34 @@ public abstract class LevelRendererMixin {
             } catch (Throwable ignored) {
             }
         }
+        if (this.chunking$renderPassDepth > 0) {
+            long nowCheck = System.nanoTime();
+            if (this.chunking$renderPassStartNs != 0L && (nowCheck - this.chunking$renderPassStartNs) > 1_000_000_000L) {
+                this.chunking$renderPassDepth = 0;
+                this.chunking$renderPassStartNs = 0L;
+            } else {
+                this.chunking$renderPassDepth++;
+                return;
+            }
+        }
+        if (ClientRuntime.isIrisShadowPass()) {
+            return;
+        }
         long nowNs = System.nanoTime();
-        // Skip duplicate render-pass invocations (shadow/mirror passes) so frame baselines stay accurate.
+        // Skip duplicate render-pass invocations (mirror/secondary passes) so frame baselines stay accurate.
         if (this.chunking$lastRenderPassNs != 0L && (nowNs - this.chunking$lastRenderPassNs) < 500_000L) {
             return;
         }
+        this.chunking$renderPassDepth = 1;
         this.chunking$lastRenderPassNs = nowNs;
+        this.chunking$renderPassStartNs = nowNs;
+        Minecraft mcFrame = Minecraft.getInstance();
         FrameGuard gov = FrameGuard.get();
-        gov.onFrame(nowNs);
+        if (mcFrame == null || mcFrame.isWindowActive() || com.chunking.engine.client.bench.ClientBenchDriver.ENABLED) {
+            gov.onFrame(nowNs);
+        }
         ClientRuntime.onRenderFrame(nowNs, gov.frameBaselineMs());
         com.chunking.engine.base.core.LiveStats.get().onFrame(nowNs);
-
-        long frameStreamingBudgetNs = ClientRuntime.computeFrameStreamingBudgetNs(gov);
-        ClientRuntime.beginFrameStreamingBudget(frameStreamingBudgetNs);
 
         if (cameraRenderState == null || cameraRenderState.pos == null) {
             return;
@@ -219,8 +279,26 @@ public abstract class LevelRendererMixin {
         );
     }
 
+    @Inject(method = "render", at = @At("RETURN"))
+    private void chunking$endRenderPassTiming(CallbackInfo ci) {
+        if (this.chunking$renderPassDepth <= 0) {
+            return;
+        }
+        if (--this.chunking$renderPassDepth > 0) {
+            return;
+        }
+        long startNs = this.chunking$renderPassStartNs;
+        if (startNs != 0L) {
+            this.chunking$renderPassStartNs = 0L;
+            ClientRuntime.recordRenderPassDurationNs(System.nanoTime() - startNs);
+            ClientRuntime.beginFrameStreamingBudget(ClientRuntime.computeFrameStreamingBudgetNs(FrameGuard.get()));
+        }
+    }
+
     @Inject(method = "resetLevelRenderData", at = @At("HEAD"))
     private void chunking$onResetLevelRenderData(CallbackInfo ci) {
+        this.chunking$renderPassDepth = 0;
+        this.chunking$renderPassStartNs = 0L;
         ClientRuntime.get().onWorldReset();
     }
 }

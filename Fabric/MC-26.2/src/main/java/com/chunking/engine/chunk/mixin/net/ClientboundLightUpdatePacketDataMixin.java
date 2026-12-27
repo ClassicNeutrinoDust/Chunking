@@ -1,5 +1,7 @@
 package com.chunking.engine.chunk.mixin.net;
 
+import com.chunking.engine.base.MixinPlugin;
+import com.chunking.engine.lighting.LightMaps;
 import com.chunking.engine.lighting.access.LightEngineAccess;
 import com.chunking.engine.base.config.ModConfig;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -23,8 +25,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.BitSet;
 import java.util.List;
 
-// Avoids redundant DataLayer wrapper allocations and skips unset light sections via
-// BitSet.nextSetBit(int) when constructing light update packets.
+// Avoids redundant DataLayer wrapper allocations, skips unset light sections via
+// BitSet.nextSetBit(int), and preserves homogenous DataLayer immutability without mutating shared
+// visible light layers when constructing light update packets.
 @Mixin(ClientboundLightUpdatePacketData.class)
 public abstract class ClientboundLightUpdatePacketDataMixin {
     @Shadow
@@ -171,7 +174,7 @@ public abstract class ClientboundLightUpdatePacketDataMixin {
             emptyMask.set(sectionIndex);
         } else {
             mask.set(sectionIndex);
-            updates.add(dataLayer.getData().clone());
+            updates.add(LightMaps.snapshotDataLayerBytes(dataLayer));
         }
     }
 
@@ -183,7 +186,9 @@ public abstract class ClientboundLightUpdatePacketDataMixin {
             )
     )
     private DataLayer chunking$skipDataLayerCopyWrapper(DataLayer layer, Operation<DataLayer> original) {
-        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS
+                && !MixinPlugin.isScalableLuxLoaded()
+                && !MixinPlugin.isMoonriseLoaded()) {
             return layer;
         }
         return original.call(layer);
@@ -197,10 +202,12 @@ public abstract class ClientboundLightUpdatePacketDataMixin {
             )
     )
     private byte[] chunking$cloneDataLayerBytes(DataLayer layer, Operation<byte[]> original) {
-        byte[] data = original.call(layer);
-        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && data != null) {
-            return data.clone();
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && layer != null) {
+            if (MixinPlugin.isScalableLuxLoaded() || MixinPlugin.isMoonriseLoaded()) {
+                return original.call(layer);
+            }
+            return LightMaps.snapshotDataLayerBytes(layer);
         }
-        return data;
+        return original.call(layer);
     }
 }

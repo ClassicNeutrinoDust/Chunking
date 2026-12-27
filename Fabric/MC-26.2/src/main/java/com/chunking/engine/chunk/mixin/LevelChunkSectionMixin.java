@@ -27,6 +27,7 @@ import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -79,6 +80,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
 
     @Shadow
     @Final
+    @Mutable
     private PalettedContainer<BlockState> states;
 
     @Shadow
@@ -177,6 +179,14 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             return;
         }
         cir.setReturnValue(chunking$setBlockStateFast(x, y, z, state, check));
+    }
+
+    @Override
+    public BlockState chunking$setBlockStateUnchecked(int x, int y, int z, BlockState state) {
+        if (!ModConfig.SIMD_NOISE || MixinPlugin.isLithiumLoaded()) {
+            return this.setBlockState(x, y, z, state, false);
+        }
+        return chunking$setBlockStateFast(x, y, z, state, false);
     }
 
     @Unique
@@ -335,6 +345,9 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
 
     @Unique
     private BlockState chunking$setBlockStateSlow(int x, int y, int z, BlockState state, boolean check) {
+        this.chunking$lastPalette = null;
+        this.chunking$lastState = null;
+        this.chunking$lastOldState = null;
         BlockState oldState = check
                 ? this.states.getAndSet(x, y, z, state)
                 : this.states.getAndSetUnchecked(x, y, z, state);
@@ -597,5 +610,53 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
         this.fluidCount += (short) extra[1];
         this.tickingFluidCount += (short) extra[2];
         return true;
+    }
+
+    @Override
+    public void chunking$installFromLocal(
+            LevelChunkSection incoming,
+            net.minecraft.core.Registry<Biome> clientBiomes
+    ) {
+        LevelChunkSectionMixin src = (LevelChunkSectionMixin) (Object) incoming;
+        this.states = src.states;
+        this.nonEmptyBlockCount = src.nonEmptyBlockCount;
+        this.fluidCount = src.fluidCount;
+        this.tickingBlockCount = src.tickingBlockCount;
+        this.tickingFluidCount = src.tickingFluidCount;
+        this.chunking$lastPalette = null;
+        this.chunking$lastState = null;
+        this.chunking$lastOldState = null;
+        this.chunking$indexLayout = 0;
+
+        PalettedContainerRO<Holder<Biome>> srcBiomes = src.biomes;
+        if (this.biomes instanceof PalettedContainer<Holder<Biome>> dstBiomes && srcBiomes != null) {
+            if (clientBiomes == null) {
+                this.biomes = srcBiomes;
+                return;
+            }
+            Holder<Biome> lastSrc = null;
+            Holder<Biome> lastDst = null;
+            for (int y = 0; y < 4; y++) {
+                for (int z = 0; z < 4; z++) {
+                    for (int x = 0; x < 4; x++) {
+                        Holder<Biome> s = srcBiomes.get(x, y, z);
+                        Holder<Biome> d;
+                        if (s == lastSrc) {
+                            d = lastDst;
+                        } else {
+                            d = s.unwrapKey()
+                                    .flatMap(clientBiomes::get)
+                                    .map(ref -> (Holder<Biome>) ref)
+                                    .orElse(s);
+                            lastSrc = s;
+                            lastDst = d;
+                        }
+                        dstBiomes.getAndSetUnchecked(x, y, z, d);
+                    }
+                }
+            }
+        } else {
+            this.biomes = srcBiomes;
+        }
     }
 }

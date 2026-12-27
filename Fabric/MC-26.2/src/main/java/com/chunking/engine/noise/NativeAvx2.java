@@ -33,7 +33,9 @@ public final class NativeAvx2 {
 
     private static final boolean AVAILABLE;
     private static final MethodHandle MH_NORMAL_COL;
+    private static final MethodHandle MH_NORMAL_COL_LEGACY8;
     private static final MethodHandle MH_NORMAL_BATCH3D_INT;
+    private static final MethodHandle MH_NORMAL_CELL4X8X4;
     private static final MethodHandle MH_BLENDED_COL;
     private static final MethodHandle MH_RTREE_COL;
 
@@ -41,9 +43,6 @@ public final class NativeAvx2 {
         MemorySegment dTargets;
         MemorySegment outLeaves;
         int capacity;
-        MemorySegment bandMins;
-        MemorySegment bandMaxs;
-        int bandCapacity;
 
         void ensureCapacity(int count) {
             if (count > capacity) {
@@ -54,16 +53,6 @@ public final class NativeAvx2 {
                 capacity = newCap;
             }
         }
-
-        void ensureBandCapacity(int bands) {
-            if (bands > bandCapacity) {
-                int newCap = Math.max(bands, Math.max(16, bandCapacity * 2));
-                Arena arena = Arena.ofAuto();
-                bandMins = arena.allocate((long) newCap * 8L, 32L);
-                bandMaxs = arena.allocate((long) newCap * 8L, 32L);
-                bandCapacity = newCap;
-            }
-        }
     }
 
     private static final ThreadLocal<RTreeColumnScratch> RTREE_SCRATCH_TL =
@@ -72,7 +61,9 @@ public final class NativeAvx2 {
     static {
         boolean ok = false;
         MethodHandle mhCol = null;
+        MethodHandle mhColLegacy8 = null;
         MethodHandle mhBatch = null;
+        MethodHandle mhCell484 = null;
         MethodHandle mhBlended = null;
         MethodHandle mhRTree = null;
         String loadedPath = null;
@@ -102,20 +93,41 @@ public final class NativeAvx2 {
                     if (!cpuSupportsAvx2) {
                         reason = "CPU lacks AVX2 hardware support (falling back to pure Java)";
                     } else {
-                    mhCol = linker.downcallHandle(
-                            lookup.findOrThrow("chunking_avx2_normal_col"),
-                            FunctionDescriptor.ofVoid(
-                                    ValueLayout.ADDRESS,      // const OctaveDesc* octs
-                                    ValueLayout.JAVA_INT,     // int32_t numOctaves
-                                    ValueLayout.JAVA_DOUBLE,  // double xFixed
-                                    ValueLayout.ADDRESS,      // const int32_t* by
-                                    ValueLayout.JAVA_DOUBLE,  // double yScale
-                                    ValueLayout.JAVA_DOUBLE,  // double zFixed
-                                    ValueLayout.ADDRESS,      // double* out
-                                    ValueLayout.JAVA_INT      // int32_t count
-                            ),
-                            criticalHeap
-                    );
+                    MemorySegment normalColSym = lookup.findOrThrow("chunking_avx2_normal_col");
+                    boolean isArm64Target = target.fileName().contains("neon");
+                    boolean hasAbiV2 = lookup.find("chunking_normal_col_abi_version").isPresent();
+                    if (isArm64Target && !hasAbiV2) {
+                        mhColLegacy8 = linker.downcallHandle(
+                                normalColSym,
+                                FunctionDescriptor.ofVoid(
+                                        ValueLayout.ADDRESS,      // const OctaveDesc* octs
+                                        ValueLayout.JAVA_INT,     // int32_t numOctaves
+                                        ValueLayout.JAVA_DOUBLE,  // double xFixed
+                                        ValueLayout.ADDRESS,      // const int32_t* by
+                                        ValueLayout.JAVA_DOUBLE,  // double yScale
+                                        ValueLayout.JAVA_DOUBLE,  // double zFixed
+                                        ValueLayout.ADDRESS,      // double* out
+                                        ValueLayout.JAVA_INT      // int32_t count
+                                ),
+                                criticalHeap
+                        );
+                    } else {
+                        mhCol = linker.downcallHandle(
+                                normalColSym,
+                                FunctionDescriptor.ofVoid(
+                                        ValueLayout.ADDRESS,      // const OctaveDesc* octs
+                                        ValueLayout.JAVA_INT,     // int32_t numOctaves
+                                        ValueLayout.JAVA_DOUBLE,  // double xFixed
+                                        ValueLayout.ADDRESS,      // const int32_t* by
+                                        ValueLayout.JAVA_INT,     // int32_t startIdx
+                                        ValueLayout.JAVA_DOUBLE,  // double yScale
+                                        ValueLayout.JAVA_DOUBLE,  // double zFixed
+                                        ValueLayout.ADDRESS,      // double* out
+                                        ValueLayout.JAVA_INT      // int32_t totalCount
+                                ),
+                                criticalHeap
+                        );
+                    }
 
                     mhBatch = linker.downcallHandle(
                             lookup.findOrThrow("chunking_avx2_normal_batch3d_int"),
@@ -132,6 +144,24 @@ public final class NativeAvx2 {
                             ),
                             criticalHeap
                     );
+
+                    MemorySegment cell484Sym = lookup.find("chunking_avx2_normal_cell4x8x4").orElse(null);
+                    if (cell484Sym != null) {
+                        mhCell484 = linker.downcallHandle(
+                                cell484Sym,
+                                FunctionDescriptor.ofVoid(
+                                        ValueLayout.ADDRESS,      // const OctaveDesc* octs
+                                        ValueLayout.JAVA_INT,     // int32_t numOctaves
+                                        ValueLayout.ADDRESS,      // const int32_t* bx
+                                        ValueLayout.ADDRESS,      // const int32_t* by
+                                        ValueLayout.ADDRESS,      // const int32_t* bz
+                                        ValueLayout.JAVA_DOUBLE,  // double xzScale
+                                        ValueLayout.JAVA_DOUBLE,  // double yScale
+                                        ValueLayout.ADDRESS       // double* out
+                                ),
+                                criticalHeap
+                        );
+                    }
 
                     // Optional bindings for backward compatibility with older chunking_avx2.dll builds
                     MemorySegment blendedSym = lookup.find("chunking_avx2_blended_col").orElse(null);
@@ -198,7 +228,9 @@ public final class NativeAvx2 {
         }
         AVAILABLE = ok;
         MH_NORMAL_COL = mhCol;
+        MH_NORMAL_COL_LEGACY8 = mhColLegacy8;
         MH_NORMAL_BATCH3D_INT = mhBatch;
+        MH_NORMAL_CELL4X8X4 = mhCell484;
         MH_BLENDED_COL = mhBlended;
         MH_RTREE_COL = mhRTree;
 
@@ -219,6 +251,10 @@ public final class NativeAvx2 {
 
     public static boolean isAvailable() {
         return AVAILABLE;
+    }
+
+    public static boolean hasNormalCell4x8x4Kernel() {
+        return MH_NORMAL_CELL4X8X4 != null;
     }
 
     public static boolean hasBlendedKernel() {
@@ -433,6 +469,15 @@ public final class NativeAvx2 {
         return seg;
     }
 
+    public static MemorySegment packLongArray(long[] arr) {
+        if (arr == null || arr.length == 0) {
+            return MemorySegment.NULL;
+        }
+        MemorySegment seg = Arena.ofAuto().allocate((long) arr.length * 8L, 32L);
+        MemorySegment.copy(arr, 0, seg, ValueLayout.JAVA_LONG, 0L, arr.length);
+        return seg;
+    }
+
     // Evaluates an entire Y-column of count depth queries against a native-packed FlatBiomeTree in a
     // single AVX2 call. if any depth coordinate in dQs[0..count-1] overflows signed 32-bit int (in which
     // case outBiomes is untouched and the caller falls back to Java).
@@ -442,8 +487,9 @@ public final class NativeAvx2 {
             int seedLeafIdx,
             boolean allDepthNonNeg,
             boolean disjointDepthBands,
-            long[] depthBandMins,
-            long[] depthBandMaxs,
+            MemorySegment bandMinsSeg,
+            MemorySegment bandMaxsSeg,
+            int bandCount,
             int t0, int t1, int t2, int t3, int t5,
             long[] dQs,
             int count,
@@ -464,18 +510,10 @@ public final class NativeAvx2 {
             dTargetsSeg.set(ValueLayout.JAVA_INT, (long) yi * 4L, di);
         }
 
-        MemorySegment bandMinsSeg = MemorySegment.NULL;
-        MemorySegment bandMaxsSeg = MemorySegment.NULL;
-        int bandCount = 0;
-        if (disjointDepthBands && depthBandMins != null && depthBandMaxs != null) {
-            bandCount = Math.min(depthBandMins.length, depthBandMaxs.length);
-            if (bandCount > 0) {
-                scratch.ensureBandCapacity(bandCount);
-                bandMinsSeg = scratch.bandMins;
-                bandMaxsSeg = scratch.bandMaxs;
-                MemorySegment.copy(depthBandMins, 0, bandMinsSeg, ValueLayout.JAVA_LONG, 0L, bandCount);
-                MemorySegment.copy(depthBandMaxs, 0, bandMaxsSeg, ValueLayout.JAVA_LONG, 0L, bandCount);
-            }
+        if (!disjointDepthBands || bandMinsSeg == null || bandMaxsSeg == null || bandCount <= 0) {
+            bandMinsSeg = MemorySegment.NULL;
+            bandMaxsSeg = MemorySegment.NULL;
+            bandCount = 0;
         }
 
         MemorySegment outLeavesSeg = scratch.outLeaves;
@@ -525,8 +563,39 @@ public final class NativeAvx2 {
         if (count > by.length || count > out.length || octsSeg.byteSize() < (long) numOctaves * OCTAVE_STRIDE) {
             throw new IllegalArgumentException("Native bounds exceeded in evalNormalColumn");
         }
+        if (MH_NORMAL_COL == null) {
+            evalNormalColumnLegacy8(octsSeg, numOctaves, xFixed, by, yScale, zFixed, out, count);
+            return;
+        }
         try {
             MH_NORMAL_COL.invokeExact(
+                    octsSeg,
+                    numOctaves,
+                    xFixed,
+                    MemorySegment.ofArray(by),
+                    0,
+                    yScale,
+                    zFixed,
+                    MemorySegment.ofArray(out),
+                    count
+            );
+        } catch (Throwable t) {
+            throw new IllegalStateException("AVX2 evalNormalColumn invocation failed", t);
+        }
+    }
+
+    private static void evalNormalColumnLegacy8(
+            MemorySegment octsSeg,
+            int numOctaves,
+            double xFixed,
+            int[] by,
+            double yScale,
+            double zFixed,
+            double[] out,
+            int count
+    ) {
+        try {
+            MH_NORMAL_COL_LEGACY8.invokeExact(
                     octsSeg,
                     numOctaves,
                     xFixed,
@@ -552,33 +621,105 @@ public final class NativeAvx2 {
             double[] out,
             int totalCount
     ) {
-        int len = totalCount - startIdx;
-        if (len <= 0) {
+        if (totalCount <= startIdx) {
             return;
         }
         if (startIdx < 0 || totalCount > by.length || totalCount > out.length
                 || octsSeg.byteSize() < (long) numOctaves * OCTAVE_STRIDE) {
             throw new IllegalArgumentException("Native bounds exceeded in evalNormalColumnRange");
         }
+        if (MH_NORMAL_COL == null) {
+            evalNormalColumnRangeLegacy8(octsSeg, numOctaves, xFixed, by, startIdx, yScale, zFixed, out, totalCount);
+            return;
+        }
         try {
-            MemorySegment bySeg = startIdx == 0
-                    ? MemorySegment.ofArray(by)
-                    : MemorySegment.ofArray(by).asSlice((long) startIdx * 4L, (long) len * 4L);
-            MemorySegment outSeg = startIdx == 0
-                    ? MemorySegment.ofArray(out)
-                    : MemorySegment.ofArray(out).asSlice((long) startIdx * 8L, (long) len * 8L);
             MH_NORMAL_COL.invokeExact(
                     octsSeg,
                     numOctaves,
                     xFixed,
-                    bySeg,
+                    MemorySegment.ofArray(by),
+                    startIdx,
                     yScale,
                     zFixed,
-                    outSeg,
-                    len
+                    MemorySegment.ofArray(out),
+                    totalCount
             );
         } catch (Throwable t) {
             throw new IllegalStateException("AVX2 evalNormalColumnRange invocation failed", t);
+        }
+    }
+
+    private static void evalNormalColumnRangeLegacy8(
+            MemorySegment octsSeg,
+            int numOctaves,
+            double xFixed,
+            int[] by,
+            int startIdx,
+            double yScale,
+            double zFixed,
+            double[] out,
+            int totalCount
+    ) {
+        try {
+            if (startIdx == 0) {
+                MH_NORMAL_COL_LEGACY8.invokeExact(
+                        octsSeg,
+                        numOctaves,
+                        xFixed,
+                        MemorySegment.ofArray(by),
+                        yScale,
+                        zFixed,
+                        MemorySegment.ofArray(out),
+                        totalCount
+                );
+            } else {
+                int count = totalCount - startIdx;
+                int[] bySlice = java.util.Arrays.copyOfRange(by, startIdx, totalCount);
+                double[] outSlice = new double[count];
+                MH_NORMAL_COL_LEGACY8.invokeExact(
+                        octsSeg,
+                        numOctaves,
+                        xFixed,
+                        MemorySegment.ofArray(bySlice),
+                        yScale,
+                        zFixed,
+                        MemorySegment.ofArray(outSlice),
+                        count
+                );
+                System.arraycopy(outSlice, 0, out, startIdx, count);
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException("AVX2 evalNormalColumnRange invocation failed", t);
+        }
+    }
+
+    public static void evalNormalCell4x8x4(
+            MemorySegment octsSeg,
+            int numOctaves,
+            int[] bx,
+            int[] by,
+            int[] bz,
+            double xzScale,
+            double yScale,
+            double[] out
+    ) {
+        if (bx.length < 128 || by.length < 128 || bz.length < 128 || out.length < 128
+                || octsSeg.byteSize() < (long) numOctaves * OCTAVE_STRIDE) {
+            throw new IllegalArgumentException("Native bounds exceeded in evalNormalCell4x8x4");
+        }
+        try {
+            MH_NORMAL_CELL4X8X4.invokeExact(
+                    octsSeg,
+                    numOctaves,
+                    MemorySegment.ofArray(bx),
+                    MemorySegment.ofArray(by),
+                    MemorySegment.ofArray(bz),
+                    xzScale,
+                    yScale,
+                    MemorySegment.ofArray(out)
+            );
+        } catch (Throwable t) {
+            throw new IllegalStateException("AVX2 evalNormalCell4x8x4 invocation failed", t);
         }
     }
 
@@ -635,7 +776,7 @@ public final class NativeAvx2 {
             return;
         }
         if (startIdx < 0 || totalCount > by.length || totalCount > out.length
-                || octsSeg.byteSize() < (long) (numMain + numMin + numMax) * OCTAVE_STRIDE) {
+                || octsSeg.byteSize() < (long) (numMain + numMin + numMax) * BLENDED_OCTAVE_STRIDE) {
             throw new IllegalArgumentException("Native bounds exceeded in evalBlendedColumn");
         }
         try {

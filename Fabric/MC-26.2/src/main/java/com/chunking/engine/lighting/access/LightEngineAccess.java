@@ -30,4 +30,8 @@ public interface LightEngineAccess {
     default int chunking$getEmission(long blockPos, BlockState state) {
         return 0;
     }
+
+    default int chunking$pendingQueueSize() {
+        return 0;
+    }
 }

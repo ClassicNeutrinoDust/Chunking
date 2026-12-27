@@ -64,9 +64,20 @@ public final class SectionReader {
         }
     }
 
+    public static void clearSessionCaches() {
+        clearBiomeCache();
+        SIMPLE_BLOCK_CACHE.clear();
+        SIMPLE_BLOCK_CACHE_SIZE.set(0);
+        PROPS_BLOCK_CACHE.clear();
+        PROPS_BLOCK_CACHE_SIZE.set(0);
+    }
+
     private SectionReader() {}
 
     private static int simpleCacheLimit() {
+        if (com.chunking.engine.base.config.ModConfig.isClientEnvironment()) {
+            return 16_384;
+        }
         try {
             return Math.max(MIN_SIMPLE_CACHE, Math.min(MAX_SOFT_CACHE, BuiltInRegistries.BLOCK.size() * 2));
         } catch (Throwable ignored) {
@@ -75,6 +86,9 @@ public final class SectionReader {
     }
 
     private static int propsCacheLimit() {
+        if (com.chunking.engine.base.config.ModConfig.isClientEnvironment()) {
+            return 16_384;
+        }
         try {
             return Math.max(MIN_PROPS_CACHE, Math.min(MAX_SOFT_CACHE, Block.BLOCK_STATE_REGISTRY.size() * 2));
         } catch (Throwable ignored) {

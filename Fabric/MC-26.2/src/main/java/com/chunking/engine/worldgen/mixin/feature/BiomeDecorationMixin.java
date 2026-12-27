@@ -3,6 +3,7 @@ package com.chunking.engine.worldgen.mixin.feature;
 import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import com.chunking.engine.chunk.access.PalettedDataAccess;
 import it.unimi.dsi.fastutil.ints.IntArraySet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ObjectArraySet;
 import net.minecraft.CrashReport;
 import net.minecraft.ReportedException;
@@ -49,6 +50,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,6 +75,29 @@ public abstract class BiomeDecorationMixin {
 
     @Unique
     private record CachedStructures(java.lang.ref.WeakReference<Registry<Structure>> registryRef, int size, Structure[][] byStep) {}
+
+    // Single-allocation reusable crash-context supplier eliminating hundreds of per-chunk lambda allocations
+    // across heavy modded biome/structure packs.
+    @Unique
+    private static final class ChunkingDescSupplier<T> implements Supplier<String> {
+        private final Registry<T> registry;
+        T current;
+
+        ChunkingDescSupplier(Registry<T> registry) {
+            this.registry = registry;
+        }
+
+        @Override
+        public String get() {
+            T target = this.current;
+            if (target == null) {
+                return "unknown";
+            }
+            return this.registry.getResourceKey(target)
+                    .map(Object::toString)
+                    .orElseGet(target::toString);
+        }
+    }
 
     @Unique
     private static volatile CachedStructures chunking$lastStructures;
@@ -269,7 +294,7 @@ public abstract class BiomeDecorationMixin {
         Registry<Structure> structureRegistry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
         Structure[][] structuresByStep = chunking$getStructuresByStep(structureRegistry);
         List<FeatureSorter.StepFeatureData> steps = this.featuresPerStep.get();
-        WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(RandomSupport.generateUniqueSeed()));
+        WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
         long decorationSeed = random.setDecorationSeed(level.getSeed(), origin.getX(), origin.getZ());
 
         ObjectArraySet<Holder<Biome>> biomes = new ObjectArraySet<>(8);
@@ -283,6 +308,7 @@ public abstract class BiomeDecorationMixin {
                 }
             }
         }
+        int rawBiomeCount = biomes.size();
         Set<Holder<Biome>> possibleBiomes = this.biomeSource.possibleBiomes();
         biomes.retainAll(possibleBiomes);
 
@@ -306,19 +332,30 @@ public abstract class BiomeDecorationMixin {
             int totalSteps = Math.max(CHUNKING$DECORATION_STEPS, stepCount);
             ChunkGenerator self = (ChunkGenerator) (Object) this;
             BoundingBox writableArea = null;
+            Map<Structure, LongSet> chunkRefs = structureManager.shouldGenerateStructures()
+                    ? chunk.getAllReferences()
+                    : null;
+            boolean hasChunkStructures = chunkRefs != null && !chunkRefs.isEmpty();
+            ChunkingDescSupplier<Structure> structureDesc = hasChunkStructures
+                    ? new ChunkingDescSupplier<>(structureRegistry)
+                    : null;
+            ChunkingDescSupplier<PlacedFeature> featureDesc = biomeCount > 0
+                    ? new ChunkingDescSupplier<>(placedFeatureRegistry)
+                    : null;
 
             for (int step = 0; step < totalSteps; step++) {
-                int featureIdx = 0;
-                if (structureManager.shouldGenerateStructures() && step < structuresByStep.length) {
+                if (hasChunkStructures && step < structuresByStep.length) {
                     Structure[] stepStructures = structuresByStep[step];
+                    level.setCurrentlyGenerating(structureDesc);
                     for (int si = 0; si < stepStructures.length; si++) {
                         Structure structure = stepStructures[si];
-                        random.setFeatureSeed(decorationSeed, featureIdx, step);
-                        Supplier<String> desc = () -> structureRegistry.getResourceKey(structure)
-                                .map(Object::toString)
-                                .orElseGet(structure::toString);
+                        LongSet refs = chunkRefs.get(structure);
+                        if (refs == null || refs.isEmpty()) {
+                            continue;
+                        }
+                        random.setFeatureSeed(decorationSeed, si, step);
+                        structureDesc.current = structure;
                         try {
-                            level.setCurrentlyGenerating(desc);
                             List<StructureStart> starts = structureManager.startsForStructure(sectionPos, structure);
                             for (int st = 0; st < starts.size(); st++) {
                                 if (writableArea == null) {
@@ -328,10 +365,9 @@ public abstract class BiomeDecorationMixin {
                             }
                         } catch (Exception e) {
                             CrashReport report = CrashReport.forThrowable(e, "Feature placement");
-                            report.addCategory("Feature").setDetail("Description", Objects.requireNonNull(desc)::get);
+                            report.addCategory("Feature").setDetail("Description", Objects.requireNonNull(structureDesc)::get);
                             throw new ReportedException(report);
                         }
-                        featureIdx++;
                     }
                 }
 
@@ -344,20 +380,54 @@ public abstract class BiomeDecorationMixin {
                     }
                     if (indices.length > 0) {
                         List<PlacedFeature> stepFeatures = steps.get(step).features();
-                        for (int i = 0; i < indices.length; i++) {
-                            int idx = indices[i];
-                            PlacedFeature feature = stepFeatures.get(idx);
-                            Supplier<String> desc = () -> placedFeatureRegistry.getResourceKey(feature)
-                                    .map(Object::toString)
-                                    .orElseGet(feature::toString);
-                            random.setFeatureSeed(decorationSeed, idx, step);
-                            try {
-                                level.setCurrentlyGenerating(desc);
-                                feature.placeWithBiomeCheck(level, self, random, origin);
-                            } catch (Exception e) {
-                                CrashReport report = CrashReport.forThrowable(e, "Feature placement");
-                                report.addCategory("Feature").setDetail("Description", Objects.requireNonNull(desc)::get);
-                                throw new ReportedException(report);
+                        level.setCurrentlyGenerating(featureDesc);
+                        boolean canSkipBiome = rawBiomeCount == 1 && biomeCount == 1;
+                        com.chunking.engine.worldgen.feature.FastPlacement.SingleBiomeGuard guard = canSkipBiome
+                                ? com.chunking.engine.worldgen.feature.FastPlacement.SINGLE_BIOME_GUARD.get()
+                                : null;
+                        boolean prevActive = false;
+                        int prevMinX = 0, prevMaxX = 0, prevMinZ = 0, prevMaxZ = 0;
+                        PlacedFeature prevTop = null;
+                        if (guard != null) {
+                            prevActive = guard.active;
+                            prevMinX = guard.minSafeX;
+                            prevMaxX = guard.maxSafeX;
+                            prevMinZ = guard.minSafeZ;
+                            prevMaxZ = guard.maxSafeZ;
+                            prevTop = guard.topFeature;
+                            // Margin of 2 blocks keeps Voronoi (px - 2) >> 2 and +1 strictly inside the scanned 3x3 chunks.
+                            guard.minSafeX = (centerX - 1) * 16 + 2;
+                            guard.maxSafeX = (centerX + 1) * 16 + 13;
+                            guard.minSafeZ = (centerZ - 1) * 16 + 2;
+                            guard.maxSafeZ = (centerZ + 1) * 16 + 13;
+                            guard.active = true;
+                        }
+                        try {
+                            for (int i = 0; i < indices.length; i++) {
+                                int idx = indices[i];
+                                PlacedFeature feature = stepFeatures.get(idx);
+                                featureDesc.current = feature;
+                                random.setFeatureSeed(decorationSeed, idx, step);
+                                if (guard != null) {
+                                    guard.topFeature = feature;
+                                    guard.active = true;
+                                }
+                                try {
+                                    feature.placeWithBiomeCheck(level, self, random, origin);
+                                } catch (Exception e) {
+                                    CrashReport report = CrashReport.forThrowable(e, "Feature placement");
+                                    report.addCategory("Feature").setDetail("Description", Objects.requireNonNull(featureDesc)::get);
+                                    throw new ReportedException(report);
+                                }
+                            }
+                        } finally {
+                            if (guard != null) {
+                                guard.active = prevActive;
+                                guard.minSafeX = prevMinX;
+                                guard.maxSafeX = prevMaxX;
+                                guard.minSafeZ = prevMinZ;
+                                guard.maxSafeZ = prevMaxZ;
+                                guard.topFeature = prevTop;
                             }
                         }
                     }

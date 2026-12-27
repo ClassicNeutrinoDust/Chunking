@@ -97,6 +97,15 @@ public abstract class PlayerChunkSenderMixin {
     @Unique
     private Object chunking$lastLevel;
 
+    @Unique
+    private double[] chunking$headingParams;
+
+    @Unique
+    private long chunking$lastEmptySendNs;
+
+    @Unique
+    private int chunking$lastEmptyPendingSize;
+
     @WrapOperation(
             method = "sendNextChunks",
             at = @At(
@@ -171,42 +180,26 @@ public abstract class PlayerChunkSenderMixin {
             return;
         }
         FrameGuard gov = FrameGuard.get();
-        boolean clientActive = gov.hasActiveClientFrames();
+        boolean clientActive = gov.isClientJoiningOrActive();
         double lastTickMs = TickBudget.lastRecordedTickMs();
         if (clientActive && this.memoryConnection && ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             gov.recordClientWorldSections(player.level().getSectionsCount());
             double speedSq = this.chunking$vx * this.chunking$vx + this.chunking$vz * this.chunking$vz;
-            boolean movingFast = speedSq >= 0.64D;
-            boolean veryFast = speedSq >= 2.25D;
-            float maxRate;
-            int maxUnack;
-            if (gov.level() == FrameGuard.Level.SEVERE || lastTickMs > 30.0D) {
-                maxRate = 3.0F;
-                maxUnack = 1;
-            } else if (gov.level() == FrameGuard.Level.MILD
-                    || gov.isServerTickPressured()
-                    || lastTickMs > 22.0D) {
-                maxRate = movingFast ? 6.0F : 4.0F;
-                maxUnack = 1;
-            } else {
-                float renderLoad = gov.clientRenderLoad();
-                boolean igpu = gov.isIntegratedGpu();
-                float calmRate = igpu
-                        ? (veryFast ? 6.5F : (movingFast ? 5.0F : 4.0F))
-                        : (veryFast ? 10.0F : (movingFast ? 8.0F : 6.0F));
-                float busyRate = igpu
-                        ? (veryFast ? 4.0F : (movingFast ? 3.0F : 2.0F))
-                        : (veryFast ? 6.5F : (movingFast ? 5.0F : 3.0F));
-                float t = Math.max(0.0F, Math.min(1.0F, (renderLoad - 0.15F) / 0.65F));
-                maxRate = calmRate + t * (busyRate - calmRate);
-                if (gov.isClientRenderPipelineBusy()) {
-                    maxRate = Math.min(maxRate, busyRate);
-                }
-                maxUnack = 1;
+            float maxRate = chunking$clientMaxRate(gov, lastTickMs, speedSq);
+            float minRate = Math.min(maxRate, speedSq >= 16.0D ? 4.0F : (speedSq >= 0.64D ? 2.0F : 1.0F));
+            long now = System.nanoTime();
+            long prev = this.chunking$lastSendNs;
+            int nextMaxUnack = chunking$clientMaxUnack(gov, lastTickMs, speedSq);
+            if (this.unacknowledgedBatches < this.maxUnacknowledgedBatches) {
+                this.chunking$lastSendNs = now;
             }
-            // True closed-loop client backpressure: never force a high minimum floor onto a busy GPU/staging buffer.
-            this.desiredChunksPerTick = Mth.clamp(this.desiredChunksPerTick, movingFast ? 2.0F : 1.0F, maxRate);
-            this.maxUnacknowledgedBatches = maxUnack;
+            double elapsedTicks = prev == 0L
+                    ? 1.0D
+                    : Math.max(0.10D, Math.min(1.0D, (now - prev) / 50_000_000.0D));
+            float scaledRate = (float) Math.max(minRate, Math.min(maxRate, Math.ceil(maxRate * elapsedTicks)));
+            this.desiredChunksPerTick = Mth.clamp(scaledRate, minRate, maxRate);
+            this.batchQuota = Math.min(this.batchQuota, maxRate);
+            this.maxUnacknowledgedBatches = nextMaxUnack;
             return;
         }
         float cap = this.memoryConnection ? MAX_LOCAL_CHUNKS_PER_TICK : MAX_HEALTHY_CHUNKS_PER_TICK;
@@ -276,6 +269,67 @@ public abstract class PlayerChunkSenderMixin {
     }
 
     @Unique
+    private static float chunking$clientMaxRate(FrameGuard gov, double tickMs, double speedSq) {
+        boolean movingFast = speedSq >= 0.64D;
+        boolean veryFast = speedSq >= 2.25D;
+        boolean ultraFast = speedSq >= 16.0D;
+        boolean igpu = gov.isIntegratedGpu();
+        float rate;
+        if (gov.isInitialWorldLoadWindow()) {
+            rate = igpu ? (movingFast ? 4.0F : 2.5F) : (movingFast ? 7.0F : 5.0F);
+        } else if (gov.level() == FrameGuard.Level.SEVERE || tickMs > 40.0D) {
+            rate = ultraFast ? 18.0F : (movingFast ? 10.0F : 6.0F);
+        } else if (gov.level() == FrameGuard.Level.MILD || gov.isServerTickPressured() || tickMs > 28.0D) {
+            rate = ultraFast ? 24.0F : (veryFast ? 14.0F : (movingFast ? 11.5F : 8.0F));
+        } else {
+            float calmRate = igpu
+                    ? (ultraFast ? 14.0F : (veryFast ? 10.0F : (movingFast ? 7.0F : 4.5F)))
+                    : (ultraFast ? 30.0F : (veryFast ? 18.0F : (movingFast ? 13.0F : 7.0F)));
+            float busyRate = igpu
+                    ? (ultraFast ? 9.0F : (veryFast ? 6.5F : (movingFast ? 4.5F : 2.5F)))
+                    : (ultraFast ? 20.0F : (veryFast ? 12.0F : (movingFast ? 8.0F : 3.5F)));
+            float t = Math.max(0.0F, Math.min(1.0F, (gov.clientRenderLoad() - 0.25F) / 0.60F));
+            rate = calmRate + t * (busyRate - calmRate);
+            rate = gov.isClientRenderPipelineBusy() ? Math.min(rate, busyRate) : rate;
+        }
+        // Always apply client heap-headroom & queue backpressure last so SEVERE/MILD cannot bypass it.
+        if (gov.isHeapHeadroomSevere()) {
+            rate = Math.min(rate, 2.0F);
+        } else if (gov.isHeapHeadroomPressured()) {
+            rate = Math.min(rate, 5.0F);
+        }
+        int pktQ = gov.clientPacketQueueSize();
+        int lightQ = gov.clientLightQueueSize();
+        if (pktQ >= 48 || lightQ >= 384) {
+            float floor = ultraFast ? 4.0F : 2.0F;
+            rate = Math.min(rate, Math.max(floor, rate * 0.50F));
+        } else if (pktQ >= 16 || lightQ >= 160) {
+            float qPressure = Math.max((pktQ - 16) / 32.0F, (lightQ - 160) / 224.0F);
+            float qFactor = Math.max(0.50F, 1.0F - 0.50F * Math.min(1.0F, qPressure));
+            rate = Math.max(ultraFast ? 4.0F : 2.0F, rate * qFactor);
+        }
+        return rate;
+    }
+
+    @Unique
+    private static int chunking$clientMaxUnack(FrameGuard gov, double tickMs, double speedSq) {
+        boolean ultraFast = speedSq >= 16.0D;
+        if (gov.clientPacketQueueSize() >= 32 || gov.clientLightQueueSize() >= 256) {
+            return ultraFast ? 2 : 1;
+        }
+        if (gov.isIntegratedGpu()) {
+            return 2;
+        }
+        if (gov.isInitialWorldLoadWindow()) {
+            return 3;
+        }
+        if (gov.level() != FrameGuard.Level.CALM || gov.isServerTickPressured() || tickMs > 28.0D) {
+            return ultraFast ? 3 : 2;
+        }
+        return ultraFast ? 4 : 2;
+    }
+
+    @Unique
     private static float chunking$computeAdaptiveChunksPerTick(ServerPlayer player, boolean localMemory) {
         if (player == null || player.level() == null) {
             return 32.0F;
@@ -294,37 +348,16 @@ public abstract class PlayerChunkSenderMixin {
             return;
         }
         FrameGuard gov = FrameGuard.get();
-        if (gov.hasActiveClientFrames() && this.memoryConnection) {
+        if (gov.isClientJoiningOrActive() && this.memoryConnection) {
             double tickMs = TickBudget.lastRecordedTickMs();
-            boolean movingFast = (this.chunking$vx * this.chunking$vx + this.chunking$vz * this.chunking$vz) >= 0.64D;
+            double speedSq = this.chunking$vx * this.chunking$vx + this.chunking$vz * this.chunking$vz;
+            boolean movingFast = speedSq >= 0.64D;
             if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-                double speedSq = this.chunking$vx * this.chunking$vx + this.chunking$vz * this.chunking$vz;
-                boolean fastMove = speedSq >= 0.64D;
-                boolean veryFast = speedSq >= 2.25D;
-                float mult = veryFast ? 2.5F : (fastMove ? 2.0F : 1.5F);
-                float maxRate;
-                int maxUnack;
-                if (gov.level() == FrameGuard.Level.SEVERE || tickMs > 30.0D) {
-                    maxRate = 3.0F;
-                    maxUnack = 1;
-                } else if (gov.level() == FrameGuard.Level.MILD
-                        || gov.isServerTickPressured()
-                        || tickMs > 22.0D) {
-                    maxRate = fastMove ? 6.0F : 4.0F;
-                    maxUnack = 1;
-                } else {
-                    float renderLoad = gov.clientRenderLoad();
-                    float calmRate = veryFast ? 10.0F : (fastMove ? 8.0F : 6.0F);
-                    float busyRate = veryFast ? 6.5F : (fastMove ? 5.0F : 3.0F);
-                    float t = Math.max(0.0F, Math.min(1.0F, (renderLoad - 0.15F) / 0.65F));
-                    maxRate = calmRate + t * (busyRate - calmRate);
-                    if (gov.isClientRenderPipelineBusy()) {
-                        maxRate = Math.min(maxRate, busyRate);
-                    }
-                    maxUnack = 1;
-                }
-                this.desiredChunksPerTick = Mth.clamp(desiredChunksPerTick * mult, fastMove ? 2.0F : 1.0F, maxRate);
-                this.maxUnacknowledgedBatches = maxUnack;
+                float mult = speedSq >= 16.0D ? 3.0F : (speedSq >= 2.25D ? 2.5F : (speedSq >= 0.64D ? 2.0F : 1.4F));
+                float maxRate = chunking$clientMaxRate(gov, tickMs, speedSq);
+                float minRate = Math.min(maxRate, speedSq >= 16.0D ? 4.0F : (speedSq >= 0.64D ? 2.0F : 1.0F));
+                this.desiredChunksPerTick = Mth.clamp(desiredChunksPerTick * mult, minRate, maxRate);
+                this.maxUnacknowledgedBatches = chunking$clientMaxUnack(gov, tickMs, speedSq);
                 return;
             }
             boolean calmFast = movingFast
@@ -437,55 +470,22 @@ public abstract class PlayerChunkSenderMixin {
         double lx = this.chunking$lookX;
         double lz = this.chunking$lookZ;
 
-        // Hoist normalized heading vector and bias once before iterating pendingChunks (zero Math.hypot)
-        double lookLenSq = lx * lx + lz * lz;
-        if (lookLenSq > 1e-10D) {
-            double invLook = 1.0D / Math.sqrt(lookLenSq);
-            lx *= invLook;
-            lz *= invLook;
-        } else {
-            lx = 0.0D;
-            lz = 1.0D;
+        double[] headingParams = this.chunking$headingParams;
+        if (headingParams == null) {
+            headingParams = new double[3];
+            this.chunking$headingParams = headingParams;
         }
-        double speedSq = vx * vx + vz * vz;
-        double hx;
-        double hz;
-        double bias;
-        if (speedSq >= 4.0D) {
-            // Very fast flight (>= 40 b/s): prioritize trajectory ahead over momentary look
-            double invSpeed = 1.0D / Math.sqrt(speedSq);
-            double bx = 0.40D * lx + 0.60D * (vx * invSpeed);
-            double bz = 0.40D * lz + 0.60D * (vz * invSpeed);
-            double bLenSq = bx * bx + bz * bz;
-            if (bLenSq > 1e-10D) {
-                double invB = 1.0D / Math.sqrt(bLenSq);
-                hx = bx * invB;
-                hz = bz * invB;
-            } else {
-                hx = vx * invSpeed;
-                hz = vz * invSpeed;
-            }
-            bias = 0.42D;
-        } else if (speedSq >= LookAhead.HIGH_SPEED_THRESHOLD * LookAhead.HIGH_SPEED_THRESHOLD) {
-            double invSpeed = 1.0D / Math.sqrt(speedSq);
-            double bx = 0.70D * lx + 0.30D * (vx * invSpeed);
-            double bz = 0.70D * lz + 0.30D * (vz * invSpeed);
-            double bLenSq = bx * bx + bz * bz;
-            if (bLenSq > 1e-10D) {
-                double invB = 1.0D / Math.sqrt(bLenSq);
-                hx = bx * invB;
-                hz = bz * invB;
-            } else {
-                hx = lx;
-                hz = lz;
-            }
-            bias = 0.32D;
-        } else {
-            hx = lx;
-            hz = lz;
-            bias = 0.22D;
-        }
+        LookAhead.computeHeadingParams(vx, vz, lx, lz, headingParams);
+        double hx = headingParams[0];
+        double hz = headingParams[1];
+        double bias = headingParams[2];
 
+        if (this.chunking$lastEmptySendNs != 0L
+                && this.pendingChunks.size() == this.chunking$lastEmptyPendingSize
+                && (System.nanoTime() - this.chunking$lastEmptySendNs) < 30_000_000L) {
+            cir.setReturnValue(List.of());
+            return;
+        }
         LongIterator it = this.pendingChunks.iterator();
         int filled = 0;
         while (it.hasNext()) {
@@ -519,9 +519,12 @@ public abstract class PlayerChunkSenderMixin {
         }
 
         if (filled == 0) {
+            this.chunking$lastEmptySendNs = System.nanoTime();
+            this.chunking$lastEmptyPendingSize = this.pendingChunks.size();
             cir.setReturnValue(List.of());
             return;
         }
+        this.chunking$lastEmptySendNs = 0L;
         if (filled < cap) {
             for (int i = (filled >>> 1) - 1; i >= 0; i--) {
                 chunking$siftDownMax(hScore, hPacked, hChunks, filled, i);

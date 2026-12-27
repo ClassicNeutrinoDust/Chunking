@@ -6,6 +6,7 @@ import com.chunking.engine.io.mixin.accessor.SimpleRegionStorageAccessor;
 import com.chunking.engine.scheduler.access.PoiLoadedChunksAccess;
 import com.chunking.engine.io.access.RegionStorageAccess;
 import com.chunking.engine.io.access.SectionStorageEvictAccess;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -102,13 +103,16 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
     }
 
     @Unique
-    private long[] chunking$poiEvictRing;
+    private volatile long[] chunking$poiEvictRing;
 
     @Unique
     private int chunking$poiEvictHead;
 
     @Unique
     private boolean chunking$poiEvictFull;
+
+    @Unique
+    private Long2IntOpenHashMap chunking$poiRingCount;
 
     @Unique
     private RegionMask chunking$writtenChunksSet() {
@@ -155,11 +159,6 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
             ring = new long[CHUNKING$POI_RING_CAP];
             this.chunking$poiEvictRing = ring;
         }
-        if (this.chunking$reloadedSinceEvict != null) {
-            synchronized (this.loadLock) {
-                this.chunking$reloadedSinceEvict.remove(packedChunkPos);
-            }
-        }
         int idx = this.chunking$poiEvictHead;
         boolean wasFull = this.chunking$poiEvictFull;
         long expired = ring[idx];
@@ -171,21 +170,64 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
         }
         this.chunking$poiEvictHead = idx;
         if (!wasFull || expired == packedChunkPos) {
+            synchronized (this.loadLock) {
+                if (!wasFull) {
+                    Long2IntOpenHashMap ringCount = this.chunking$poiRingCount;
+                    if (ringCount == null) {
+                        ringCount = new Long2IntOpenHashMap(256);
+                        ringCount.defaultReturnValue(0);
+                        this.chunking$poiRingCount = ringCount;
+                    }
+                    ringCount.put(packedChunkPos, ringCount.get(packedChunkPos) + 1);
+                }
+                if (this.chunking$reloadedSinceEvict != null) {
+                    this.chunking$reloadedSinceEvict.remove(packedChunkPos);
+                }
+            }
+            return;
+        }
+        boolean expiredZero;
+        synchronized (this.loadLock) {
+            Long2IntOpenHashMap ringCount = this.chunking$poiRingCount;
+            if (ringCount == null) {
+                ringCount = new Long2IntOpenHashMap(256);
+                ringCount.defaultReturnValue(0);
+                this.chunking$poiRingCount = ringCount;
+            }
+            ringCount.put(packedChunkPos, ringCount.get(packedChunkPos) + 1);
+            int nextCount = ringCount.get(expired) - 1;
+            if (nextCount <= 0) {
+                ringCount.remove(expired);
+                expiredZero = true;
+            } else {
+                ringCount.put(expired, nextCount);
+                expiredZero = false;
+            }
+            if (this.chunking$reloadedSinceEvict != null) {
+                this.chunking$reloadedSinceEvict.remove(packedChunkPos);
+            }
+        }
+        if (!expiredZero) {
             return;
         }
         if (this.dirtyChunks.contains(expired)) {
-            this.chunking$pendingEvictSet().add(expired);
+            synchronized (this.loadLock) {
+                this.chunking$pendingEvictSet().add(expired);
+            }
             return;
-        }
-        if (this.chunking$pendingEvictAfterFlush != null) {
-            this.chunking$pendingEvictAfterFlush.remove(expired);
         }
         boolean evicted = false;
         synchronized (this.loadLock) {
+            if (this.chunking$pendingEvictAfterFlush != null) {
+                this.chunking$pendingEvictAfterFlush.remove(expired);
+            }
             if (!this.pendingLoads.containsKey(expired)
                     && (this.chunking$reloadedSinceEvict == null || !this.chunking$reloadedSinceEvict.remove(expired))) {
                 chunking$evictSectionsAndLoadedLocked(expired);
                 evicted = true;
+            }
+            if (this.chunking$reloadedSinceEvict != null && this.chunking$reloadedSinceEvict.size() < 256) {
+                this.chunking$reloadedSinceEvict.trim(256);
             }
         }
         if (evicted && (Object) this instanceof PoiLoadedChunksAccess poi) {
@@ -205,6 +247,11 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
             return;
         }
         synchronized (this.loadLock) {
+            boolean tracked = (this.chunking$poiRingCount != null && this.chunking$poiRingCount.containsKey(chunkKey))
+                    || (this.chunking$pendingEvictAfterFlush != null && this.chunking$pendingEvictAfterFlush.contains(chunkKey));
+            if (!tracked) {
+                return;
+            }
             if (this.chunking$reloadedSinceEvict == null) {
                 this.chunking$reloadedSinceEvict = new LongOpenHashSet(256);
             }
@@ -234,19 +281,14 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
             return;
         }
         long key = pos.pack();
-        if (this.chunking$poiEvictRing != null) {
-            synchronized (this.loadLock) {
-                if (this.chunking$reloadedSinceEvict == null) {
-                    this.chunking$reloadedSinceEvict = new LongOpenHashSet(256);
-                }
-                this.chunking$reloadedSinceEvict.add(key);
-            }
-        }
+        chunking$markReloadedIfRingActive(key);
         if (packed == null) {
             ci.cancel();
             return;
         }
-        this.chunking$chunksWithStorageSet().add(key);
+        synchronized (this.loadLock) {
+            this.chunking$chunksWithStorageSet().add(key);
+        }
     }
 
     @Inject(method = "getOrCreate(J)Ljava/lang/Object;", at = @At("RETURN"))
@@ -254,11 +296,16 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
         if (CHUNKING$LITHIUM_LOADED) {
             return;
         }
-        this.chunking$chunksWithStorageSet().add(ChunkPos.pack(SectionPos.x(sectionPos), SectionPos.z(sectionPos)));
+        synchronized (this.loadLock) {
+            this.chunking$chunksWithStorageSet().add(ChunkPos.pack(SectionPos.x(sectionPos), SectionPos.z(sectionPos)));
+        }
     }
 
     @Inject(method = "get(J)Ljava/util/Optional;", at = @At("RETURN"), cancellable = true)
     private void chunking$implicitEmptyForLoadedChunk(long sectionPos, CallbackInfoReturnable<Optional<?>> cir) {
+        if (CHUNKING$LITHIUM_LOADED) {
+            return;
+        }
         if (cir.getReturnValue() != null || this.outsideStoredRange(sectionPos)) {
             return;
         }
@@ -288,22 +335,28 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
 
     @Inject(method = "writeChunk(Lnet/minecraft/world/level/ChunkPos;)V", at = @At("RETURN"))
     private void chunking$evictPendingAfterWriteFlush(ChunkPos pos, CallbackInfo ci) {
-        LongOpenHashSet pendingEvict = this.chunking$pendingEvictAfterFlush;
-        if (CHUNKING$LITHIUM_LOADED || pendingEvict == null || pendingEvict.isEmpty()) {
+        if (CHUNKING$LITHIUM_LOADED) {
             return;
         }
         long packedChunkPos = pos.pack();
-        if (!pendingEvict.remove(packedChunkPos)) {
-            return;
-        }
-        if (this.dirtyChunks.contains(packedChunkPos)) {
-            pendingEvict.add(packedChunkPos);
-            return;
-        }
         boolean evicted = false;
         synchronized (this.loadLock) {
-            if (!this.pendingLoads.containsKey(packedChunkPos)
-                    && (this.chunking$reloadedSinceEvict == null || !this.chunking$reloadedSinceEvict.remove(packedChunkPos))) {
+            LongOpenHashSet pendingEvict = this.chunking$pendingEvictAfterFlush;
+            if (pendingEvict == null || pendingEvict.isEmpty()) {
+                return;
+            }
+            if (!pendingEvict.remove(packedChunkPos)) {
+                return;
+            }
+            if (this.dirtyChunks.contains(packedChunkPos)) {
+                pendingEvict.add(packedChunkPos);
+                return;
+            }
+            boolean reloaded = this.chunking$reloadedSinceEvict != null
+                    && (this.chunking$poiRingCount != null && this.chunking$poiRingCount.containsKey(packedChunkPos)
+                        ? this.chunking$reloadedSinceEvict.contains(packedChunkPos)
+                        : this.chunking$reloadedSinceEvict.remove(packedChunkPos));
+            if (!this.pendingLoads.containsKey(packedChunkPos) && !reloaded) {
                 chunking$evictSectionsAndLoadedLocked(packedChunkPos);
                 evicted = true;
             }
@@ -313,23 +366,69 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
         }
     }
 
+    @Inject(method = "flushAll", at = @At("TAIL"))
+    private void chunking$evictPendingAfterFlushAll(CallbackInfo ci) {
+        if (CHUNKING$LITHIUM_LOADED) {
+            return;
+        }
+        PoiLoadedChunksAccess poi = (Object) this instanceof PoiLoadedChunksAccess p ? p : null;
+        it.unimi.dsi.fastutil.longs.LongArrayList evictedKeys = null;
+        synchronized (this.loadLock) {
+            LongOpenHashSet pendingEvict = this.chunking$pendingEvictAfterFlush;
+            if (pendingEvict == null || pendingEvict.isEmpty()) {
+                return;
+            }
+            it.unimi.dsi.fastutil.longs.LongIterator it = pendingEvict.iterator();
+            while (it.hasNext()) {
+                long k = it.nextLong();
+                if (this.dirtyChunks.contains(k)) {
+                    continue;
+                }
+                it.remove();
+                boolean reloaded = this.chunking$reloadedSinceEvict != null
+                        && (this.chunking$poiRingCount != null && this.chunking$poiRingCount.containsKey(k)
+                            ? this.chunking$reloadedSinceEvict.contains(k)
+                            : this.chunking$reloadedSinceEvict.remove(k));
+                if (!this.pendingLoads.containsKey(k) && !reloaded) {
+                    chunking$evictSectionsAndLoadedLocked(k);
+                    if (poi != null) {
+                        if (evictedKeys == null) {
+                            evictedKeys = new it.unimi.dsi.fastutil.longs.LongArrayList();
+                        }
+                        evictedKeys.add(k);
+                    }
+                }
+            }
+        }
+        if (evictedKeys != null && poi != null) {
+            for (int i = 0, n = evictedKeys.size(); i < n; i++) {
+                poi.chunking$removeLoadedChunk(evictedKeys.getLong(i));
+            }
+        }
+    }
+
     @Inject(method = "close", at = @At("HEAD"))
     private void chunking$clearWrittenChunksOnClose(CallbackInfo ci) {
         RegionMask s = this.chunking$writtenChunks;
         if (s != null) {
             s.clear();
         }
-        this.chunking$poiEvictRing = null;
-        this.chunking$poiEvictHead = 0;
-        this.chunking$poiEvictFull = false;
-        if (this.chunking$pendingEvictAfterFlush != null) {
-            this.chunking$pendingEvictAfterFlush.clear();
-        }
-        if (this.chunking$reloadedSinceEvict != null) {
-            this.chunking$reloadedSinceEvict.clear();
-        }
-        if (this.chunking$chunksWithStorage != null) {
-            this.chunking$chunksWithStorage.clear();
+        synchronized (this.loadLock) {
+            this.chunking$poiEvictRing = null;
+            this.chunking$poiEvictHead = 0;
+            this.chunking$poiEvictFull = false;
+            if (this.chunking$poiRingCount != null) {
+                this.chunking$poiRingCount.clear();
+            }
+            if (this.chunking$pendingEvictAfterFlush != null) {
+                this.chunking$pendingEvictAfterFlush.clear();
+            }
+            if (this.chunking$reloadedSinceEvict != null) {
+                this.chunking$reloadedSinceEvict.clear();
+            }
+            if (this.chunking$chunksWithStorage != null) {
+                this.chunking$chunksWithStorage.clear();
+            }
         }
     }
 }

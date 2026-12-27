@@ -10,8 +10,12 @@ import io.netty.buffer.Unpooled;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.levelgen.Heightmap;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -21,6 +25,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -34,9 +39,16 @@ import java.util.stream.Stream;
 // extraction, and shared empty block-entity lists.
 @Mixin(ClientboundLevelChunkPacketData.class)
 public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunkPacketAccess {
+    @Unique
+    private static final Strategy<BlockState> CHUNKING$BLOCK_STATE_STRATEGY =
+            Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+
     // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
     @Unique
-    private LevelChunkSection[] chunking$localSections;
+    private volatile LevelChunkSection[] chunking$localSections;
+
+    @Unique
+    private volatile boolean chunking$bufferMaterialized;
 
     @Unique
     private boolean chunking$localPacket;
@@ -44,6 +56,11 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
     @Override
     public LevelChunkSection[] chunking$localSections() {
         return this.chunking$localSections;
+    }
+
+    @Override
+    public void chunking$clearLocalSections() {
+        this.chunking$localSections = null;
     }
 
     @Override
@@ -119,9 +136,11 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
             }
             this.chunking$localSections = copy;
             this.chunking$localPacket = true;
+            this.chunking$bufferMaterialized = false;
             CHUNKING$STASHED_BYTES.set(LocalChunkTransfer.EMPTY_BUFFER);
             return 0;
         }
+        this.chunking$bufferMaterialized = true;
         FriendlyByteBuf scratch = CHUNKING$SCRATCH_BUF.get();
         scratch.clear();
         try {
@@ -190,10 +209,13 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
         return new ArrayList<>(Math.max(0, chunk.getBlockEntities().size()));
     }
 
-    @Inject(method = "write(Lnet/minecraft/network/RegistryFriendlyByteBuf;)V", at = @At("HEAD"))
-    private void chunking$materializeLocalBufferOnWrite(RegistryFriendlyByteBuf outBuf, CallbackInfo ci) {
+    @Unique
+    private synchronized void chunking$materializeLocalBuffer() {
+        if (this.chunking$bufferMaterialized || this.buffer.length != 0) {
+            return;
+        }
         LevelChunkSection[] local = this.chunking$localSections;
-        if (local != null && this.buffer.length == 0) {
+        if (local != null) {
             FriendlyByteBuf scratch = CHUNKING$SCRATCH_BUF.get();
             scratch.clear();
             try {
@@ -204,6 +226,7 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
                 byte[] bytes = new byte[size];
                 scratch.getBytes(0, bytes, 0, size);
                 this.buffer = bytes;
+                this.chunking$bufferMaterialized = true;
             } finally {
                 if (scratch.capacity() > CHUNKING$SCRATCH_MAX_RETAIN) {
                     CHUNKING$SCRATCH_BUF.remove();
@@ -215,8 +238,26 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
         }
     }
 
+    @Inject(method = "write(Lnet/minecraft/network/RegistryFriendlyByteBuf;)V", at = @At("HEAD"))
+    private void chunking$materializeLocalBufferOnWrite(RegistryFriendlyByteBuf outBuf, CallbackInfo ci) {
+        if (!this.chunking$bufferMaterialized && this.chunking$localSections != null) {
+            this.chunking$materializeLocalBuffer();
+        }
+    }
+
+    @Inject(method = "getReadBuffer", at = @At("HEAD"))
+    private void chunking$materializeLocalBufferOnRead(CallbackInfoReturnable<FriendlyByteBuf> cir) {
+        if (!this.chunking$bufferMaterialized
+                && this.buffer.length == 0
+                && this.chunking$localSections != null
+                && !LocalChunkTransfer.isSkipSectionRead()) {
+            this.chunking$materializeLocalBuffer();
+        }
+    }
+
     @Inject(method = "<init>(Lnet/minecraft/world/level/chunk/LevelChunk;)V", at = @At("TAIL"))
     private void chunking$useSharedEmptyBlockEntities(LevelChunk chunk, CallbackInfo ci) {
+        CHUNKING$STASHED_BYTES.remove();
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && this.blockEntitiesData != null && this.blockEntitiesData.isEmpty()) {
             this.blockEntitiesData = List.of();
         }

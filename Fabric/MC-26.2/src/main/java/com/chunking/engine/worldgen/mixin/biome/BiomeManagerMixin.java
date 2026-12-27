@@ -136,8 +136,21 @@ public abstract class BiomeManagerMixin {
         BiomeManager.NoiseBiomeSource src = this.noiseBiomeSource;
         if (ModConfig.SIMD_NOISE && src != null) {
             if (this.chunking$cacheableSource) {
-                QuartCache cache = CHUNKING$QUART_CACHE_TL.get();
                 ChunkAccess center = this.chunking$centerChunk;
+                if (center != null && this.chunking$centerHasBiomes
+                        && (qx & 3) < 3 && (qz & 3) < 3
+                        && (qx >> 2) == this.chunking$centerChunkX
+                        && (qz >> 2) == this.chunking$centerChunkZ) {
+                    Holder<Biome> single = chunking$tryUniformSectionBiome(center, qy);
+                    if (single != null) {
+                        return single;
+                    }
+                }
+                QuartCache cache = (QuartCache) com.chunking.engine.scheduler.WorkerPool.getWorkerQuartCache();
+                if (cache == null) {
+                    cache = CHUNKING$QUART_CACHE_TL.get();
+                    com.chunking.engine.scheduler.WorkerPool.setWorkerQuartCache(cache);
+                }
                 boolean cubeHit = false;
                 if (cache.prepare(src, this.biomeZoomSeed)) {
                     if (cache.lastBx == bx && cache.lastBy == by && cache.lastBz == bz && cache.lastBiome != null) {
@@ -156,15 +169,10 @@ public abstract class BiomeManagerMixin {
                     if (interiorXZ) {
                         int cx = qx >> 2;
                         int cz = qz >> 2;
-                        if (center != null && this.chunking$centerHasBiomes
-                                && cx == this.chunking$centerChunkX
-                                && cz == this.chunking$centerChunkZ) {
-                            Holder<Biome> single = chunking$tryUniformSectionBiome(center, qy);
-                            if (single != null) {
-                                cache.rememberCube(qx, qy, qz, single);
-                                return single;
-                            }
-                        } else if (cache.lastChunk != null && cx == cache.lastCx && cz == cache.lastCz) {
+                        if (cache.lastChunk != null && cx == cache.lastCx && cz == cache.lastCz
+                                && !(center != null && this.chunking$centerHasBiomes
+                                        && cx == this.chunking$centerChunkX
+                                        && cz == this.chunking$centerChunkZ)) {
                             Holder<Biome> single = chunking$tryUniformSectionBiome(cache.lastChunk, qy);
                             if (single != null) {
                                 cache.rememberCube(qx, qy, qz, single);

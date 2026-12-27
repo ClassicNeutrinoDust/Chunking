@@ -55,4 +55,12 @@ public interface BeardifierAccess {
                 && maxX >= chunking$uMinX() && minX <= chunking$uMaxX()
                 && maxZ >= chunking$uMinZ() && minZ <= chunking$uMaxZ();
     }
+
+    default boolean chunking$hasMoogEnhanced() {
+        return false;
+    }
+
+    default double chunking$computeDirect(int x, int y, int z) {
+        return Double.NaN;
+    }
 }

@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MixinPlugin implements IMixinConfigPlugin {
     private static final AtomicBoolean ON_LOAD_DONE = new AtomicBoolean();
     private static final boolean PASSIVE = Boolean.getBoolean("chunking.passive");
+    private static final boolean BENCH_ONLY = Boolean.getBoolean("chunking.bench_only");
     private static final boolean LITHIUM_LOADED = isModLoadedSafe("lithium");
     private static final boolean SODIUM_LOADED = isModLoadedSafe("sodium");
     private static final boolean VULKANMOD_LOADED = isModLoadedSafe("vulkanmod");
@@ -25,6 +26,8 @@ public final class MixinPlugin implements IMixinConfigPlugin {
     private static final boolean TERRABLENDER_LOADED = isModLoadedSafe("terrablender");
     private static final boolean VOXY_LOADED = isModLoadedSafe("voxy");
     private static final boolean DISTANT_HORIZONS_LOADED = isModLoadedSafe("distanthorizons");
+    private static final boolean IRIS_LOADED = isModLoadedSafe("iris");
+    private static final boolean C2ME_LOADED = isModLoadedSafe("c2me");
 
     private static final Set<String> LITHIUM_CONFLICTS = Set.of(
             "ServerChunkCacheGetChunkMixin",
@@ -48,13 +51,14 @@ public final class MixinPlugin implements IMixinConfigPlugin {
             "LayerLightSectionStorageMixin",
             "SkyLightSectionStorageMixin",
             "DataLayerStorageMapMixin",
-            "LightEngineCacheMixin",
-            "ClientLevelMixin"
+            "DataLayerStorageMapAccessor",
+            "SkyDataLayerStorageMapAccessor",
+            "LightEngineCacheMixin"
     );
 
     private static final Set<String> MOONRISE_CONFLICTS = Set.of(
             "StatusTasksMixin", "FullPromotionDrainMixin", "TaskDispatcherMixin", "PriorityQueueMixin",
-            "ChunkMapDistanceMixin", "DistanceManagerMixin", "PlayerTicketTrackerMixin", "ServerChunkCacheMixin",
+            "ChunkMapDistanceMixin", "DistanceManagerMixin", "EntitySectionMixin", "EntitySectionStorageMixin", "LevelOutputSignalMixin", "PersistentEntitySectionManagerMixin", "PlayerTicketTrackerMixin", "ServerChunkCacheMixin",
             "ServerChunkCacheGetChunkMixin", "BlockableEventLoopMixin", "ServerLevelMixin",
             "MinecraftServerAutosaveMixin", "MinecraftServerShutdownMixin", "ChunkHolderMixin", "PlayerChunkSenderMixin", "IntegratedServerMixin",
             "IOWorkerMixin", "IOWorkerPendingStoreMixin", "RegionFileMixin", "RegionFileStorageMixin",
@@ -76,7 +80,7 @@ public final class MixinPlugin implements IMixinConfigPlugin {
             "ClimateRTreeMixin", "ClimateSamplerMixin", "OptionsMixin", "SodiumConfigBuilderMixin",
             "LevelLightEngineMixin", "LightEngineMixin", "ChunkSkyLightSourcesMixin", "SkyLightEngineMixin", "BlockLightEngineMixin",
             "LayerLightSectionStorageMixin", "SkyLightSectionStorageMixin", "DataLayerStorageMapMixin",
-            "LightEngineCacheMixin"
+            "LightEngineCacheMixin", "ClientboundLightUpdatePacketDataMixin", "LevelChunkPostLoadMixin"
     );
 
     private static final Set<String> NOISIUM_CONFLICTS = Set.of(
@@ -135,18 +139,29 @@ public final class MixinPlugin implements IMixinConfigPlugin {
         return VOXY_LOADED || DISTANT_HORIZONS_LOADED;
     }
 
+    public static boolean isIrisLoaded() {
+        return IRIS_LOADED;
+    }
+
+    public static boolean isC2meLoaded() {
+        return C2ME_LOADED;
+    }
+
     @Override
     public void onLoad(String mixinPackage) {
         if (!ON_LOAD_DONE.compareAndSet(false, true)) {
             return;
         }
         if (!PASSIVE
+                && !BENCH_ONLY
                 && isModLoadedSafe("chunky")
                 && !MOONRISE_LOADED
                 && !com.chunking.engine.base.config.ModConfig.isClientEnvironment()
                 && System.getProperty("chunky.maxWorkingCount") == null) {
             long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
-            long cap = maxHeapMb <= 2560L ? 32L : (maxHeapMb <= 5120L ? 512L : 1024L);
+            long cap = maxHeapMb <= 2560L ? 32L
+                    : (maxHeapMb <= 5120L ? 512L
+                    : (maxHeapMb <= 10240L ? 1024L : 2048L));
             int autoMax = (int) Math.max(32L, Math.min(cap,
                     com.chunking.engine.base.config.ModConfig.WORLDGEN_WORKERS * 16L));
             System.setProperty("chunky.maxWorkingCount", Integer.toString(autoMax));
@@ -160,7 +175,11 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (PASSIVE) {
+        if (PASSIVE || BENCH_ONLY) {
+            return mixinClassName.contains(".accessor.")
+                    || mixinClassName.endsWith(".MinecraftBenchWindowMixin");
+        }
+        if (C2ME_LOADED) {
             return mixinClassName.contains(".accessor.")
                     || mixinClassName.endsWith(".MinecraftBenchWindowMixin");
         }

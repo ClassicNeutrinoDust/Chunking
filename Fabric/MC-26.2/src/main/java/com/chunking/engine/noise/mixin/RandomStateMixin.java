@@ -17,7 +17,16 @@ public abstract class RandomStateMixin implements RandomStateAccess {
     private volatile AtomicLongArray chunking$prelimSurfaceCache;
 
     @Unique
+    private volatile BorderSliceSlab chunking$borderSliceSlab;
+
+    @Unique
+    private volatile BorderSliceSlab chunking$columnSliceSlab;
+
+    @Unique
     private volatile AtomicReferenceArray<BorderSliceEntry> chunking$borderSliceCache;
+
+    @Unique
+    private volatile AtomicReferenceArray<BorderSliceEntry> chunking$columnSliceCache;
 
     @Unique
     private volatile AtomicReferenceArray<BaseHeightEntry> chunking$baseHeightCache;
@@ -41,6 +50,37 @@ public abstract class RandomStateMixin implements RandomStateAccess {
     }
 
     @Override
+    public BorderSliceSlab chunking$borderSliceSlab() {
+        BorderSliceSlab slab = this.chunking$borderSliceSlab;
+        if (slab == null) {
+            synchronized (this) {
+                slab = this.chunking$borderSliceSlab;
+                if (slab == null) {
+                    int size = ModConfig.isClientEnvironment() ? CLIENT_BORDER_SLICE_CACHE_SIZE : BORDER_SLICE_CACHE_SIZE;
+                    slab = new BorderSliceSlab(size);
+                    this.chunking$borderSliceSlab = slab;
+                }
+            }
+        }
+        return slab;
+    }
+
+    @Override
+    public BorderSliceSlab chunking$columnSliceSlab() {
+        BorderSliceSlab slab = this.chunking$columnSliceSlab;
+        if (slab == null) {
+            synchronized (this) {
+                slab = this.chunking$columnSliceSlab;
+                if (slab == null) {
+                    slab = new BorderSliceSlab(COLUMN_SLICE_CACHE_SIZE);
+                    this.chunking$columnSliceSlab = slab;
+                }
+            }
+        }
+        return slab;
+    }
+
+    @Override
     public AtomicReferenceArray<BorderSliceEntry> chunking$borderSliceCache() {
         AtomicReferenceArray<BorderSliceEntry> cache = this.chunking$borderSliceCache;
         if (cache == null) {
@@ -50,6 +90,21 @@ public abstract class RandomStateMixin implements RandomStateAccess {
                     int size = ModConfig.isClientEnvironment() ? CLIENT_BORDER_SLICE_CACHE_SIZE : BORDER_SLICE_CACHE_SIZE;
                     cache = new AtomicReferenceArray<>(size);
                     this.chunking$borderSliceCache = cache;
+                }
+            }
+        }
+        return cache;
+    }
+
+    @Override
+    public AtomicReferenceArray<BorderSliceEntry> chunking$columnSliceCache() {
+        AtomicReferenceArray<BorderSliceEntry> cache = this.chunking$columnSliceCache;
+        if (cache == null) {
+            synchronized (this) {
+                cache = this.chunking$columnSliceCache;
+                if (cache == null) {
+                    cache = new AtomicReferenceArray<>(COLUMN_SLICE_CACHE_SIZE);
+                    this.chunking$columnSliceCache = cache;
                 }
             }
         }

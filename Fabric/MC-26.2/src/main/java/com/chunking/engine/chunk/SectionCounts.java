@@ -92,11 +92,11 @@ public final class SectionCounts {
             outCounts[3] = 0;
             return true;
         }
-        if (andMask == 1 && orMask == 1) {
-            outCounts[0] = entryCount;
-            outCounts[1] = 0;
-            outCounts[2] = 0;
-            outCounts[3] = 0;
+        if (andMask == orMask) {
+            outCounts[0] = (orMask & 1) != 0 ? entryCount : 0;
+            outCounts[1] = (orMask & 2) != 0 ? entryCount : 0;
+            outCounts[2] = (orMask & 4) != 0 ? entryCount : 0;
+            outCounts[3] = (orMask & 8) != 0 ? entryCount : 0;
             return true;
         }
 

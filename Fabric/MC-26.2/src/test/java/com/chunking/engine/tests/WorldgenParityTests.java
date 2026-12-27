@@ -444,9 +444,360 @@ public final class WorldgenParityTests {
                 "OreVeinifier corner fill must pass [cellStartBlockX, cellStartBlockX + cellWidth]");
         assertTrue(src.contains("java.util.Arrays.fill(fullVals, 1.0D);"),
                 "cls > 0 must always populate fullVals with 1.0D for iterateNoiseColumn / getBaseHeight parity");
-        assertTrue(src.contains("this.cellCountXZ > 1 ? this.chunking$initRouter : null"),
+        assertTrue(src.contains("this.chunking$initRouter, this.cellCountXZ <= 1,"),
+                "forColumn (cellCountXZ == 1) must route to isolated COLUMN_INTERP_ROLE_CACHE");
+        String jitSupportSrc = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src", "main", "java", "com", "chunking", "engine", "noise", "JitSupport.java"));
+        assertTrue(jitSupportSrc.contains("columnMode ? COLUMN_INTERP_ROLE_CACHE : INTERP_ROLE_CACHE"),
                 "forColumn (cellCountXZ == 1) must not poison INTERP_ROLE_CACHE for full chunks");
-        System.out.println("[PASS] 13. OreVeinifier & BaseHeight Parity Guards: x0/x1 bounds + cls>0 fullVals + forColumn isolation=OK");
+
+        // Wave 3: FastStructureDataFix parity + mixin registration + zero non-static @Unique inline initializers
+        String wgMixinsJson = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src", "main", "resources", "mixins", "chunking.worldgen.mixins.json"));
+        assertTrue(wgMixinsJson.contains("\"structure.TemplateSourceMixin\""),
+                "TemplateSourceMixin must be registered in chunking.worldgen.mixins.json");
+        assertTrue(wgMixinsJson.contains("\"feature.CaveWorldCarverMixin\""),
+                "CaveWorldCarverMixin must be registered in chunking.worldgen.mixins.json");
+        assertTrue(wgMixinsJson.contains("\"accessor.random.Xoroshiro128PlusPlusAccessor\""),
+                "Xoroshiro128PlusPlusAccessor must be registered in chunking.worldgen.mixins.json");
+        assertTrue(wgMixinsJson.contains("\"random.XoroshiroRandomSourceMixin\""),
+                "XoroshiroRandomSourceMixin must be registered in chunking.worldgen.mixins.json");
+        String noiseMixinsJson = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src", "main", "resources", "mixins", "chunking.noise.mixins.json"));
+        assertTrue(noiseMixinsJson.contains("\"DensitySplineCoordinateMixin\""),
+                "DensitySplineCoordinateMixin must be registered in chunking.noise.mixins.json");
+        String chunkMixinsJson = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src", "main", "resources", "mixins", "chunking.chunk.mixins.json"));
+        assertTrue(chunkMixinsJson.contains("\"block.VineBlockMixin\""),
+                "VineBlockMixin must be registered in chunking.chunk.mixins.json");
+
+        String[] wave3Mixins = {
+                "src/main/java/com/chunking/engine/worldgen/mixin/feature/WorldCarverMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/NoiseInterpolatorMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/DensityRecursiveVisitorMixin.java",
+                "src/main/java/com/chunking/engine/chunk/mixin/CarvingMaskMixin.java",
+                "src/main/java/com/chunking/engine/worldgen/mixin/feature/OreFeatureMixin.java",
+                "src/main/java/com/chunking/engine/chunk/mixin/block/VineBlockMixin.java",
+                "src/main/java/com/chunking/engine/worldgen/mixin/feature/CaveWorldCarverMixin.java",
+                "src/main/java/com/chunking/engine/worldgen/mixin/random/XoroshiroRandomSourceMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/DensitySplineCoordinateMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/CubicSplineMultipointMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/NoiseBasedAquiferMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/BeardifierMixin.java",
+                "src/main/java/com/chunking/engine/noise/mixin/NoiseChunkMixin.java"
+        };
+        java.util.regex.Pattern nonStaticUniqueInit =
+                java.util.regex.Pattern.compile("@Unique\\s+(?:private|protected|public)\\s+(?!static\\b)[^;=(]+=");
+        for (String rel : wave3Mixins) {
+            String ms = java.nio.file.Files.readString(java.nio.file.Path.of(rel));
+            assertTrue(!nonStaticUniqueInit.matcher(ms).find(),
+                    "Non-static @Unique inline initializer forbidden by JEP 513 in " + rel);
+        }
+
+        // Synthetic FastStructureDataFix V2 parity test: blocks + entities + palette cache + 0-DFU bypass
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.clearPaletteCacheForTest();
+        java.util.function.UnaryOperator<net.minecraft.nbt.CompoundTag> fakeUpdater = t -> {
+            net.minecraft.nbt.ListTag blks = t.getListOrEmpty("blocks");
+            for (int i = 0; i < blks.size(); i++) {
+                net.minecraft.nbt.CompoundTag b = (net.minecraft.nbt.CompoundTag) blks.get(i);
+                if (b.contains("nbt")) {
+                    net.minecraft.nbt.CompoundTag be = b.getCompoundOrEmpty("nbt");
+                    be.putBoolean("upgraded", true);
+                    b.put("nbt", be);
+                }
+            }
+            net.minecraft.nbt.ListTag ents = t.getListOrEmpty("entities");
+            for (int i = 0; i < ents.size(); i++) {
+                net.minecraft.nbt.CompoundTag e = (net.minecraft.nbt.CompoundTag) ents.get(i);
+                if (e.contains("nbt")) {
+                    net.minecraft.nbt.CompoundTag en = e.getCompoundOrEmpty("nbt");
+                    en.putBoolean("ent_upgraded", true);
+                    e.put("nbt", en);
+                }
+            }
+            net.minecraft.nbt.ListTag pal = t.getListOrEmpty("palette");
+            for (int i = 0; i < pal.size(); i++) {
+                net.minecraft.nbt.CompoundTag p = (net.minecraft.nbt.CompoundTag) pal.get(i);
+                if ("minecraft:grass".equals(p.getStringOr("Name", ""))) {
+                    p.putString("Name", "minecraft:short_grass");
+                }
+            }
+            t.putInt("DataVersion", 4903);
+            return t;
+        };
+
+        // 1) First structure: 200 blocks (0 NBT), 20 palette entries, 5 entities (0 NBT) -> caches all 20 palette entries
+        net.minecraft.nbt.CompoundTag s1 = new net.minecraft.nbt.CompoundTag();
+        s1.putInt("DataVersion", 3465);
+        net.minecraft.nbt.ListTag s1Blocks = new net.minecraft.nbt.ListTag();
+        for (int i = 0; i < 200; i++) {
+            net.minecraft.nbt.CompoundTag b = new net.minecraft.nbt.CompoundTag();
+            b.putInt("state", i % 20);
+            s1Blocks.add(b);
+        }
+        s1.put("blocks", s1Blocks);
+        net.minecraft.nbt.ListTag s1Ents = new net.minecraft.nbt.ListTag();
+        for (int i = 0; i < 5; i++) {
+            net.minecraft.nbt.CompoundTag e = new net.minecraft.nbt.CompoundTag();
+            e.putInt("id", i);
+            s1Ents.add(e);
+        }
+        s1.put("entities", s1Ents);
+        net.minecraft.nbt.ListTag s1Pal = new net.minecraft.nbt.ListTag();
+        for (int i = 0; i < 20; i++) {
+            net.minecraft.nbt.CompoundTag p = new net.minecraft.nbt.CompoundTag();
+            p.putString("Name", i == 3 ? "minecraft:grass" : "minecraft:stone_" + i);
+            s1Pal.add(p);
+        }
+        net.minecraft.nbt.ListTag s1BlocksOrig = s1Blocks.copy();
+        net.minecraft.nbt.ListTag s1EntsOrig = s1Ents.copy();
+        net.minecraft.nbt.ListTag s1PalOrig = s1Pal.copy();
+        s1.put("palette", s1Pal);
+        net.minecraft.nbt.CompoundTag s1Ref = fakeUpdater.apply(s1.copy());
+        int[] s1PalSeen = new int[1];
+        net.minecraft.nbt.CompoundTag s1Fast = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                s1, 3465, 4903, t -> {
+                    s1PalSeen[0] = t.getListOrEmpty("palette").size();
+                    return fakeUpdater.apply(t);
+                });
+        assertTrue(s1PalSeen[0] == 20, "First structure must send 20 palette entries to DFU");
+        s1Fast.putInt("DataVersion", 4903);
+        assertTrue(s1Fast.equals(s1Ref), "First structure output must match vanilla updater exactly");
+
+        // 2) Second structure: same palette + 0 NBT blocks/entities -> 0-DFU bypass!
+        net.minecraft.nbt.CompoundTag s2 = new net.minecraft.nbt.CompoundTag();
+        s2.putInt("DataVersion", 3465);
+        s2.put("blocks", s1BlocksOrig.copy());
+        s2.put("entities", s1EntsOrig.copy());
+        s2.put("palette", s1PalOrig.copy());
+        net.minecraft.nbt.CompoundTag s2Ref = fakeUpdater.apply(s2.copy());
+        int[] s2Calls = new int[1];
+        net.minecraft.nbt.CompoundTag s2Fast = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                s2, 3465, 4903, t -> {
+                    s2Calls[0]++;
+                    return fakeUpdater.apply(t);
+                });
+        assertTrue(s2Calls[0] == 0, "Fully cached structure with 0 NBT blocks/entities must bypass DFU (calls=0)");
+        s2Fast.putInt("DataVersion", 4903);
+        assertTrue(s2Fast.equals(s2Ref), "0-DFU bypass output must match vanilla updater exactly");
+
+        // 3) Third structure: mixed cached/uncached palette + 3 NBT blocks + 1 NBT entity
+        net.minecraft.nbt.CompoundTag s3 = new net.minecraft.nbt.CompoundTag();
+        s3.putInt("DataVersion", 3465);
+        net.minecraft.nbt.ListTag s3Blocks = s1BlocksOrig.copy();
+        for (int idx : new int[]{3, 42, 199}) {
+            net.minecraft.nbt.CompoundTag be = new net.minecraft.nbt.CompoundTag();
+            be.putString("id", "minecraft:chest");
+            ((net.minecraft.nbt.CompoundTag) s3Blocks.get(idx)).put("nbt", be);
+        }
+        s3.put("blocks", s3Blocks);
+        net.minecraft.nbt.ListTag s3Ents = s1EntsOrig.copy();
+        net.minecraft.nbt.CompoundTag entNbt = new net.minecraft.nbt.CompoundTag();
+        entNbt.putString("id", "minecraft:villager");
+        ((net.minecraft.nbt.CompoundTag) s3Ents.get(2)).put("nbt", entNbt);
+        s3.put("entities", s3Ents);
+        net.minecraft.nbt.ListTag s3Pal = s1PalOrig.copy();
+        net.minecraft.nbt.CompoundTag newPal = new net.minecraft.nbt.CompoundTag();
+        newPal.putString("Name", "minecraft:new_uncached_block");
+        s3Pal.add(newPal);
+        s3.put("palette", s3Pal);
+        net.minecraft.nbt.CompoundTag s3Ref = fakeUpdater.apply(s3.copy());
+        int[] s3Seen = new int[3];
+        net.minecraft.nbt.CompoundTag s3Fast = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                s3, 3465, 4903, t -> {
+                    s3Seen[0] = t.getListOrEmpty("blocks").size();
+                    s3Seen[1] = t.getListOrEmpty("entities").size();
+                    s3Seen[2] = t.getListOrEmpty("palette").size();
+                    return fakeUpdater.apply(t);
+                });
+        assertTrue(s3Seen[0] == 1 && s3Seen[1] == 1 && s3Seen[2] == 1,
+                "Mixed structure with 3 identical chests should only send (1 unique block, 1 entity, 1 palette), got ("
+                        + s3Seen[0] + "," + s3Seen[1] + "," + s3Seen[2] + ")");
+        assertTrue(s3Fast.equals(s3Ref), "Mixed structure output must match vanilla updater exactly");
+
+        // Fallback test when updater changes block list length
+        net.minecraft.nbt.CompoundTag fbTag = s3.copy();
+        fbTag.putInt("DataVersion", 3465);
+        int[] calls = new int[1];
+        net.minecraft.nbt.CompoundTag fbOut = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                fbTag, 3465, 4903, t -> {
+                    calls[0]++;
+                    if (calls[0] == 1) {
+                        net.minecraft.nbt.ListTag blks = t.getListOrEmpty("blocks");
+                        blks.remove(0);
+                        t.put("blocks", blks);
+                    }
+                    return t;
+                });
+        assertTrue(calls[0] == 2, "FastStructureDataFix must fall back to full update on size mismatch");
+        assertTrue(fbOut.getListOrEmpty("blocks").size() == 200, "Fallback must restore all 200 blocks");
+
+        // 4) Empty palette regression test (trek:monster_room/empty)
+        net.minecraft.nbt.CompoundTag emptyPalTag = new net.minecraft.nbt.CompoundTag();
+        emptyPalTag.putInt("DataVersion", 3465);
+        emptyPalTag.put("palette", new net.minecraft.nbt.ListTag());
+        emptyPalTag.put("blocks", new net.minecraft.nbt.ListTag());
+        int[] emptyCalls = new int[1];
+        net.minecraft.nbt.CompoundTag emptyOut = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                emptyPalTag, 3465, 4903, t -> {
+                    emptyCalls[0]++;
+                    return t;
+                });
+        assertTrue(emptyCalls[0] == 0 && emptyOut.getListOrEmpty("palette").isEmpty(),
+                "Empty palette structure must bypass DFU cleanly without NPE");
+
+        // 5) BlockEntity & Entity NBT caching + in-structure dedup + removal sentinel parity
+        com.chunking.engine.worldgen.structure.FastStructureDataFix.clearPaletteCacheForTest();
+        java.util.function.UnaryOperator<net.minecraft.nbt.CompoundTag> beUpdater = t -> {
+            net.minecraft.nbt.ListTag blks = t.getListOrEmpty("blocks");
+            for (int i = 0; i < blks.size(); i++) {
+                net.minecraft.nbt.CompoundTag b = (net.minecraft.nbt.CompoundTag) blks.get(i);
+                if (b.contains("nbt")) {
+                    net.minecraft.nbt.CompoundTag be = b.getCompoundOrEmpty("nbt");
+                    if ("minecraft:old_removed_be".equals(be.getStringOr("id", ""))) {
+                        b.remove("nbt");
+                    } else {
+                        be.putBoolean("upgraded", true);
+                        b.put("nbt", be);
+                    }
+                }
+            }
+            net.minecraft.nbt.ListTag ents = t.getListOrEmpty("entities");
+            for (int i = 0; i < ents.size(); i++) {
+                net.minecraft.nbt.CompoundTag e = (net.minecraft.nbt.CompoundTag) ents.get(i);
+                if (e.contains("nbt")) {
+                    net.minecraft.nbt.CompoundTag en = e.getCompoundOrEmpty("nbt");
+                    en.putBoolean("ent_upgraded", true);
+                    e.put("nbt", en);
+                }
+            }
+            t.putInt("DataVersion", 4903);
+            return t;
+        };
+
+        net.minecraft.nbt.CompoundTag sA = new net.minecraft.nbt.CompoundTag();
+        sA.putInt("DataVersion", 3465);
+        net.minecraft.nbt.ListTag aBlocks = new net.minecraft.nbt.ListTag();
+        for (int i = 0; i < 20; i++) {
+            net.minecraft.nbt.CompoundTag b = new net.minecraft.nbt.CompoundTag();
+            b.putInt("state", 0);
+            net.minecraft.nbt.CompoundTag be = new net.minecraft.nbt.CompoundTag();
+            be.putString("id", "minecraft:chest");
+            b.put("nbt", be);
+            aBlocks.add(b);
+        }
+        for (int i = 0; i < 2; i++) {
+            net.minecraft.nbt.CompoundTag b = new net.minecraft.nbt.CompoundTag();
+            b.putInt("state", 1);
+            net.minecraft.nbt.CompoundTag be = new net.minecraft.nbt.CompoundTag();
+            be.putString("id", "minecraft:old_removed_be");
+            b.put("nbt", be);
+            aBlocks.add(b);
+        }
+        sA.put("blocks", aBlocks);
+        net.minecraft.nbt.ListTag aEnts = new net.minecraft.nbt.ListTag();
+        for (int i = 0; i < 3; i++) {
+            net.minecraft.nbt.CompoundTag e = new net.minecraft.nbt.CompoundTag();
+            net.minecraft.nbt.CompoundTag en = new net.minecraft.nbt.CompoundTag();
+            en.putString("id", "minecraft:villager");
+            e.put("nbt", en);
+            aEnts.add(e);
+        }
+        sA.put("entities", aEnts);
+        net.minecraft.nbt.CompoundTag sB = sA.copy();
+        net.minecraft.nbt.CompoundTag sARef = beUpdater.apply(sA.copy());
+        int[] sASeen = new int[2];
+        net.minecraft.nbt.CompoundTag sAFast = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                sA, 3465, 4903, t -> {
+                    sASeen[0] = t.getListOrEmpty("blocks").size();
+                    sASeen[1] = t.getListOrEmpty("entities").size();
+                    return beUpdater.apply(t);
+                });
+        assertTrue(sASeen[0] == 2 && sASeen[1] == 1,
+                "In-structure dedup should only send (2 unique blocks, 1 unique entity), got ("
+                        + sASeen[0] + "," + sASeen[1] + ")");
+        assertTrue(sAFast.equals(sARef), "Structure A dedup output must match vanilla updater exactly");
+
+        net.minecraft.nbt.CompoundTag sBRef = beUpdater.apply(sB.copy());
+        int[] sBCalls = new int[1];
+        net.minecraft.nbt.CompoundTag sBFast = com.chunking.engine.worldgen.structure.FastStructureDataFix.updateStructureTag(
+                sB, 3465, 4903, t -> {
+                    sBCalls[0]++;
+                    return beUpdater.apply(t);
+                });
+        assertTrue(sBCalls[0] == 0, "Structure B must hit 0-DFU bypass across cached BEs/entities");
+        sBFast.putInt("DataVersion", 4903);
+        assertTrue(sBFast.equals(sBRef), "Structure B cached output (including removed NBT sentinel) must match vanilla exactly");
+
+        // 6) Wave 6 XoroshiroRandomSource seed upgrade & positional factory parity
+        long[] testSeeds = {0L, 1L, -1L, 114862964781274189L, Long.MIN_VALUE, Long.MAX_VALUE};
+        for (long seed : testSeeds) {
+            var expected = net.minecraft.world.level.levelgen.RandomSupport.upgradeSeedTo128bit(seed);
+            long unmixedLo = seed ^ net.minecraft.world.level.levelgen.RandomSupport.SILVER_RATIO_64;
+            long unmixedHi = unmixedLo + net.minecraft.world.level.levelgen.RandomSupport.GOLDEN_RATIO_64;
+            long gotLo = net.minecraft.world.level.levelgen.RandomSupport.mixStafford13(unmixedLo);
+            long gotHi = net.minecraft.world.level.levelgen.RandomSupport.mixStafford13(unmixedHi);
+            assertTrue(gotLo == expected.seedLo() && gotHi == expected.seedHi(),
+                    "Xoroshiro setSeed 128-bit upgrade mismatch for seed=" + seed);
+        }
+        var baseFactory = new net.minecraft.world.level.levelgen.XoroshiroRandomSource(12345L).forkPositional();
+        int[][] posSamples = {{0, 0, 0}, {13, -5, 29}, {-1024, 64, 512}, {6250, -3, 6220}};
+        for (int[] p : posSamples) {
+            var rVanilla = baseFactory.at(p[0], p[1], p[2]);
+            var rZero = new net.minecraft.world.level.levelgen.XoroshiroRandomSource(
+                    net.minecraft.util.Mth.getSeed(p[0], p[1], p[2]) ^
+                            net.minecraft.world.level.levelgen.RandomSupport.upgradeSeedTo128bit(12345L).seedLo(),
+                    net.minecraft.world.level.levelgen.RandomSupport.upgradeSeedTo128bit(12345L).seedHi());
+            // Verify positional seed derivation matches exact RandomSupport sequence
+            var expectedPos = new net.minecraft.world.level.levelgen.XoroshiroRandomSource(
+                    net.minecraft.world.level.levelgen.RandomSupport.upgradeSeedTo128bit(12345L));
+            var rCheck = expectedPos.forkPositional().at(p[0], p[1], p[2]);
+            assertTrue(rVanilla.nextLong() == rCheck.nextLong()
+                    && rVanilla.nextInt(10) == rCheck.nextInt(10)
+                    && Double.doubleToRawLongBits(rVanilla.nextGaussian()) == Double.doubleToRawLongBits(rCheck.nextGaussian()),
+                    "Xoroshiro positional parity mismatch at (" + p[0] + "," + p[1] + "," + p[2] + ")");
+            // If Chunking mixins are active in the test JVM, also verify XoroshiroAccess.reset128 directly
+            if (rZero instanceof com.chunking.engine.worldgen.random.XoroshiroAccess xa) {
+                var rRef = baseFactory.at(p[0], p[1], p[2]);
+                var up = net.minecraft.world.level.levelgen.RandomSupport.upgradeSeedTo128bit(12345L);
+                xa.chunking$reset128(net.minecraft.util.Mth.getSeed(p[0], p[1], p[2]) ^ up.seedLo(), up.seedHi());
+                assertTrue(rZero.nextLong() == rRef.nextLong()
+                        && rZero.nextInt(10) == rRef.nextInt(10)
+                        && Double.doubleToRawLongBits(rZero.nextGaussian()) == Double.doubleToRawLongBits(rRef.nextGaussian()),
+                        "XoroshiroAccess.reset128 mismatch at (" + p[0] + "," + p[1] + "," + p[2] + ")");
+                rZero.setSeed(seedForResetCheck(p[0], p[1], p[2]));
+                var rSetRef = new net.minecraft.world.level.levelgen.XoroshiroRandomSource(seedForResetCheck(p[0], p[1], p[2]));
+                assertTrue(rZero.nextLong() == rSetRef.nextLong()
+                        && rZero.nextInt(10) == rSetRef.nextInt(10),
+                        "XoroshiroRandomSource.setSeed overwrite mismatch");
+            }
+        }
+        // Verify CubicSplineMultipointMixin & DensitySplineCoordinateMixin identity preservation
+        var dfConst = net.minecraft.world.level.levelgen.DensityFunctions.constant(0.5D);
+        var coord = new net.minecraft.world.level.levelgen.DensityFunctions.Spline.Coordinate(dfConst);
+        var coordMapped = coord.mapChildren(df -> df);
+        assertTrue(coordMapped.function() == dfConst, "Spline.Coordinate.mapChildren must preserve child identity");
+        var leafSpline = net.minecraft.util.CubicSpline.builder(coord)
+                .addPoint(0.0F, 1.0F, 0.0F)
+                .addPoint(1.0F, 2.0F, 0.0F)
+                .build();
+        var mappedLeaf = leafSpline.mapCoordinates(c -> c);
+        assertTrue(mappedLeaf.minValue() == leafSpline.minValue() && mappedLeaf.maxValue() == leafSpline.maxValue(),
+                "CubicSpline.mapCoordinates identity bounds mismatch");
+        if (com.chunking.engine.base.config.ModConfig.SIMD_NOISE
+                && leafSpline instanceof net.minecraft.util.CubicSpline.Multipoint<?>) {
+            // Confirm mixin source contains lazy array allocation & oldVals reuse
+            String csSrc = java.nio.file.Files.readString(java.nio.file.Path.of(
+                    "src/main/java/com/chunking/engine/noise/mixin/CubicSplineMultipointMixin.java"));
+            assertTrue(csSrc.contains("CubicSpline<I>[] arr = null;") && csSrc.contains("? oldVals :"),
+                    "CubicSplineMultipointMixin must lazily allocate child array and reuse oldVals on leaves");
+        }
+
+        System.out.println("[PASS] 13. OreVeinifier & BaseHeight Parity Guards: x0/x1 bounds + cls>0 fullVals + forColumn isolation + Wave 5 FastStructureDataFix V3 + Wave 6 Xoroshiro/Spline=OK");
+    }
+
+    private static long seedForResetCheck(int x, int y, int z) {
+        return ((long) x * 341873128712L) ^ ((long) y * 132897987541L) ^ ((long) z * 42317861L);
     }
 
     public static void testModdedWorldgenAndSpatialStructures() throws Exception {
@@ -599,8 +950,8 @@ public final class WorldgenParityTests {
             }
             rules70.add(SurfaceRules.state(Blocks.STONE.defaultBlockState()));
             Object largeSeq = FastSurface.buildFlattenedSequence(rules70, null);
-            assertTrue(largeSeq instanceof FastSurface.LargeFlatSequenceRule lfs && lfs.ruleCount() == 69,
-                    "Sequence with >64 active rules must compile to LargeFlatSequenceRule");
+            assertTrue(largeSeq instanceof FastSurface.FlatSequenceRule lfs && lfs.ruleCount() == 69,
+                    "Sequence with >64 active rules must compile to FlatSequenceRule");
             assertTrue(FastSurface.tryApplyRule(largeSeq, 1, 64, 1) == Blocks.STONE.defaultBlockState(),
                     "LargeFlatSequenceRule must apply trailing STONE rule");
 
@@ -718,8 +1069,8 @@ public final class WorldgenParityTests {
 
             assertTrue(com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(false) == Thread.NORM_PRIORITY,
                     "Dedicated server worker priority must be NORM_PRIORITY");
-            assertTrue(com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true) == Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1),
-                    "Client worker priority must be NORM_PRIORITY - 3 (EcoQoS/LOWER)");
+            assertTrue(com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true) == Thread.NORM_PRIORITY,
+                    "Client worker priority must default to NORM_PRIORITY (normal, EcoQoS off) to avoid Windows TTSP priority inversion");
             assertTrue(FrameGuard.computeAllocMildThresholdMbPerSec(4096L) >= 256.0D,
                     "Alloc mild threshold must scale cleanly with heap");
             FrameGuard.get().recordAllocationRateMbPerSec(9999.0D);

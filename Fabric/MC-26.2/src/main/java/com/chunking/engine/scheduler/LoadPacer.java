@@ -23,12 +23,13 @@ import java.util.function.Supplier;
 // and players never stall or fall through unloaded terrain.
 public final class LoadPacer {
     public static final int PLAYER_BYPASS_RADIUS = 2;
+    private static final int MAX_BYPASS_PER_TICK = 6;
     public static final long CALM_BUDGET_NS = 10_000_000L;
     public static final long MILD_BUDGET_NS = 7_500_000L;
     public static final long SEVERE_BUDGET_NS = 6_000_000L;
-    public static final long CLIENT_CALM_BUDGET_NS = 4_500_000L;
-    public static final long CLIENT_MILD_BUDGET_NS = 3_000_000L;
-    public static final long CLIENT_SEVERE_BUDGET_NS = 1_500_000L;
+    public static final long CLIENT_CALM_BUDGET_NS = 7_000_000L;
+    public static final long CLIENT_MILD_BUDGET_NS = 5_000_000L;
+    public static final long CLIENT_SEVERE_BUDGET_NS = 3_000_000L;
     private static final long STARVATION_SLICE_NS = 2_000_000L;
     private static final long FALLBACK_TICK_WINDOW_NS = 50_000_000L;
 
@@ -69,14 +70,21 @@ public final class LoadPacer {
         long tickStamp = Long.MIN_VALUE;
         long spentNsThisTick = 0L;
         int drainedThisTick = 0;
+        int bypassDrainedThisTick = 0;
         int drainedLastTick = 1;
         volatile ServerLevel level;
+        int[] scratchPcx = new int[4];
+        int[] scratchPcz = new int[4];
+        double[] scratchHx = new double[4];
+        double[] scratchHz = new double[4];
+        double[] scratchBias = new double[4];
     }
 
     private static final ConcurrentHashMap<Executor, PacerQueue> QUEUES = new ConcurrentHashMap<>(4);
     private static final ConcurrentHashMap<ResourceKey<?>, String> DIMENSION_KEY_CACHE = new ConcurrentHashMap<>(8);
     private static final AtomicInteger GLOBAL_PENDING = new AtomicInteger();
     private static final AtomicBoolean HOOKS_REGISTERED = new AtomicBoolean();
+    private static final ThreadLocal<double[]> HEADING_PARAMS = ThreadLocal.withInitial(() -> new double[3]);
     private static volatile boolean stopping;
 
     private LoadPacer() {}
@@ -191,6 +199,9 @@ public final class LoadPacer {
         }
         GLOBAL_PENDING.incrementAndGet();
         queue.ingress.offer(new PendingPromotion<>(chunkX, chunkZ, dimKey, work, future));
+        if (stopping) {
+            mainThreadExecutor.execute(() -> drainBudgeted(mainThreadExecutor, Long.MAX_VALUE, true));
+        }
         return future;
     }
 
@@ -245,7 +256,7 @@ public final class LoadPacer {
                 break;
             }
             MoveTracker.PlayerMotion[] motions = activeMotionsFor(queue);
-            int bestIdx = selectBestIndex(queue.ready, motions);
+            int bestIdx = selectBestIndex(queue, motions);
             if (bestIdx < 0) {
                 break;
             }
@@ -275,11 +286,12 @@ public final class LoadPacer {
                 }
             }
         } while (drained);
-        QUEUES.clear();
-        GLOBAL_PENDING.set(0);
+        // Leave QUEUES registered until resetSession() (SERVER_STOPPED/SERVER_STARTING) so any
+        // late promotion racing with SERVER_STOPPING is still drained during saveAllChunks(true).
     }
 
     public static void resetSession() {
+        flushAll();
         stopping = false;
         QUEUES.clear();
         GLOBAL_PENDING.set(0);
@@ -334,15 +346,29 @@ public final class LoadPacer {
         if (motions.length == 0) {
             return;
         }
+        long deadlineNs = System.nanoTime() + 2_000_000L;
+        int adjacentDrained = 0;
         for (int i = queue.ready.size() - 1; i >= 0; i--) {
             PendingPromotion<?> item = queue.ready.get(i);
             if (isNearMotions(item.chunkX, item.chunkZ, motions)) {
+                boolean exactPlayerChunk = false;
+                for (int m = 0; m < motions.length; m++) {
+                    MoveTracker.PlayerMotion pm = motions[m];
+                    if (pm != null && ((int) Math.floor(pm.x) >> 4) == item.chunkX && ((int) Math.floor(pm.z) >> 4) == item.chunkZ) {
+                        exactPlayerChunk = true;
+                        break;
+                    }
+                }
+                if (!exactPlayerChunk && adjacentDrained >= 4 && System.nanoTime() >= deadlineNs) {
+                    continue;
+                }
                 removeSwapLast(queue.ready, i);
                 long t0 = System.nanoTime();
                 decrementPending();
                 item.run();
                 queue.spentNsThisTick += Math.max(0L, System.nanoTime() - t0);
                 queue.drainedThisTick++;
+                adjacentDrained++;
                 i = Math.min(i, queue.ready.size());
             }
         }
@@ -350,37 +376,49 @@ public final class LoadPacer {
 
     private static boolean runBestIfAllowed(PacerQueue queue, long budgetNs, boolean forceBypass) {
         MoveTracker.PlayerMotion[] motions = activeMotionsFor(queue);
-        int bestIdx = selectBestIndex(queue.ready, motions);
+        int bestIdx = selectBestIndex(queue, motions);
         if (bestIdx < 0) {
             return false;
         }
         PendingPromotion<?> best = queue.ready.get(bestIdx);
         boolean nearPlayer = !forceBypass && isNearMotions(best.chunkX, best.chunkZ, motions);
-        if (!forceBypass && !nearPlayer && queue.drainedThisTick > 0) {
+        boolean bypassAllowed = nearPlayer && queue.bypassDrainedThisTick < MAX_BYPASS_PER_TICK;
+        if (!forceBypass && !bypassAllowed && queue.drainedThisTick > 0) {
             if (queue.spentNsThisTick >= budgetNs) {
                 return false;
             }
             if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && FrameGuard.get().hasActiveClientFrames()) {
                 FrameGuard gov = FrameGuard.get();
                 boolean fastMoving = false;
+                boolean veryFastMoving = false;
                 for (int i = 0; i < motions.length; i++) {
                     MoveTracker.PlayerMotion m = motions[i];
-                    if (m != null && m.speedXZ >= 0.8D) {
-                        fastMoving = true;
-                        break;
+                    if (m != null) {
+                        if (m.speedXZ >= 2.5D) {
+                            veryFastMoving = true;
+                            fastMoving = true;
+                            break;
+                        }
+                        if (m.speedXZ >= 0.8D) {
+                            fastMoving = true;
+                        }
                     }
                 }
                 int maxPerTick;
-                if (gov.level() == FrameGuard.Level.SEVERE || TickBudget.lastRecordedTickMs() >= 38.0D) {
-                    maxPerTick = 4;
+                if (gov.isInitialWorldLoadWindow() && !fastMoving) {
+                    maxPerTick = 14;
+                } else if (gov.level() == FrameGuard.Level.SEVERE || TickBudget.lastRecordedTickMs() >= 38.0D) {
+                    maxPerTick = veryFastMoving ? 14 : 10;
                 } else if (gov.level() == FrameGuard.Level.MILD
                         || gov.isServerTickPressured()
                         || gov.isInFrameHitch()) {
-                    maxPerTick = 6;
+                    maxPerTick = veryFastMoving ? 20 : 14;
+                } else if (veryFastMoving) {
+                    maxPerTick = (gov.isClientRenderPipelineBusy() || gov.clientRenderLoad() >= 0.60F) ? 22 : 32;
                 } else if (fastMoving) {
-                    maxPerTick = (gov.isClientRenderPipelineBusy() || gov.clientRenderLoad() >= 0.45F) ? 8 : 16;
+                    maxPerTick = (gov.isClientRenderPipelineBusy() || gov.clientRenderLoad() >= 0.60F) ? 16 : 24;
                 } else {
-                    maxPerTick = 8;
+                    maxPerTick = 18;
                 }
                 if (queue.drainedThisTick >= maxPerTick) {
                     return false;
@@ -393,13 +431,17 @@ public final class LoadPacer {
         best.run();
         queue.spentNsThisTick += Math.max(0L, System.nanoTime() - t0);
         queue.drainedThisTick++;
+        if (bypassAllowed) {
+            queue.bypassDrainedThisTick++;
+        }
         return true;
     }
 
     private static int selectBestIndex(
-            ArrayList<PendingPromotion<?>> list,
+            PacerQueue queue,
             MoveTracker.PlayerMotion[] motions
     ) {
+        ArrayList<PendingPromotion<?>> list = queue.ready;
         int n = list.size();
         if (n == 0) {
             return -1;
@@ -407,20 +449,45 @@ public final class LoadPacer {
         if (n == 1 || motions.length == 0) {
             return 0;
         }
+        int mLen = motions.length;
+        if (queue.scratchPcx.length < mLen) {
+            queue.scratchPcx = new int[mLen];
+            queue.scratchPcz = new int[mLen];
+            queue.scratchHx = new double[mLen];
+            queue.scratchHz = new double[mLen];
+            queue.scratchBias = new double[mLen];
+        }
+        int[] pcx = queue.scratchPcx;
+        int[] pcz = queue.scratchPcz;
+        double[] hx = queue.scratchHx;
+        double[] hz = queue.scratchHz;
+        double[] bias = queue.scratchBias;
+        double[] params = HEADING_PARAMS.get();
+        int valid = 0;
+        for (int j = 0; j < mLen; j++) {
+            MoveTracker.PlayerMotion m = motions[j];
+            if (m == null) {
+                continue;
+            }
+            pcx[valid] = ((int) Math.floor(m.x)) >> 4;
+            pcz[valid] = ((int) Math.floor(m.z)) >> 4;
+            LookAhead.computeHeadingParams(m.vx, m.vz, m.lookX, m.lookZ, params);
+            hx[valid] = params[0];
+            hz[valid] = params[1];
+            bias[valid] = params[2];
+            valid++;
+        }
+        if (valid == 0) {
+            return 0;
+        }
         int bestIdx = 0;
         double bestScore = Double.POSITIVE_INFINITY;
         for (int i = 0; i < n; i++) {
             PendingPromotion<?> item = list.get(i);
             double score = Double.POSITIVE_INFINITY;
-            for (int j = 0; j < motions.length; j++) {
-                MoveTracker.PlayerMotion m = motions[j];
-                if (m == null) {
-                    continue;
-                }
-                int pcx = ((int) Math.floor(m.x)) >> 4;
-                int pcz = ((int) Math.floor(m.z)) >> 4;
-                double eff = LookAhead.computeEffectiveDistance(
-                        pcx, pcz, m.vx, m.vz, m.lookX, m.lookZ, item.chunkX, item.chunkZ);
+            for (int j = 0; j < valid; j++) {
+                double eff = LookAhead.computeEffectiveDistanceWithHeading(
+                        pcx[j], pcz[j], hx[j], hz[j], bias[j], item.chunkX, item.chunkZ);
                 if (eff < score) {
                     score = eff;
                 }
@@ -500,6 +567,7 @@ public final class LoadPacer {
             queue.tickStamp = stamp;
             queue.spentNsThisTick = 0L;
             queue.drainedThisTick = 0;
+            queue.bypassDrainedThisTick = 0;
         }
     }
 
@@ -529,7 +597,6 @@ public final class LoadPacer {
         try {
             ServerTickEvents.START_SERVER_TICK.register(LoadPacer::onServerTickStart);
             ServerLifecycleEvents.SERVER_STOPPING.register(server -> flushAll());
-            ServerLifecycleEvents.SERVER_STOPPED.register(server -> flushAll());
         } catch (Throwable ignored) {
             // Fabric API lifecycle events are absent in headless unit tests.
         }

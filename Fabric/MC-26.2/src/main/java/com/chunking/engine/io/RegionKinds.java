@@ -14,14 +14,19 @@ public final class RegionKinds {
 
     private static final int LONGS_PER_REGION = 32;
 
+    private static final java.util.concurrent.atomic.AtomicLong INSTANCE_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final ThreadLocal<LastRegion> LAST_REGION_TL = ThreadLocal.withInitial(LastRegion::new);
+
     private static final class LastRegion {
+        long ownerId;
         long key = Long.MIN_VALUE;
         int epoch;
         AtomicLongArray arr;
     }
 
+    private final long instanceId = INSTANCE_SEQ.incrementAndGet();
     private final ConcurrentHashMap<Long, AtomicLongArray> regions;
-    private final ThreadLocal<LastRegion> lastRegionTl = ThreadLocal.withInitial(LastRegion::new);
     private volatile int clearEpoch;
 
     public RegionKinds(int expectedRegions) {
@@ -39,8 +44,8 @@ public final class RegionKinds {
     private AtomicLongArray getRegion(int rx, int rz, boolean create) {
         long rk = regionKey(rx, rz);
         int epoch = this.clearEpoch;
-        LastRegion last = this.lastRegionTl.get();
-        if (last.arr != null && last.key == rk && last.epoch == epoch) {
+        LastRegion last = LAST_REGION_TL.get();
+        if (last.arr != null && last.ownerId == this.instanceId && last.key == rk && last.epoch == epoch) {
             return last.arr;
         }
         Long key = Long.valueOf(rk);
@@ -49,6 +54,7 @@ public final class RegionKinds {
             arr = this.regions.computeIfAbsent(key, k -> new AtomicLongArray(LONGS_PER_REGION));
         }
         if (arr != null) {
+            last.ownerId = this.instanceId;
             last.key = rk;
             last.epoch = epoch;
             last.arr = arr;

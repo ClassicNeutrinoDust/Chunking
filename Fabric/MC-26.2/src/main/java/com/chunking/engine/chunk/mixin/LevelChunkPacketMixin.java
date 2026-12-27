@@ -1,16 +1,22 @@
 package com.chunking.engine.chunk.mixin;
 
 import com.chunking.engine.chunk.net.LocalChunkTransfer;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.Heightmap;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.util.Map;
+import java.util.function.Consumer;
 
 // Installs pre-copied LevelChunkSection arrays on local singleplayer chunk loads, skipping
 // LevelChunkSection.read(FriendlyByteBuf) deserialization.
@@ -27,9 +33,25 @@ public abstract class LevelChunkPacketMixin {
     private void chunking$installLocalSections(CallbackInfo ci) {
         LevelChunkSection[] incoming = LocalChunkTransfer.consumeIncomingSections();
         if (incoming != null) {
-            LevelChunkSection[] dst = ((ChunkAccess) (Object) this).getSections();
+            LevelChunk self = (LevelChunk) (Object) this;
+            LevelChunkSection[] dst = ((ChunkAccess) self).getSections();
             if (dst != null && dst.length == incoming.length) {
-                System.arraycopy(incoming, 0, dst, 0, incoming.length);
+                net.minecraft.core.Registry<net.minecraft.world.level.biome.Biome> clientBiomes = null;
+                try {
+                    clientBiomes = self.getLevel().registryAccess()
+                            .lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+                } catch (Throwable ignored) {
+                }
+                for (int i = 0; i < incoming.length; i++) {
+                    LevelChunkSection dstSec = dst[i];
+                    LevelChunkSection srcSec = incoming[i];
+                    if (dstSec != null && srcSec != null
+                            && dstSec instanceof com.chunking.engine.chunk.access.LevelChunkSectionAccess acc) {
+                        acc.chunking$installFromLocal(srcSec, clientBiomes);
+                    } else {
+                        dst[i] = srcSec;
+                    }
+                }
                 LocalChunkTransfer.setSkipSectionRead(true);
             }
         }
@@ -53,8 +75,17 @@ public abstract class LevelChunkPacketMixin {
         original.call(section, buf);
     }
 
-    @Inject(method = "replaceWithPacketData", at = @At("RETURN"))
-    private void chunking$clearSkipSectionRead(CallbackInfo ci) {
-        LocalChunkTransfer.setSkipSectionRead(false);
+    @WrapMethod(method = "replaceWithPacketData")
+    private void chunking$guardReplaceWithPacketData(
+            FriendlyByteBuf buf,
+            Map<Heightmap.Types, long[]> heightmaps,
+            Consumer<ClientboundLevelChunkPacketData.BlockEntityTagOutput> blockEntities,
+            Operation<Void> original
+    ) {
+        try {
+            original.call(buf, heightmaps, blockEntities);
+        } finally {
+            LocalChunkTransfer.setSkipSectionRead(false);
+        }
     }
 }

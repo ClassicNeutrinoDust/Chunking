@@ -57,6 +57,14 @@ public abstract class DataLayerStorageMapMixin {
         return ((int) HashCommon.mix(pos)) & CHUNKING$CACHE_MASK;
     }
 
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void chunking$presizeMap(CallbackInfo ci) {
+        // Keep lazy initial sizing on clients to avoid unnecessary Old-Gen pre-allocation across dimensions.
+        if (this.map != null && this.map.isEmpty() && !com.chunking.engine.base.config.ModConfig.isClientEnvironment()) {
+            this.map.ensureCapacity(1024);
+        }
+    }
+
     @Inject(method = "clearCache", at = @At("HEAD"))
     private void chunking$clearFastCache(CallbackInfo ci) {
         if (this.chunking$cacheKeys != null) {
@@ -80,7 +88,7 @@ public abstract class DataLayerStorageMapMixin {
             return this.chunking$cacheVals[slot];
         }
         DataLayer dl = this.map.get(sectionPos);
-        if (dl != null) {
+        if (sectionPos != Long.MAX_VALUE) {
             this.chunking$cacheKeys[slot] = sectionPos;
             this.chunking$cacheVals[slot] = dl;
         }

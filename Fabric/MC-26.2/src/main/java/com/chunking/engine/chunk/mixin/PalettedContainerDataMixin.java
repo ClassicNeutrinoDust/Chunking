@@ -72,10 +72,15 @@ public abstract class PalettedContainerDataMixin<T> implements PalettedDataAcces
             boolean identity = true;
             for (int i = 0; i < n; i++) {
                 int oldId = buf[i];
-                int newId = remap[oldId];
-                if (newId < 0) {
+                int newId;
+                if (oldId < 0 || oldId >= oldPalSize) {
                     newId = this.palette.idFor(oldPalette.valueFor(oldId), noResize);
-                    remap[oldId] = newId;
+                } else {
+                    newId = remap[oldId];
+                    if (newId < 0) {
+                        newId = this.palette.idFor(oldPalette.valueFor(oldId), noResize);
+                        remap[oldId] = newId;
+                    }
                 }
                 if (newId != oldId) {
                     identity = false;

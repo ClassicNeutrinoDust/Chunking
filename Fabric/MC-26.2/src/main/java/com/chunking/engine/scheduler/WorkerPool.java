@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -16,17 +17,18 @@ public final class WorkerPool implements AutoCloseable {
     private static final long[] EMPTY_THREAD_IDS = new long[0];
 
     public static int workerThreadPriority(boolean clientEnvironment) {
-        // Dedicated workers stay at NORM_PRIORITY (below Server Tick Thread at NORM_PRIORITY + 2);
-        // client workers run at NORM_PRIORITY - 1 (Win32 BELOW_NORMAL) to avoid EcoQoS TTSP stalls.
-        return clientEnvironment
-                ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)
-                : Thread.NORM_PRIORITY;
+        if (clientEnvironment) {
+            return com.chunking.engine.base.core.ThreadHints.clientWorkerJavaPriority();
+        }
+        return Thread.NORM_PRIORITY;
     }
 
     private static final class ChunkingForkJoinWorkerThread extends ForkJoinWorkerThread {
         final WorkerPool owner;
         final int slotIndex;
         final int poolParallelism;
+        long lastAllocBytes = -1L;
+        Object quartCache;
 
         ChunkingForkJoinWorkerThread(
                 ForkJoinPool pool,
@@ -48,6 +50,7 @@ public final class WorkerPool implements AutoCloseable {
         protected void onStart() {
             super.onStart();
             owner.registerWorkerThread(threadId());
+            this.lastAllocBytes = FrameGuard.currentThreadAllocatedBytes();
             com.chunking.engine.base.core.ThreadHints.applyWorkerCoreAffinity(this.slotIndex, this.poolParallelism);
         }
 
@@ -55,6 +58,32 @@ public final class WorkerPool implements AutoCloseable {
         protected void onTermination(Throwable exception) {
             owner.unregisterWorkerThread(threadId());
             super.onTermination(exception);
+        }
+    }
+
+    // Lock-free per-worker TLAB allocation delta sampler (zero Threads_lock contention).
+    public static void recordCurrentWorkerAllocation() {
+        if (!(Thread.currentThread() instanceof ChunkingForkJoinWorkerThread cwt)) {
+            return;
+        }
+        long nowBytes = FrameGuard.currentThreadAllocatedBytes();
+        if (nowBytes < 0L) {
+            return;
+        }
+        long prev = cwt.lastAllocBytes;
+        cwt.lastAllocBytes = nowBytes;
+        if (prev >= 0L && nowBytes > prev) {
+            FrameGuard.get().addWorkerAllocatedBytes(nowBytes - prev);
+        }
+    }
+
+    public static Object getWorkerQuartCache() {
+        return Thread.currentThread() instanceof ChunkingForkJoinWorkerThread cwt ? cwt.quartCache : null;
+    }
+
+    public static void setWorkerQuartCache(Object cache) {
+        if (Thread.currentThread() instanceof ChunkingForkJoinWorkerThread cwt) {
+            cwt.quartCache = cache;
         }
     }
 
@@ -148,7 +177,21 @@ public final class WorkerPool implements AutoCloseable {
             return new ChunkingForkJoinWorkerThread(
                     fjp, this, this.threadIds.getAndIncrement(), slotIndex, threads);
         };
-        return new ForkJoinPool(threads, factory, null, true);
+        // Allow bounded compensation threads (up to +2..+8) so blocking modded worldgen/jigsaw
+        // tasks can never starve and deadlock the pool, while still preventing runaway thread explosions.
+        int maxPoolSize = Math.min(256, threads + Math.max(2, Math.min(8, threads / 2)));
+        return new ForkJoinPool(
+                threads,
+                factory,
+                null,
+                true,
+                threads,
+                maxPoolSize,
+                1,
+                pool -> pool.getPoolSize() >= maxPoolSize,
+                60L,
+                TimeUnit.SECONDS
+        );
     }
 
     public synchronized void setParallelism(int newParallelism) {

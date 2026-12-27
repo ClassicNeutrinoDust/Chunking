@@ -28,4 +28,11 @@ public interface LevelChunkSectionAccess {
             BlockState[] cellStates,
             BlockState defaultState
     );
+
+    BlockState chunking$setBlockStateUnchecked(int x, int y, int z, BlockState state);
+
+    void chunking$installFromLocal(
+            net.minecraft.world.level.chunk.LevelChunkSection incoming,
+            net.minecraft.core.Registry<net.minecraft.world.level.biome.Biome> clientBiomes
+    );
 }

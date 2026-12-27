@@ -88,6 +88,9 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Shadow
     protected abstract void onNodeRemoved(long sectionPos);
 
+    @Unique
+    private volatile int chunking$queuedSize;
+
     // Initialized in <init> (mixin field)
     @Unique
     private StampedLock chunking$visibleLock;
@@ -143,16 +146,22 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunking$initOptimisticTables(CallbackInfo ci) {
         this.chunking$visibleLock = new StampedLock();
-        this.chunking$visObjTable = new LightMaps.ObjTable(64);
-        this.chunking$visTopTable = new LightMaps.IntTable(64, Integer.MAX_VALUE);
+        this.chunking$visObjTable = new LightMaps.ObjTable(4096);
         this.chunking$visLowestY = Integer.MAX_VALUE;
         this.chunking$lastWrittenSecPos = Long.MAX_VALUE;
         this.chunking$lastReadSecPos = Long.MAX_VALUE;
-        this.chunking$queuedPendingCheck = new LongOpenHashSet(64);
+        this.chunking$queuedPendingCheck = new LongOpenHashSet(256);
         if ((Object) this.visibleSectionData instanceof SkyDataLayerStorageMapAccessor visSky) {
             int lowestY = visSky.chunking$getCurrentLowestY();
             this.chunking$visLowestY = lowestY;
-            this.chunking$visTopTable.setDefaultReturnValue(lowestY);
+            this.chunking$visTopTable = new LightMaps.IntTable(512, lowestY);
+        }
+    }
+
+    @Inject(method = "getDataLayerData(J)Lnet/minecraft/world/level/chunk/DataLayer;", at = @At("HEAD"), cancellable = true)
+    private void chunking$fastEmptyQueuedDataLayer(long sectionPos, CallbackInfoReturnable<DataLayer> cir) {
+        if (this.chunking$queuedSize == 0) {
+            cir.setReturnValue(this.getDataLayer(sectionPos, false));
         }
     }
 
@@ -166,16 +175,21 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
             return;
         }
         long stamp = this.chunking$visibleLock.tryOptimisticRead();
-        LightMaps.ObjTable tbl = this.chunking$visObjTable;
-        DataLayer dl = tbl != null ? tbl.getOptimistic(sectionPos) : null;
-        if (!this.chunking$visibleLock.validate(stamp)) {
-            long rs = this.chunking$visibleLock.readLock();
-            try {
-                tbl = this.chunking$visObjTable;
-                dl = tbl != null ? tbl.getOptimistic(sectionPos) : null;
-            } finally {
-                this.chunking$visibleLock.unlockRead(rs);
+        if (stamp != 0L) {
+            LightMaps.ObjTable tbl = this.chunking$visObjTable;
+            DataLayer dl = tbl != null ? tbl.getOptimistic(sectionPos) : null;
+            if (this.chunking$visibleLock.validate(stamp)) {
+                cir.setReturnValue(dl);
+                return;
             }
+        }
+        long rs = this.chunking$visibleLock.readLock();
+        DataLayer dl;
+        try {
+            LightMaps.ObjTable tbl = this.chunking$visObjTable;
+            dl = tbl != null ? tbl.getOptimistic(sectionPos) : null;
+        } finally {
+            this.chunking$visibleLock.unlockRead(rs);
         }
         cir.setReturnValue(dl);
     }
@@ -412,6 +426,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                     raw.remove(sectionPos);
                     this.chunking$queuedPendingCheck.remove(sectionPos);
                 }
+                this.chunking$queuedSize = raw.size();
             }
             return;
         }
@@ -421,6 +436,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
         } else {
             this.queuedSections.remove(sectionPos);
         }
+        this.chunking$queuedSize = this.queuedSections.size();
     }
 
     @Unique
@@ -471,11 +487,14 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                     if (this.columnsToRetainQueuedDataFor.contains(SectionPos.getZeroNode(pos))) {
                         if (queued != null) {
                             this.queuedSections.put(pos, queued);
+                            this.chunking$queuedPendingCheck.add(pos);
                         } else if (existing != null) {
                             this.queuedSections.put(pos, existing);
+                            this.chunking$queuedPendingCheck.add(pos);
                         }
                     }
                 }
+                this.chunking$queuedSize = this.queuedSections.size();
             }
             this.updatingSectionData.clearCache();
             LongIterator remIt2 = this.toRemove.iterator();
@@ -505,6 +524,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                     }
                     this.chunking$queuedPendingCheck.clear();
                 }
+                this.chunking$queuedSize = raw.size();
             }
         } else {
             ObjectIterator<Long2ObjectMap.Entry<DataLayer>> it = Long2ObjectMaps.fastIterator(this.queuedSections);
@@ -521,6 +541,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                 }
                 it.remove();
             }
+            this.chunking$queuedSize = this.queuedSections.size();
         }
         this.updatingSectionData.clearCache();
         chunking$clearSectionCaches();
@@ -573,17 +594,6 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                         } else {
                             visMap.remove(pos);
                             visObj.remove(pos);
-                        }
-                        if (isSky) {
-                            long col = SectionPos.getZeroNode(pos);
-                            if (updTop.containsKey(col)) {
-                                int topVal = updTop.get(col);
-                                visTop.put(col, topVal);
-                                visTopTbl = visTopTbl.put(col, topVal);
-                            } else {
-                                visTop.remove(col);
-                                visTopTbl.remove(col);
-                            }
                         }
                     }
                     this.changedSections.clear();

@@ -29,6 +29,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 // Removes 1,536 SinglePointContext and CallbackInfoReturnable allocations per chunk in
@@ -95,6 +96,8 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
     @Unique private NoiseJit.BoundKernel chunking$kEros;
     @Unique private NoiseJit.BoundKernel chunking$kWeird;
     @Unique private NoiseJit.BoundKernel chunking$kDepthOff;
+    @Unique private NoiseJit.BoundKernel chunking$kDepthCol;
+    @Unique private volatile boolean chunking$batch2DKernelsChecked;
     @Unique private volatile AtomicReferenceArray<GlobalColSample> chunking$globalColCache;
     @Unique private volatile boolean chunking$checkedErosionYInvariant;
     @Unique private boolean chunking$erosionYInvariant;
@@ -386,9 +389,68 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                 this.chunking$depthIsConstY = true;
                 this.chunking$depthOffsetFn = this.depth;
                 this.chunking$colPlanReady = true;
+            } else if (unwrappedDepth != null) {
+                // Generalize depth (nested ADD/MulOrAdd/Clamp/RangeChoice around YClampedGradient) via COLUMN_ONLY JIT.
+                if (!chunking$containsBlendNode(this.depth)) {
+                    NoiseJit.BoundKernel depthCol = NoiseJit.compileAndBind(this.depth, NoiseJit.CompileMode.COLUMN_ONLY);
+                    if (depthCol != null) {
+                        this.chunking$kDepthCol = depthCol;
+                        this.chunking$depthIsConstY = false;
+                        this.chunking$colPlanReady = true;
+                    }
+                }
             }
             this.chunking$checkedFlat2D = true;
             this.chunking$checkedColPlan = true;
+        }
+    }
+
+    @Unique
+    private static boolean chunking$containsBlendNode(DensityFunction fn) {
+        if (fn == null) {
+            return false;
+        }
+        boolean[] found = {false};
+        fn.mapAll(node -> {
+            if (!found[0] && node != null) {
+                Class<?> c = node.getClass();
+                String n = c.getSimpleName();
+                if ("BlendDensity".equals(n)
+                        || (node instanceof net.minecraft.world.level.levelgen.DensityFunctions.MarkerOrMarked mom
+                            && "BlendDensity".equals(mom.type().name()))
+                        || (c.getEnclosingClass() == net.minecraft.world.level.levelgen.NoiseChunk.class
+                            && ("BlendAlpha".equals(n) || "BlendOffset".equals(n)))) {
+                    found[0] = true;
+                }
+            }
+            return node;
+        });
+        return found[0];
+    }
+
+    @Unique
+    private static NoiseJit.BoundKernel chunking$compileNoBlend(DensityFunction fn, NoiseJit.CompileMode mode) {
+        if (fn == null || chunking$containsBlendNode(fn)) {
+            return null;
+        }
+        return mode != null ? NoiseJit.compileAndBind(fn, mode) : NoiseJit.compileAndBind(fn);
+    }
+
+    @Unique
+    private void chunking$ensureBatch2DKernels() {
+        if (this.chunking$batch2DKernelsChecked) {
+            return;
+        }
+        synchronized (this) {
+            if (this.chunking$batch2DKernelsChecked) {
+                return;
+            }
+            if (this.chunking$kTemp == null) this.chunking$kTemp = chunking$compileNoBlend(this.temperature, NoiseJit.CompileMode.GENERAL_ONLY);
+            if (this.chunking$kHum == null) this.chunking$kHum = chunking$compileNoBlend(this.humidity, NoiseJit.CompileMode.GENERAL_ONLY);
+            if (this.chunking$kCont == null) this.chunking$kCont = chunking$compileNoBlend(this.continentalness, NoiseJit.CompileMode.GENERAL_ONLY);
+            if (this.chunking$kEros == null) this.chunking$kEros = chunking$compileNoBlend(this.erosion, NoiseJit.CompileMode.GENERAL_ONLY);
+            if (this.chunking$kWeird == null) this.chunking$kWeird = chunking$compileNoBlend(this.weirdness, NoiseJit.CompileMode.GENERAL_ONLY);
+            this.chunking$batch2DKernelsChecked = true;
         }
     }
 
@@ -403,13 +465,13 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
             }
             chunking$ensureColumnPlan();
             if (this.chunking$colPlanReady && !this.chunking$isFlat2D) {
-                this.chunking$kTemp = NoiseJit.compileAndBind(this.temperature);
-                this.chunking$kHum = NoiseJit.compileAndBind(this.humidity);
-                this.chunking$kCont = NoiseJit.compileAndBind(this.continentalness);
-                this.chunking$kEros = NoiseJit.compileAndBind(this.erosion);
-                this.chunking$kWeird = NoiseJit.compileAndBind(this.weirdness);
+                this.chunking$kTemp = chunking$compileNoBlend(this.temperature, null);
+                this.chunking$kHum = chunking$compileNoBlend(this.humidity, null);
+                this.chunking$kCont = chunking$compileNoBlend(this.continentalness, null);
+                this.chunking$kEros = chunking$compileNoBlend(this.erosion, null);
+                this.chunking$kWeird = chunking$compileNoBlend(this.weirdness, null);
                 if (this.chunking$depthOffsetFn != null) {
-                    this.chunking$kDepthOff = NoiseJit.compileAndBind(this.chunking$depthOffsetFn);
+                    this.chunking$kDepthOff = chunking$compileNoBlend(this.chunking$depthOffsetFn, null);
                 }
                 this.chunking$globalColCache = new AtomicReferenceArray<>(GLOBAL_COL_CACHE_SIZE);
             }
@@ -441,6 +503,18 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         int[] defYi = new int[0];
         long[] defDQs = new long[0];
         Object[] defOut = new Object[0];
+        final int[] bx16 = new int[16];
+        final int[] by16 = new int[16];
+        final int[] bz16 = new int[16];
+        final double[] t16 = new double[16];
+        final double[] h16 = new double[16];
+        final double[] c16 = new double[16];
+        final double[] e16 = new double[16];
+        final double[] w16 = new double[16];
+        int[] colBx = new int[0];
+        int[] colBy = new int[0];
+        int[] colBz = new int[0];
+        double[] colDepth = new double[0];
 
         void ensure(int secCount) {
             int needGrid = secCount << 6;
@@ -454,6 +528,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                 this.defYi = new int[needY];
                 this.defDQs = new long[needY];
                 this.defOut = new Object[needY];
+                this.colBx = new int[needY];
+                this.colBy = new int[needY];
+                this.colBz = new int[needY];
+                this.colDepth = new double[needY];
             }
         }
     }
@@ -462,16 +540,30 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
     private static final ThreadLocal<BiomeColBuf> CHUNKING$COL_BUF = ThreadLocal.withInitial(BiomeColBuf::new);
 
     @Override
-    @SuppressWarnings("unchecked")
     public boolean chunking$fillBiomesColumnFast(ChunkAccess chunkAccess, ClimateRTreeAccess<Holder<Biome>> biomeTree) {
+        LevelChunkSection[] sections = chunkAccess.getSections();
+        if (sections.length == 0) {
+            return true;
+        }
+        Object[] grid = chunking$fillBiomesToGrid(chunkAccess, biomeTree);
+        if (grid == null) {
+            return false;
+        }
+        chunking$writeBiomeGridToSections(sections, grid);
+        return true;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public Object[] chunking$fillBiomesToGrid(ChunkAccess chunkAccess, ClimateRTreeAccess<Holder<Biome>> biomeTree) {
         chunking$ensureColumnPlan();
         if (!this.chunking$colPlanReady) {
-            return false;
+            return null;
         }
         LevelChunkSection[] sections = chunkAccess.getSections();
         int secCount = sections.length;
         if (secCount == 0) {
-            return true;
+            return null;
         }
 
         BiomeColBuf buf = CHUNKING$COL_BUF.get();
@@ -481,9 +573,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         long[] dQs = buf.dQs;
         int totalYQuarts = secCount << 2;
         boolean constYDepth = this.chunking$depthIsConstY;
+        NoiseJit.BoundKernel kDepthCol = this.chunking$kDepthCol;
+        int minQuartY = QuartPos.fromBlock(chunkAccess.getMinY());
 
-        if (!constYDepth) {
-            int minQuartY = QuartPos.fromBlock(chunkAccess.getMinY());
+        if (!constYDepth && kDepthCol == null) {
             double fromY = this.chunking$dFromY;
             double toY = this.chunking$dToY;
             double fromVal = this.chunking$dFromVal;
@@ -491,6 +584,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
             for (int yi = 0; yi < totalYQuarts; yi++) {
                 int by = QuartPos.toBlock(minQuartY + yi);
                 yGrad[yi] = Mth.clampedMap((double) by, fromY, toY, fromVal, toVal);
+            }
+        } else if (kDepthCol != null) {
+            for (int yi = 0; yi < totalYQuarts; yi++) {
+                buf.colBy[yi] = QuartPos.toBlock(minQuartY + yi);
             }
         }
 
@@ -504,9 +601,31 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         FlatCacheAccess fcW = this.chunking$fcWeird;
         FlatCacheAccess depthCache = this.chunking$depthOffsetCache;
         DensityFunction depthFn = this.chunking$depthOffsetFn;
-        MutableClimateCtx ctx = (!flat2D || (depthCache == null && depthFn != null)) ? CHUNKING$TL_CTX.get() : null;
+        MutableClimateCtx ctx = (!flat2D || (depthCache == null && depthFn != null && kDepthCol == null)) ? CHUNKING$TL_CTX.get() : null;
         if (ctx != null) {
             ctx.y = 0;
+        }
+        boolean useBatch16 = false;
+        if (!flat2D) {
+            chunking$ensureBatch2DKernels();
+            if (this.chunking$kTemp != null && this.chunking$kHum != null
+                    && this.chunking$kCont != null && this.chunking$kEros != null
+                    && this.chunking$kWeird != null) {
+                for (int qx = 0; qx < 4; qx++) {
+                    int bx = QuartPos.toBlock(baseQuartX + qx);
+                    for (int qz = 0; qz < 4; qz++) {
+                        int colXZ = (qz << 2) | qx;
+                        buf.bx16[colXZ] = bx;
+                        buf.bz16[colXZ] = QuartPos.toBlock(baseQuartZ + qz);
+                    }
+                }
+                this.chunking$kTemp.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.t16, 16, null, false);
+                this.chunking$kHum.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.h16, 16, null, false);
+                this.chunking$kCont.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.c16, 16, null, false);
+                this.chunking$kEros.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.e16, 16, null, false);
+                this.chunking$kWeird.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.w16, 16, null, false);
+                useBatch16 = true;
+            }
         }
         boolean useColBatch = biomeTree.chunking$supportsColumnBatch();
 
@@ -522,6 +641,12 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                     cQ = Climate.quantizeCoord((float) fcC.chunking$sampleQuartFast(bx, bz));
                     eQ = Climate.quantizeCoord((float) fcE.chunking$sampleQuartFast(bx, bz));
                     wQ = Climate.quantizeCoord((float) fcW.chunking$sampleQuartFast(bx, bz));
+                } else if (useBatch16) {
+                    tQ = Climate.quantizeCoord((float) buf.t16[colXZ]);
+                    hQ = Climate.quantizeCoord((float) buf.h16[colXZ]);
+                    cQ = Climate.quantizeCoord((float) buf.c16[colXZ]);
+                    eQ = Climate.quantizeCoord((float) buf.e16[colXZ]);
+                    wQ = Climate.quantizeCoord((float) buf.w16[colXZ]);
                 } else {
                     ctx.x = bx;
                     ctx.z = bz;
@@ -530,6 +655,22 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                     cQ = Climate.quantizeCoord((float) this.continentalness.compute(ctx));
                     eQ = Climate.quantizeCoord((float) this.erosion.compute(ctx));
                     wQ = Climate.quantizeCoord((float) this.weirdness.compute(ctx));
+                }
+                if (kDepthCol != null) {
+                    Arrays.fill(buf.colBx, 0, totalYQuarts, bx);
+                    Arrays.fill(buf.colBz, 0, totalYQuarts, bz);
+                    kDepthCol.evalBatch(buf.colBx, buf.colBy, buf.colBz, buf.colDepth, totalYQuarts, null, true);
+                    for (int yi = 0; yi < totalYQuarts; yi++) {
+                        dQs[yi] = Climate.quantizeCoord((float) buf.colDepth[yi]);
+                    }
+                    if (useColBatch) {
+                        biomeTree.chunking$searchColumnBatch(tQ, hQ, cQ, eQ, wQ, dQs, totalYQuarts, grid, colXZ, 16);
+                    } else {
+                        for (int yi = 0; yi < totalYQuarts; yi++) {
+                            grid[(yi << 4) | colXZ] = biomeTree.chunking$searchRaw(tQ, hQ, cQ, eQ, dQs[yi], wQ);
+                        }
+                    }
+                    continue;
                 }
                 double dOff;
                 if (depthCache != null) {
@@ -563,21 +704,34 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
             }
         }
 
+        return grid;
+    }
+
+    @Override
+    public boolean chunking$fillTerraBlenderBiomesColumnFast(ChunkAccess chunkAccess, Climate.ParameterList<?> tbParams) {
+        LevelChunkSection[] sections = chunkAccess.getSections();
+        if (sections.length == 0) {
+            return true;
+        }
+        Object[] grid = chunking$fillTerraBlenderBiomesToGrid(chunkAccess, tbParams);
+        if (grid == null) {
+            return false;
+        }
         chunking$writeBiomeGridToSections(sections, grid);
         return true;
     }
 
     @Override
     @SuppressWarnings("unchecked")
-    public boolean chunking$fillTerraBlenderBiomesColumnFast(ChunkAccess chunkAccess, Climate.ParameterList<?> tbParams) {
+    public Object[] chunking$fillTerraBlenderBiomesToGrid(ChunkAccess chunkAccess, Climate.ParameterList<?> tbParams) {
         chunking$ensureColumnPlan();
         if (!this.chunking$colPlanReady || tbParams == null) {
-            return false;
+            return null;
         }
         LevelChunkSection[] sections = chunkAccess.getSections();
         int secCount = sections.length;
         if (secCount == 0) {
-            return true;
+            return null;
         }
         Climate.ParameterList<?> tlParams = ModCompat.threadLocalTerraBlenderParams(tbParams);
 
@@ -589,8 +743,9 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         int totalYQuarts = secCount << 2;
         int minQuartY = QuartPos.fromBlock(chunkAccess.getMinY());
         boolean constYDepth = this.chunking$depthIsConstY;
+        NoiseJit.BoundKernel kDepthCol = this.chunking$kDepthCol;
 
-        if (!constYDepth) {
+        if (!constYDepth && kDepthCol == null) {
             double fromY = this.chunking$dFromY;
             double toY = this.chunking$dToY;
             double fromVal = this.chunking$dFromVal;
@@ -598,6 +753,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
             for (int yi = 0; yi < totalYQuarts; yi++) {
                 int by = QuartPos.toBlock(minQuartY + yi);
                 yGrad[yi] = Mth.clampedMap((double) by, fromY, toY, fromVal, toVal);
+            }
+        } else if (kDepthCol != null) {
+            for (int yi = 0; yi < totalYQuarts; yi++) {
+                buf.colBy[yi] = QuartPos.toBlock(minQuartY + yi);
             }
         }
 
@@ -611,9 +770,31 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         FlatCacheAccess fcW = this.chunking$fcWeird;
         FlatCacheAccess depthCache = this.chunking$depthOffsetCache;
         DensityFunction depthFn = this.chunking$depthOffsetFn;
-        MutableClimateCtx ctx = (!flat2D || (depthCache == null && depthFn != null)) ? CHUNKING$TL_CTX.get() : null;
+        MutableClimateCtx ctx = (!flat2D || (depthCache == null && depthFn != null && kDepthCol == null)) ? CHUNKING$TL_CTX.get() : null;
         if (ctx != null) {
             ctx.y = 0;
+        }
+        boolean useBatch16 = false;
+        if (!flat2D) {
+            chunking$ensureBatch2DKernels();
+            if (this.chunking$kTemp != null && this.chunking$kHum != null
+                    && this.chunking$kCont != null && this.chunking$kEros != null
+                    && this.chunking$kWeird != null) {
+                for (int qx = 0; qx < 4; qx++) {
+                    int bx = QuartPos.toBlock(baseQuartX + qx);
+                    for (int qz = 0; qz < 4; qz++) {
+                        int colXZ = (qz << 2) | qx;
+                        buf.bx16[colXZ] = bx;
+                        buf.bz16[colXZ] = QuartPos.toBlock(baseQuartZ + qz);
+                    }
+                }
+                this.chunking$kTemp.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.t16, 16, null, false);
+                this.chunking$kHum.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.h16, 16, null, false);
+                this.chunking$kCont.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.c16, 16, null, false);
+                this.chunking$kEros.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.e16, 16, null, false);
+                this.chunking$kWeird.evalBatch(buf.bx16, buf.by16, buf.bz16, buf.w16, 16, null, false);
+                useBatch16 = true;
+            }
         }
 
         for (int qx = 0; qx < 4; qx++) {
@@ -630,6 +811,12 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                     cQ = Climate.quantizeCoord((float) fcC.chunking$sampleQuartFast(bx, bz));
                     eQ = Climate.quantizeCoord((float) fcE.chunking$sampleQuartFast(bx, bz));
                     wQ = Climate.quantizeCoord((float) fcW.chunking$sampleQuartFast(bx, bz));
+                } else if (useBatch16) {
+                    tQ = Climate.quantizeCoord((float) buf.t16[colXZ]);
+                    hQ = Climate.quantizeCoord((float) buf.h16[colXZ]);
+                    cQ = Climate.quantizeCoord((float) buf.c16[colXZ]);
+                    eQ = Climate.quantizeCoord((float) buf.e16[colXZ]);
+                    wQ = Climate.quantizeCoord((float) buf.w16[colXZ]);
                 } else {
                     ctx.x = bx;
                     ctx.z = bz;
@@ -639,15 +826,20 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                     eQ = Climate.quantizeCoord((float) this.erosion.compute(ctx));
                     wQ = Climate.quantizeCoord((float) this.weirdness.compute(ctx));
                 }
-                double dOff;
-                if (depthCache != null) {
+                double dOff = 0.0D;
+                if (kDepthCol != null) {
+                    Arrays.fill(buf.colBx, 0, totalYQuarts, bx);
+                    Arrays.fill(buf.colBz, 0, totalYQuarts, bz);
+                    kDepthCol.evalBatch(buf.colBx, buf.colBy, buf.colBz, buf.colDepth, totalYQuarts, null, true);
+                    for (int yi = 0; yi < totalYQuarts; yi++) {
+                        dQs[yi] = Climate.quantizeCoord((float) buf.colDepth[yi]);
+                    }
+                } else if (depthCache != null) {
                     dOff = depthCache.chunking$sampleQuartFast(bx, bz);
                 } else if (depthFn != null) {
                     ctx.x = bx;
                     ctx.z = bz;
                     dOff = depthFn.compute(ctx);
-                } else {
-                    dOff = 0.0D;
                 }
 
                 int uniqueness = ModCompat.getTerraBlenderUniqueness(tlParams, absQx, 0, absQz);
@@ -657,7 +849,7 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                         ? regionAcc
                         : ModCompat.getTerraBlenderTree(tlParams, 0);
                 if (regionAcc == null || vanillaAcc == null) {
-                    return false;
+                    return null;
                 }
 
                 if (uniqueness == 0) {
@@ -668,8 +860,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                             grid[(yi << 4) | colXZ] = colBiome;
                         }
                     } else {
-                        for (int yi = 0; yi < totalYQuarts; yi++) {
-                            dQs[yi] = Climate.quantizeCoord((float) (yGrad[yi] + dOff));
+                        if (kDepthCol == null) {
+                            for (int yi = 0; yi < totalYQuarts; yi++) {
+                                dQs[yi] = Climate.quantizeCoord((float) (yGrad[yi] + dOff));
+                            }
                         }
                         if (vanillaAcc.chunking$supportsColumnBatch()) {
                             vanillaAcc.chunking$searchColumnBatch(tQ, hQ, cQ, eQ, wQ, dQs, totalYQuarts, grid, colXZ, 16);
@@ -689,8 +883,10 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                         grid[(yi << 4) | colXZ] = colBiome;
                     }
                 } else {
-                    for (int yi = 0; yi < totalYQuarts; yi++) {
-                        dQs[yi] = Climate.quantizeCoord((float) (yGrad[yi] + dOff));
+                    if (kDepthCol == null) {
+                        for (int yi = 0; yi < totalYQuarts; yi++) {
+                            dQs[yi] = Climate.quantizeCoord((float) (yGrad[yi] + dOff));
+                        }
                     }
                     if (regionAcc.chunking$supportsColumnBatch()) {
                         regionAcc.chunking$searchColumnBatch(tQ, hQ, cQ, eQ, wQ, dQs, totalYQuarts, grid, colXZ, 16);
@@ -733,8 +929,7 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
             }
         }
 
-        chunking$writeBiomeGridToSections(sections, grid);
-        return true;
+        return grid;
     }
 
     @Unique
@@ -808,7 +1003,8 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
         }
 
         chunking$ensureGlobalKernels();
-        if (this.chunking$colPlanReady && this.chunking$globalColCache != null) {
+        if (this.chunking$colPlanReady && this.chunking$kDepthCol == null
+                && this.chunking$depthOffsetFn != null && this.chunking$globalColCache != null) {
             if (ctx.lastQx == qx && ctx.lastQz == qz && ctx.lastSampler == this) {
                 return;
             }

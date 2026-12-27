@@ -1,11 +1,14 @@
 package com.chunking.engine.scheduler.mixin;
 
 import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.base.core.ChunkEngine;
 import com.chunking.engine.scheduler.mixin.accessor.ChunkTaskDispatcherAccessor;
 import com.chunking.engine.scheduler.FrameGuard;
 import com.chunking.engine.scheduler.TaskQueue;
 import com.chunking.engine.scheduler.TickBudget;
 import com.chunking.engine.scheduler.access.TaskDispatcherAccess;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.level.ChunkTaskDispatcher;
 import net.minecraft.server.level.ChunkTaskPriorityQueue;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
@@ -67,7 +70,13 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
     private it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[] chunking$activeMaps;
 
     @Unique
+    private it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[] chunking$pendingLevelChanges;
+
+    @Unique
     private Object[] chunking$activeLocks;
+
+    @Unique
+    private Runnable chunking$wakeupListener;
 
     @Unique
     private volatile boolean chunking$closed;
@@ -82,20 +91,35 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         });
         it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[] maps =
                 new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[CHUNKING$ACTIVE_STRIPES];
+        it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[] pending =
+                new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[CHUNKING$ACTIVE_STRIPES];
         Object[] locks = new Object[CHUNKING$ACTIVE_STRIPES];
         for (int i = 0; i < CHUNKING$ACTIVE_STRIPES; i++) {
             maps[i] = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(16);
+            pending[i] = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(16);
             locks[i] = new Object();
         }
         this.chunking$activeMaps = maps;
+        this.chunking$pendingLevelChanges = pending;
         this.chunking$activeLocks = locks;
+        if (!chunking$isExcludedDispatcher()) {
+            Runnable wakeup = () -> {
+                if (!this.chunking$closed) {
+                    chunking$schedulePump();
+                }
+            };
+            this.chunking$wakeupListener = wakeup;
+            FrameGuard.get().registerWakeupListener(wakeup);
+        }
     }
 
     @Unique
     private static int chunking$stripeIndex(long chunkPos) {
-        long h = chunkPos ^ (chunkPos >>> 32);
-        h ^= (h >>> 16);
-        return ((int) h) & CHUNKING$ACTIVE_STRIPE_MASK;
+        long z = chunkPos + 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        z ^= (z >>> 31);
+        return ((int) z) & CHUNKING$ACTIVE_STRIPE_MASK;
     }
 
     // Only ChunkMap's worldgenDispatcher should pump parallel batches; light and ticket throttler stay serial.
@@ -109,13 +133,26 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
     @Unique
     private static int chunking$effectiveMaxInFlight() {
         int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
+        if (TaskQueue.hasUrgentChunk() || TaskQueue.isServerBlockedOnChunks()) {
+            return Math.max(48, workers * 12);
+        }
         FrameGuard gov = FrameGuard.get();
-        if (gov.hasActiveClientFrames() || ModConfig.isClientEnvironment()) {
+        if (gov.isClientJoiningOrActive() || ModConfig.isClientEnvironment()) {
             if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-                if (gov.isServerTickPressured()) {
-                    return Math.max(4, Math.min(12, workers * 2));
+                int govCap = gov.inFlightCap(workers);
+                if (gov.isInitialWorldLoadWindow()) {
+                    return Math.max(16, Math.min(48, govCap * 4));
                 }
-                return Math.max(6, Math.min(16, workers * 2 + 2));
+                if (gov.level() == FrameGuard.Level.SEVERE) {
+                    return Math.max(8, Math.min(32, govCap * 2));
+                }
+                if (gov.level() == FrameGuard.Level.MILD) {
+                    return Math.max(16, Math.min(64, govCap * 4));
+                }
+                if (gov.isServerTickPressured()) {
+                    return Math.max(8, Math.min(32, govCap * 2));
+                }
+                return Math.max(20, Math.min(80, govCap * 5));
             }
             if (gov.isServerTickPressured()) {
                 return Math.max(8, Math.min(64, workers * 4));
@@ -133,7 +170,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         if (workers <= 2) {
             return workers * 8 + 4;
         }
-        return Math.min(2048, workers * 20);
+        return Math.min(4096, workers * 20);
     }
 
     @Override
@@ -152,31 +189,67 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
     @Inject(method = "close", at = @At("HEAD"))
     private void chunking$onClose(CallbackInfo ci) {
         this.chunking$closed = true;
+        Runnable wakeup = this.chunking$wakeupListener;
+        if (wakeup != null) {
+            this.chunking$wakeupListener = null;
+            FrameGuard.get().unregisterWakeupListener(wakeup);
+        }
     }
 
-    // Skip onLevelChange if this chunk has no queued work here (most chunks during a border crossing).
-    @Inject(method = "onLevelChange", at = @At("HEAD"), cancellable = true)
+    // Skip onLevelChange if this chunk has no queued work and no pending async level change here.
+    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "onLevelChange")
     private void chunking$shortCircuitInactiveLevelChange(
             ChunkPos pos,
             IntSupplier oldLevel,
             int newLevel,
             IntConsumer setQueueLevel,
-            CallbackInfo ci
+            Operation<Void> original
     ) {
         int prev = oldLevel.getAsInt();
         if (prev == newLevel) {
-            ci.cancel();
             return;
         }
         long packed = pos.pack();
         int stripe = chunking$stripeIndex(packed);
+        Object lock = this.chunking$activeLocks[stripe];
+        it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap pendingMap = this.chunking$pendingLevelChanges[stripe];
         boolean active;
-        synchronized (this.chunking$activeLocks[stripe]) {
-            active = this.chunking$activeMaps[stripe].containsKey(packed);
+        synchronized (lock) {
+            active = this.chunking$activeMaps[stripe].containsKey(packed) || pendingMap.containsKey(packed);
+            if (active) {
+                pendingMap.addTo(packed, 1);
+            }
         }
         if (!active) {
             setQueueLevel.accept(newLevel);
-            ci.cancel();
+            return;
+        }
+        IntConsumer tracked = lvl -> {
+            try {
+                setQueueLevel.accept(lvl);
+            } finally {
+                synchronized (lock) {
+                    int p = pendingMap.get(packed);
+                    if (p <= 1) {
+                        pendingMap.remove(packed);
+                    } else {
+                        pendingMap.put(packed, p - 1);
+                    }
+                }
+            }
+        };
+        try {
+            original.call(pos, oldLevel, newLevel, tracked);
+        } catch (Throwable t) {
+            synchronized (lock) {
+                int p = pendingMap.get(packed);
+                if (p <= 1) {
+                    pendingMap.remove(packed);
+                } else {
+                    pendingMap.put(packed, p - 1);
+                }
+            }
+            throw t;
         }
     }
 
@@ -201,7 +274,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
 
     @Inject(method = "pollTask", at = @At("HEAD"), cancellable = true)
     private void chunking$parallelPollTask(CallbackInfo ci) {
-        if (this.chunking$closed || chunking$isExcludedDispatcher()) {
+        if (!ModConfig.PARALLEL_STATUS_TASKS || this.chunking$closed || chunking$isExcludedDispatcher()) {
             return;
         }
         ci.cancel();
@@ -218,7 +291,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
 
     @Inject(method = "submit", at = @At("TAIL"))
     private void chunking$onSubmitWakeParallelPump(Runnable runnable, long pos, IntSupplier level, CallbackInfo ci) {
-        if (this.chunking$closed || chunking$isExcludedDispatcher()) {
+        if (!ModConfig.PARALLEL_STATUS_TASKS || this.chunking$closed || chunking$isExcludedDispatcher()) {
             return;
         }
         if (this.chunking$inFlightBatches.get() < chunking$effectiveMaxInFlight()) {
@@ -226,25 +299,53 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         }
     }
 
-    @Inject(method = "release", at = @At("TAIL"))
-    private void chunking$onReleaseWakeParallelPump(long pos, Runnable postRelease, boolean clearQueue, CallbackInfo ci) {
-        if (clearQueue) {
-            if (this.chunking$closed) {
-                int stripe = chunking$stripeIndex(pos);
-                synchronized (this.chunking$activeLocks[stripe]) {
-                    this.chunking$activeMaps[stripe].remove(pos);
+    @WrapOperation(
+            method = "lambda$release$0",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkTaskPriorityQueue;release(JZ)V"
+            )
+    )
+    private void chunking$releaseAndUntrack(
+            ChunkTaskPriorityQueue queue,
+            long pos,
+            boolean clearQueue,
+            Operation<Void> original
+    ) {
+        if (!clearQueue) {
+            original.call(queue, pos, false);
+            return;
+        }
+        TaskQueue.beginReleaseCount();
+        int removed;
+        try {
+            original.call(queue, pos, true);
+        } finally {
+            removed = TaskQueue.endReleaseCount();
+        }
+        if (removed > 0) {
+            int stripe = chunking$stripeIndex(pos);
+            synchronized (this.chunking$activeLocks[stripe]) {
+                it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap map = this.chunking$activeMaps[stripe];
+                int cur = map.get(pos);
+                if (cur <= removed) {
+                    map.remove(pos);
+                } else {
+                    map.put(pos, cur - removed);
                 }
-            } else {
-                // Schedule removal at priority 0 so any earlier async onLevelChange for pos finishes first.
-                this.dispatcher.schedule(new StrictQueue.RunnableWithPriority(0, () -> {
-                    int stripe = chunking$stripeIndex(pos);
-                    synchronized (this.chunking$activeLocks[stripe]) {
-                        this.chunking$activeMaps[stripe].remove(pos);
-                    }
-                }));
             }
         }
-        if (this.chunking$closed || chunking$isExcludedDispatcher()) {
+    }
+
+    @Inject(method = "release", at = @At("TAIL"))
+    private void chunking$onReleaseWakeParallelPump(long pos, Runnable postRelease, boolean clearQueue, CallbackInfo ci) {
+        if (clearQueue && this.chunking$closed) {
+            int stripe = chunking$stripeIndex(pos);
+            synchronized (this.chunking$activeLocks[stripe]) {
+                this.chunking$activeMaps[stripe].remove(pos);
+            }
+        }
+        if (!ModConfig.PARALLEL_STATUS_TASKS || this.chunking$closed || chunking$isExcludedDispatcher()) {
             return;
         }
         if (this.chunking$inFlightBatches.get() < chunking$effectiveMaxInFlight()) {
@@ -254,7 +355,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
 
     @Unique
     private void chunking$schedulePump() {
-        if (this.chunking$closed || !this.chunking$pumpScheduled.compareAndSet(false, true)) {
+        if (!ModConfig.PARALLEL_STATUS_TASKS || this.chunking$closed || !this.chunking$pumpScheduled.compareAndSet(false, true)) {
             return;
         }
         this.dispatcher.schedule(this.chunking$pumpTask);
@@ -304,7 +405,11 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         if (n == 1) {
             Runnable runnable = tasks.get(0);
             try {
-                this.executor.schedule(() -> chunking$runSingleBatchTask(runnable, inFlight));
+                if ("chunk".equals(this.executor.name())) {
+                    ChunkEngine.get().workerPool().executor().execute(() -> chunking$runSingleBatchTask(runnable, inFlight));
+                } else {
+                    this.executor.schedule(() -> chunking$runSingleBatchTask(runnable, inFlight));
+                }
             } catch (Throwable t) {
                 inFlight.decrementAndGet();
                 throw t;

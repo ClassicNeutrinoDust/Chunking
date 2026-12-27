@@ -1,6 +1,7 @@
 package com.chunking.engine.chunk.mixin;
 
 import com.chunking.engine.base.config.ModConfig;
+import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.CrashReport;
@@ -9,6 +10,7 @@ import net.minecraft.ReportedException;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.server.level.GenerationChunkHolder;
 import net.minecraft.server.level.ServerLevel;
@@ -56,6 +58,48 @@ import java.util.Objects;
 // cache.
 @Mixin(WorldGenRegion.class)
 public abstract class WorldGenRegionMixin implements LevelReader {
+    @Unique
+    private static volatile long[] chunking$poiStateMask;
+
+    @Unique
+    private static volatile int chunking$poiStateMaskSize;
+
+    @Unique
+    private static boolean chunking$isPoiState(BlockState state) {
+        if (state == null) {
+            return false;
+        }
+        int size = Block.BLOCK_STATE_REGISTRY.size();
+        int maskSize = chunking$poiStateMaskSize;
+        long[] mask = chunking$poiStateMask;
+        if (mask == null || maskSize != size) {
+            mask = chunking$rebuildPoiStateMask(size);
+        }
+        int id = Block.getId(state);
+        if (id < 0 || (id >>> 6) >= mask.length) {
+            return PoiTypes.forState(state).isPresent();
+        }
+        return (mask[id >>> 6] & (1L << (id & 63))) != 0L;
+    }
+
+    @Unique
+    private static synchronized long[] chunking$rebuildPoiStateMask(int size) {
+        long[] existing = chunking$poiStateMask;
+        if (existing != null && chunking$poiStateMaskSize == size) {
+            return existing;
+        }
+        long[] mask = new long[(size + 63) >>> 6];
+        for (int id = 0; id < size; id++) {
+            BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
+            if (s != null && PoiTypes.forState(s).isPresent()) {
+                mask[id >>> 6] |= (1L << (id & 63));
+            }
+        }
+        chunking$poiStateMask = mask;
+        chunking$poiStateMaskSize = size;
+        return mask;
+    }
+
     @Shadow
     @Final
     private StaticCache2D<GenerationChunkHolder> cache;
@@ -226,6 +270,14 @@ public abstract class WorldGenRegionMixin implements LevelReader {
         return null;
     }
 
+    @Unique
+    private static boolean chunking$isUniformAir(LevelChunkSection section) {
+        if ((Object) section.getStates() instanceof PalettedContainerAccess<?> acc) {
+            return acc.chunking$getSingleUniformValue() == Blocks.AIR.defaultBlockState();
+        }
+        return section.hasOnlyAir();
+    }
+
     /**
      * @author Chunking
      * @reason Direct flat-cache section lookup without getChunk status checks.
@@ -236,7 +288,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
         ChunkAccess chunk = this.chunking$fastGetChunkEmpty(bx >> 4, bz >> 4);
         LevelChunkSection section = chunking$resolveSection(chunk, by);
         if (section != null) {
-            return section.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : section.getBlockState(bx & 15, by & 15, bz & 15);
+            return chunking$isUniformAir(section) ? Blocks.AIR.defaultBlockState() : section.getBlockState(bx & 15, by & 15, bz & 15);
         }
         if (chunk.getClass() == ProtoChunk.class && chunk.isOutsideBuildHeight(by)) {
             return Blocks.VOID_AIR.defaultBlockState();
@@ -314,7 +366,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
             }
             return true;
         }
-        if (prev != null && prev != state) {
+        if (prev != null && prev != state && (chunking$isPoiState(prev) || chunking$isPoiState(state))) {
             this.level.updatePOIOnBlockStateChange(pos, prev, state);
         }
         if (hasBe) {

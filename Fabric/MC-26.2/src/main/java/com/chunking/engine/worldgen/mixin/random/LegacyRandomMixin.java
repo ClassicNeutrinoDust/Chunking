@@ -9,6 +9,8 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 // Eliminates AtomicLong.compareAndSet spin-loop bus locks in LegacyRandomSource by maintaining a
 // direct non-atomic 48-bit LCG seed.
 @Mixin(LegacyRandomSource.class)
@@ -19,6 +21,10 @@ public abstract class LegacyRandomMixin {
     private static final long CHUNKING$INCREMENT = 11L;
     @Unique
     private static final long CHUNKING$SEED_MASK = (1L << 48) - 1L;
+
+    @Shadow
+    @Final
+    private AtomicLong seed;
 
     @Shadow
     @Final
@@ -34,6 +40,9 @@ public abstract class LegacyRandomMixin {
     @Overwrite
     public void setSeed(long seed) {
         this.chunking$fastSeed = (seed ^ CHUNKING$MULTIPLIER) & CHUNKING$SEED_MASK;
+        if (this.seed != null) {
+            this.seed.lazySet(this.chunking$fastSeed);
+        }
         this.gaussianSource.reset();
     }
 

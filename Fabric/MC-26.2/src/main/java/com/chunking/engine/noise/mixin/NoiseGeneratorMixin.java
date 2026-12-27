@@ -61,6 +61,106 @@ public abstract class NoiseGeneratorMixin {
     private static final ThreadLocal<long[]> CHUNKING$COL_DONE_TL =
             ThreadLocal.withInitial(() -> new long[2]);
 
+    @org.spongepowered.asm.mixin.Unique
+    private static final ClassValue<Boolean> CHUNKING$WRAPPER_Y_PASSTHROUGH = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (type == null || com.chunking.engine.base.compat.ModCompat.isVanillaClass(type)) {
+                return Boolean.FALSE;
+            }
+            // Reject wrapper classes touched by foreign mixins.
+            try {
+                for (java.lang.reflect.Method m : type.getDeclaredMethods()) {
+                    org.spongepowered.asm.mixin.transformer.meta.MixinMerged merged =
+                            m.getAnnotation(org.spongepowered.asm.mixin.transformer.meta.MixinMerged.class);
+                    if (merged != null
+                            && !com.chunking.engine.base.compat.ModCompat.isInterfaceMixin(type, merged.mixin())
+                            && com.chunking.engine.base.compat.ModCompat.isMixinBehavioralMethod(m.getName(), "getNoiseBiome")
+                            && com.chunking.engine.base.compat.ModCompat.isForeignMixinClass(merged.mixin(), "com.chunking.")) {
+                        return Boolean.FALSE;
+                    }
+                }
+            } catch (Throwable ignored) {
+                return Boolean.FALSE;
+            }
+            // Conservatively allow skipping repeated Y calls only when DensityFunction fields are proven Y-invariant
+            // and getNoiseBiome never uses int y (slot 2) except as an argument forwarded verbatim to a delegate BiomeSource.
+            try {
+                int biomeSourceFields = 0;
+                for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+                    for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                        int mods = f.getModifiers();
+                        if (java.lang.reflect.Modifier.isStatic(mods)) {
+                            continue;
+                        }
+                        if (!java.lang.reflect.Modifier.isFinal(mods)) {
+                            return Boolean.FALSE;
+                        }
+                        Class<?> ft = f.getType();
+                        if (net.minecraft.world.level.biome.BiomeSource.class.isAssignableFrom(ft)) {
+                            biomeSourceFields++;
+                            if (biomeSourceFields > 1) {
+                                return Boolean.FALSE;
+                            }
+                            continue;
+                        }
+                        if (ft.isPrimitive() || ft == String.class
+                                || ft == net.minecraft.resources.Identifier.class) {
+                            continue;
+                        }
+                        return Boolean.FALSE;
+                    }
+                }
+                if (biomeSourceFields != 1) {
+                    return Boolean.FALSE;
+                }
+                String res = "/" + type.getName().replace('.', '/') + ".class";
+                byte[] bytes;
+                try (java.io.InputStream in = type.getResourceAsStream(res)) {
+                    if (in == null) {
+                        return Boolean.FALSE;
+                    }
+                    bytes = in.readAllBytes();
+                }
+                java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(bytes);
+                for (java.lang.classfile.MethodModel m : cm.methods()) {
+                    if ("getNoiseBiome".equals(m.methodName().stringValue())
+                            && "(IIILnet/minecraft/world/level/biome/Climate$Sampler;)Lnet/minecraft/core/Holder;"
+                                    .equals(m.methodType().stringValue())) {
+                        java.lang.classfile.CodeModel code = m.code().orElse(null);
+                        if (code == null) {
+                            return Boolean.FALSE;
+                        }
+                        java.util.List<java.lang.classfile.CodeElement> elems = code.elementList();
+                        for (int i = 0; i < elems.size(); i++) {
+                            if (elems.get(i) instanceof java.lang.classfile.instruction.LoadInstruction li
+                                    && li.typeKind() == java.lang.classfile.TypeKind.INT
+                                    && li.slot() == 2) {
+                                // Require exact contiguous sequence: iload 1, iload 2, iload 3, aload 4, invoke* getNoiseBiome
+                                boolean exactForward = i >= 1 && i + 3 < elems.size()
+                                        && elems.get(i - 1) instanceof java.lang.classfile.instruction.LoadInstruction l1
+                                        && l1.typeKind() == java.lang.classfile.TypeKind.INT && l1.slot() == 1
+                                        && elems.get(i + 1) instanceof java.lang.classfile.instruction.LoadInstruction l3
+                                        && l3.typeKind() == java.lang.classfile.TypeKind.INT && l3.slot() == 3
+                                        && elems.get(i + 2) instanceof java.lang.classfile.instruction.LoadInstruction l4
+                                        && l4.typeKind() == java.lang.classfile.TypeKind.REFERENCE && l4.slot() == 4
+                                        && elems.get(i + 3) instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                        && "getNoiseBiome".equals(inv.name().stringValue());
+                                if (!exactForward) {
+                                    return Boolean.FALSE;
+                                }
+                            }
+                        }
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            } catch (Throwable ignored) {
+                return Boolean.FALSE;
+            }
+        }
+    };
+
     @Shadow
     @Final
     private Holder<NoiseGeneratorSettings> settings;
@@ -219,18 +319,62 @@ public abstract class NoiseGeneratorMixin {
                 }
             }
         } else {
-            for (int lx = 0; lx < 4; lx++) {
-                int qx = baseQx + lx;
-                for (int lz = 0; lz < 4; lz++) {
-                    int qz = baseQz + lz;
-                    int colOff = (lz << 2) | lx;
-                    for (int s = 0; s < secCount; s++) {
-                        int secBaseQy = minQy + (s << 2);
-                        int secBase = s << 6;
-                        for (int ly = 0; ly < 4; ly++) {
-                            buf[secBase + (ly << 4) + colOff] = localSource.getNoiseBiome(qx, secBaseQy + ly, qz, sampler);
+            net.minecraft.world.level.biome.MultiNoiseBiomeSource delegateMn =
+                    com.chunking.engine.base.compat.ModCompat.unwrapDelegateMultiNoiseSource(localSource);
+            Object[] delegateGrid = null;
+            if (delegateMn != null && delegateMn instanceof MultiNoiseBiomeSourceAccess mnAcc
+                    && (Object) sampler instanceof ClimateSamplerAccess sAcc) {
+                Climate.ParameterList<Holder<Biome>> dParams = mnAcc.chunking$parameters();
+                if (com.chunking.engine.base.compat.ModCompat.isVanillaMultiNoiseParams(dParams)
+                        && (Object) dParams instanceof ClimateParameterListAccess<?> plAcc) {
+                    ClimateRTreeAccess<Holder<Biome>> rtree =
+                            ((ClimateParameterListAccess<Holder<Biome>>) plAcc).chunking$index();
+                    if (rtree != null) {
+                        delegateGrid = sAcc.chunking$fillBiomesToGrid(chunkAccess, rtree);
+                    }
+                } else if (com.chunking.engine.base.compat.ModCompat.isTerraBlenderInitializedParams(dParams)) {
+                    delegateGrid = sAcc.chunking$fillTerraBlenderBiomesToGrid(chunkAccess, dParams);
+                }
+            }
+            if (delegateGrid != null) {
+                com.chunking.engine.worldgen.biome.ActiveBiomeGrid.activate(
+                        delegateMn, sampler, baseQx, minQy, baseQz, secCount << 2, delegateGrid);
+            }
+            try {
+                boolean skipSameDelegateY = delegateGrid != null && CHUNKING$WRAPPER_Y_PASSTHROUGH.get(localSource.getClass());
+                for (int lx = 0; lx < 4; lx++) {
+                    int qx = baseQx + lx;
+                    for (int lz = 0; lz < 4; lz++) {
+                        int qz = baseQz + lz;
+                        int colOff = (lz << 2) | lx;
+                        Object prevDel = null;
+                        Holder<Biome> prevBiome = null;
+                        boolean hasPrev = false;
+                        for (int s = 0; s < secCount; s++) {
+                            int secBaseQy = minQy + (s << 2);
+                            int secBase = s << 6;
+                            for (int ly = 0; ly < 4; ly++) {
+                                if (skipSameDelegateY) {
+                                    int yi = (s << 2) + ly;
+                                    Object curDel = delegateGrid[(yi << 4) | colOff];
+                                    if (hasPrev && curDel == prevDel) {
+                                        buf[secBase + (ly << 4) + colOff] = prevBiome;
+                                        continue;
+                                    }
+                                    prevDel = curDel;
+                                    prevBiome = localSource.getNoiseBiome(qx, secBaseQy + ly, qz, sampler);
+                                    hasPrev = true;
+                                    buf[secBase + (ly << 4) + colOff] = prevBiome;
+                                } else {
+                                    buf[secBase + (ly << 4) + colOff] = localSource.getNoiseBiome(qx, secBaseQy + ly, qz, sampler);
+                                }
+                            }
                         }
                     }
+                }
+            } finally {
+                if (delegateGrid != null) {
+                    com.chunking.engine.worldgen.biome.ActiveBiomeGrid.clear();
                 }
             }
         }
@@ -955,7 +1099,7 @@ public abstract class NoiseGeneratorMixin {
                                     : defaultBlock;
                             cellIdx++;
                             if (!voidTerrain) {
-                                section.setBlockState(localX, localY, localZ, state, false);
+                                ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(localX, localY, localZ, state);
                                 if (!canTrackColBits || (colOceanDone & bit) == 0L) {
                                     oceanFloor.update(localX, by, localZ, state);
                                     if (defaultBlocksMotion) colOceanDone |= bit;
@@ -1001,7 +1145,7 @@ public abstract class NoiseGeneratorMixin {
                     }
                     state = this.debugPreliminarySurfaceLevel(noiseChunk, bx, by, bz, state);
                     if (state != AIR && !voidTerrain) {
-                        section.setBlockState(localX, localY, localZ, state, false);
+                        ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(localX, localY, localZ, state);
                         if (!canTrackColBits || (colOceanDone & bit) == 0L) {
                             oceanFloor.update(localX, by, localZ, state);
                             if (state == defaultBlock && defaultBlocksMotion) colOceanDone |= bit;
@@ -1020,5 +1164,89 @@ public abstract class NoiseGeneratorMixin {
         }
         outColDone[0] = colOceanDone;
         outColDone[1] = colWorldDone;
+    }
+
+    @Inject(method = "applyCarvers", at = @At("HEAD"), cancellable = true)
+    private void chunking$fastApplyCarvers(
+            net.minecraft.server.level.WorldGenRegion region,
+            long seed,
+            RandomState randomState,
+            net.minecraft.world.level.biome.BiomeManager biomeManager,
+            StructureManager structureManager,
+            ChunkAccess chunk,
+            CallbackInfo ci
+    ) {
+        if (!ModConfig.SIMD_NOISE || SharedConstants.DEBUG_DISABLE_CARVERS) {
+            return;
+        }
+        ChunkGenerator self = (ChunkGenerator) (Object) this;
+        var biomeSource = com.chunking.engine.base.compat.ModCompat.threadLocalBiomeSource(self.getBiomeSource());
+        var sampler = randomState.sampler();
+        net.minecraft.world.level.biome.BiomeManager carverBiomeManager =
+                biomeManager.withDifferentSource((qx, qy, qz) -> biomeSource.getNoiseBiome(qx, qy, qz, sampler));
+        java.util.function.Function<BlockPos, Holder<Biome>> biomeGetter = carverBiomeManager::getBiome;
+
+        net.minecraft.world.level.levelgen.WorldgenRandom random =
+                new net.minecraft.world.level.levelgen.WorldgenRandom(
+                        new net.minecraft.world.level.levelgen.LegacyRandomSource(
+                                net.minecraft.world.level.levelgen.RandomSupport.generateUniqueSeed()));
+        ChunkPos chunkPos = chunk.getPos();
+        NoiseChunk noiseChunk = chunk.getOrCreateNoiseChunk(
+                c -> this.createNoiseChunk(c, structureManager, Blender.of(region), randomState));
+        Aquifer aquifer = noiseChunk.aquifer();
+        net.minecraft.world.level.levelgen.carver.CarvingContext carvingContext =
+                new net.minecraft.world.level.levelgen.carver.CarvingContext(
+                        (NoiseBasedChunkGenerator) (Object) this,
+                        region.registryAccess(),
+                        chunk.getHeightAccessorForGeneration(),
+                        noiseChunk,
+                        randomState,
+                        this.settings.value().surfaceRule());
+        net.minecraft.world.level.chunk.CarvingMask carvingMask =
+                ((net.minecraft.world.level.chunk.ProtoChunk) chunk).getOrCreateCarvingMask();
+
+        int centerX = chunkPos.x();
+        int centerZ = chunkPos.z();
+        try {
+            for (int dx = -8; dx <= 8; dx++) {
+                int cx = centerX + dx;
+                for (int dz = -8; dz <= 8; dz++) {
+                    int cz = centerZ + dz;
+                    ChunkAccess neighbor = region.getChunk(cx, cz);
+                    ChunkPos neighborPos = neighbor.getPos();
+                    var genSettings = neighbor.carverBiome(() -> self.getBiomeGenerationSettings(
+                            biomeSource.getNoiseBiome(
+                                    net.minecraft.core.QuartPos.fromBlock(neighborPos.getMinBlockX()),
+                                    0,
+                                    net.minecraft.core.QuartPos.fromBlock(neighborPos.getMinBlockZ()),
+                                    sampler)));
+                    Iterable<Holder<net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver<?>>> carvers =
+                            genSettings.getCarvers();
+                    if (carvers instanceof net.minecraft.core.HolderSet<net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver<?>> set) {
+                        int n = set.size();
+                        for (int i = 0; i < n; i++) {
+                            var carver = set.get(i).value();
+                            random.setLargeFeatureSeed(seed + (long) i, cx, cz);
+                            if (carver.isStartChunk(random)) {
+                                carver.carve(carvingContext, chunk, biomeGetter, random, aquifer, neighborPos, carvingMask);
+                            }
+                        }
+                    } else {
+                        int i = 0;
+                        for (Holder<net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver<?>> holder : carvers) {
+                            var carver = holder.value();
+                            random.setLargeFeatureSeed(seed + (long) i, cx, cz);
+                            if (carver.isStartChunk(random)) {
+                                carver.carve(carvingContext, chunk, biomeGetter, random, aquifer, neighborPos, carvingMask);
+                            }
+                            i++;
+                        }
+                    }
+                }
+            }
+        } finally {
+            com.chunking.engine.worldgen.surface.FastSurface.clearTopMaterialCache();
+        }
+        ci.cancel();
     }
 }

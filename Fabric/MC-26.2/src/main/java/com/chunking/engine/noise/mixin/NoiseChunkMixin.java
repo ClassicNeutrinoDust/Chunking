@@ -26,7 +26,6 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -97,6 +96,10 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
     private net.minecraft.world.level.levelgen.DensityFunctions.BeardifierOrMarker beardifier;
 
     @Shadow
+    @Final
+    private it.unimi.dsi.fastutil.longs.Long2IntMap preliminarySurfaceLevelCache;
+
+    @Shadow
     protected abstract int computePreliminarySurfaceLevel(long packedCol);
 
     @Shadow
@@ -108,7 +111,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
     private java.util.concurrent.atomic.AtomicLongArray chunking$sharedPrelimCache;
 
     @Unique
-    private java.util.concurrent.atomic.AtomicReferenceArray<com.chunking.engine.noise.access.RandomStateAccess.BorderSliceEntry> chunking$sharedBorderSliceCache;
+    private com.chunking.engine.noise.access.RandomStateAccess.BorderSliceSlab chunking$sharedBorderSliceCache;
 
     @Unique
     private net.minecraft.world.level.levelgen.NoiseRouter chunking$initRouter;
@@ -399,7 +402,16 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
                 this.chunking$flatCaches = flats;
             }
             int ord = flats.size();
-            flats.add(flatCache);
+            if (!flats.contains(flatCache)) {
+                flats.add(flatCache);
+            } else {
+                for (int i = 0; i < ord; i++) {
+                    if (flats.get(i) == flatCache) {
+                        ord = i;
+                        break;
+                    }
+                }
+            }
             List<Object> c2ds = this.chunking$cache2Ds != null
                     ? this.chunking$cache2Ds : java.util.Collections.emptyList();
             return this.chunking$plan.resolve(
@@ -414,7 +426,9 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             NoiseChunk.NoiseInterpolator interp,
             DensityFunction fn
     ) {
-        if (this.chunking$plan != null) {
+        // Avoid caching column-probe (cellCountXZ == 1) NoiseChunks into the shared plan where
+        // FlatCache fill is skipped and could poison full-chunk slots with UNCACHEABLE.
+        if (this.chunking$plan != null && this.cellCountXZ > 1) {
             List<NoiseChunk.NoiseInterpolator> interps = this.interpolators;
             for (int i = 0, n = interps.size(); i < n; i++) {
                 if (interps.get(i) == interp) {
@@ -454,8 +468,10 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
     @Unique
     private boolean chunking$canShareBorderSlice(int bx, int bz, int interpOrdinal) {
         if (interpOrdinal < 0 || interpOrdinal >= 256
-                || ((bx & 15) != 0 && (bz & 15) != 0)
                 || (bx & 3) != 0 || (bz & 3) != 0) {
+            return false;
+        }
+        if (this.cellCountXZ > 1 && (bx & 15) != 0 && (bz & 15) != 0) {
             return false;
         }
         byte eligible = this.chunking$borderSliceEligible;
@@ -538,74 +554,15 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
     @Unique
     private boolean chunking$lookupBorderSlice(long cacheKey, int count, double[] out) {
         var cache = this.chunking$sharedBorderSliceCache;
-        long mixed = it.unimi.dsi.fastutil.HashCommon.mix(cacheKey);
-        int mask = cache.length() - 1;
-        int minYCell = this.cellNoiseMinY;
-        int ch = this.cellHeight;
-        int slot0 = ((int) mixed) & mask;
-        var hit = cache.getAcquire(slot0);
-        if (hit != null && hit.key() == cacheKey && hit.count() == count
-                && hit.minYCell() == minYCell && hit.cellHeight() == ch) {
-            System.arraycopy(hit.values(), 0, out, 0, count);
-            return true;
-        }
-        int slot1 = ((int) (mixed >>> 16)) & mask;
-        if (slot1 != slot0) {
-            hit = cache.getAcquire(slot1);
-            if (hit != null && hit.key() == cacheKey && hit.count() == count
-                    && hit.minYCell() == minYCell && hit.cellHeight() == ch) {
-                System.arraycopy(hit.values(), 0, out, 0, count);
-                return true;
-            }
-        }
-        return false;
+        return cache != null && cache.lookup(cacheKey, count, this.cellNoiseMinY, this.cellHeight, out);
     }
 
     @Unique
     private void chunking$storeBorderSlice(long cacheKey, int count, double[] out) {
         var cache = this.chunking$sharedBorderSliceCache;
-        long mixed = it.unimi.dsi.fastutil.HashCommon.mix(cacheKey);
-        int mask = cache.length() - 1;
-        int minYCell = this.cellNoiseMinY;
-        int ch = this.cellHeight;
-        int slot0 = ((int) mixed) & mask;
-        int slot1 = ((int) (mixed >>> 16)) & mask;
-        var prev0 = cache.getAcquire(slot0);
-        if (prev0 != null) {
-            if (prev0.key() == cacheKey && prev0.count() == count
-                    && prev0.minYCell() == minYCell && prev0.cellHeight() == ch) {
-                return;
-            }
-            if (slot1 != slot0) {
-                var prev1 = cache.getAcquire(slot1);
-                if (prev1 != null && prev1.key() == cacheKey && prev1.count() == count
-                        && prev1.minYCell() == minYCell && prev1.cellHeight() == ch) {
-                    return;
-                }
-                cache.setRelease(slot1, prev0);
-            }
+        if (cache != null) {
+            cache.store(cacheKey, count, this.cellNoiseMinY, this.cellHeight, out);
         }
-        double[] storedValues = null;
-        if (count <= CHUNKING$ZERO_SLICE.length && out[0] == 0.0D) {
-            boolean allZero = true;
-            for (int i = 1; i < count; i++) {
-                if (out[i] != 0.0D) {
-                    allZero = false;
-                    break;
-                }
-            }
-            if (allZero) {
-                storedValues = CHUNKING$ZERO_SLICE;
-            }
-        }
-        if (storedValues == null) {
-            storedValues = new double[count];
-            System.arraycopy(out, 0, storedValues, 0, count);
-        }
-        cache.setRelease(
-                slot0,
-                new com.chunking.engine.noise.access.RandomStateAccess.BorderSliceEntry(
-                        cacheKey, count, minYCell, ch, storedValues));
     }
 
     @Override
@@ -698,53 +655,64 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         return Math.min(fullLength, Math.max(1, needed));
     }
 
-    @Inject(method = "fillAllDirectly", at = @At("HEAD"), cancellable = true)
-    private void chunking$simdFillAllDirectly(double[] out, DensityFunction function, CallbackInfo ci) {
-        if (!ModConfig.SIMD_NOISE || out == null || out.length < 16) {
-            return;
-        }
-        int cw = this.cellWidth;
-        int ch = this.cellHeight;
-        int total = ch * cw * cw;
-        if (total < 16 || total > out.length) {
-            return;
-        }
-        NoiseJit.BoundKernel bound = chunking$resolveJitKernel(function);
-        if (bound == null) {
-            return;
-        }
+    /**
+     * @author Chunking
+     * @reason Eliminate per-call CallbackInfo allocation when dispatching compiled NoiseJit cell fills.
+     */
+    @Overwrite
+    public void fillAllDirectly(double[] out, DensityFunction function) {
+        if (ModConfig.SIMD_NOISE && out != null && out.length >= 16) {
+            int cw = this.cellWidth;
+            int ch = this.cellHeight;
+            int total = ch * cw * cw;
+            if (total >= 16 && total <= out.length) {
+                NoiseJit.BoundKernel bound = chunking$resolveJitKernel(function);
+                if (bound != null) {
+                    SliceCoordScratch sc = CHUNKING$SLICE_COORDS_TL.get();
+                    sc.ensure(total);
+                    int[] bxc = sc.bx;
+                    int[] byc = sc.by;
+                    int[] bzc = sc.bz;
 
-        SliceCoordScratch sc = CHUNKING$SLICE_COORDS_TL.get();
-        sc.ensure(total);
-        int[] bxc = sc.bx;
-        int[] byc = sc.by;
-        int[] bzc = sc.bz;
+                    int baseX = this.cellStartBlockX;
+                    int baseY = this.cellStartBlockY;
+                    int baseZ = this.cellStartBlockZ;
+                    int idx = 0;
+                    for (int y = ch - 1; y >= 0; y--) {
+                        int wy = baseY + y;
+                        for (int x = 0; x < cw; x++) {
+                            int wx = baseX + x;
+                            for (int z = 0; z < cw; z++) {
+                                bxc[idx] = wx;
+                                byc[idx] = wy;
+                                bzc[idx] = baseZ + z;
+                                idx++;
+                            }
+                        }
+                    }
 
-        int baseX = this.cellStartBlockX;
-        int baseY = this.cellStartBlockY;
-        int baseZ = this.cellStartBlockZ;
-        int idx = 0;
-        for (int y = ch - 1; y >= 0; y--) {
-            int wy = baseY + y;
-            for (int x = 0; x < cw; x++) {
-                int wx = baseX + x;
-                for (int z = 0; z < cw; z++) {
-                    bxc[idx] = wx;
-                    byc[idx] = wy;
-                    bzc[idx] = baseZ + z;
-                    idx++;
+                    bound.evalBatch(bxc, byc, bzc, out, total, (NoiseChunk) (Object) this, false);
+
+                    this.inCellY = 0;
+                    this.inCellX = cw - 1;
+                    this.inCellZ = cw - 1;
+                    this.arrayIndex = total;
+                    this.interpolationCounter += total;
+                    return;
                 }
             }
         }
-
-        bound.evalBatch(bxc, byc, bzc, out, total, (NoiseChunk) (Object) this, false);
-
-        this.inCellY = 0;
-        this.inCellX = cw - 1;
-        this.inCellZ = cw - 1;
-        this.arrayIndex = total;
-        this.interpolationCounter += total;
-        ci.cancel();
+        this.arrayIndex = 0;
+        for (int y = this.cellHeight - 1; y >= 0; y--) {
+            this.inCellY = y;
+            for (int x = 0; x < this.cellWidth; x++) {
+                this.inCellX = x;
+                for (int z = 0; z < this.cellWidth; z++) {
+                    this.inCellZ = z;
+                    out[this.arrayIndex++] = function.compute((NoiseChunk) (Object) this);
+                }
+            }
+        }
     }
 
     @Unique
@@ -840,7 +808,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         if (ModConfig.SIMD_NOISE && (this.blender == null || this.blender.isEmpty())
                 && (Object) randomState instanceof com.chunking.engine.noise.access.RandomStateAccess rsAcc) {
             this.chunking$sharedPrelimCache = rsAcc.chunking$prelimSurfaceCache();
-            this.chunking$sharedBorderSliceCache = rsAcc.chunking$borderSliceCache();
+            this.chunking$sharedBorderSliceCache = (this.cellCountXZ == 1) ? rsAcc.chunking$columnSliceSlab() : rsAcc.chunking$borderSliceSlab();
         }
         return original.call(randomState);
     }
@@ -871,7 +839,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         net.minecraft.world.level.levelgen.NoiseRouter wrapped;
         if (scope) {
             this.chunking$routerScopeEntered = true;
-            com.chunking.engine.noise.RouterCache.beginNewChunk();
+            com.chunking.engine.noise.RouterCache.beginNewChunk(router);
             try {
                 wrapped = original.call(router, visitor);
                 com.chunking.engine.noise.RouterCache.seedIdempotent(wrapped.finalDensity());
@@ -925,22 +893,6 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         }
     }
 
-    @Inject(
-            method = "<init>",
-            at = @At(
-                    value = "FIELD",
-                    target = "Lnet/minecraft/world/level/levelgen/NoiseChunk;wrapped:Ljava/util/Map;",
-                    opcode = org.objectweb.asm.Opcodes.PUTFIELD,
-                    shift = At.Shift.AFTER
-            ),
-            require = 0
-    )
-    private void chunking$useIdentityWrappedMap(CallbackInfo ci) {
-        if (ModConfig.SIMD_NOISE) {
-            this.wrapped = new IdentityHashMap<>(32);
-        }
-    }
-
     /**
      * @author Chunking
      * @reason Identity-bypass DensityFunction.wrap and avoid Map.computeIfAbsent / @WrapMethod lambda allocations.
@@ -948,8 +900,11 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
     @Overwrite
     protected DensityFunction wrap(DensityFunction df) {
         if (ModConfig.SIMD_NOISE
+                && !com.chunking.engine.base.compat.ModCompat.isNoiseChunkModified()
+                && !com.chunking.engine.base.compat.ModCompat.isCustomNoiseChunkTarget(this)
                 && (this.blender == null || this.blender.isEmpty())
-                && com.chunking.engine.base.compat.ModCompat.isVanillaClass(df.getClass())
+                && (com.chunking.engine.base.compat.ModCompat.isVanillaClass(df.getClass())
+                        || com.chunking.engine.base.compat.ModCompat.isChunkIndependentModDensityFunctionClass(df.getClass()))
                 && !(df instanceof net.minecraft.world.level.levelgen.DensityFunctions.MarkerOrMarked)
                 && !(df instanceof net.minecraft.world.level.levelgen.DensityFunctions.HolderHolder)
                 && !(df instanceof net.minecraft.world.level.levelgen.DensityFunctions.BeardifierOrMarker)) {
@@ -960,7 +915,9 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             return existing;
         }
         DensityFunction created = this.wrapNew(df);
-        this.wrapped.put(df, created);
+        if (created != df) {
+            this.wrapped.put(df, created);
+        }
         return created;
     }
 
@@ -979,52 +936,68 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             DensityFunction df,
             org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<DensityFunction> cir
     ) {
-        if (this.chunking$plan != null
-                && cir.getReturnValue() instanceof com.chunking.engine.noise.access.Cache2DAccess c2d) {
-            List<Object> list = this.chunking$cache2Ds;
-            if (list == null) {
-                list = new java.util.ArrayList<>(8);
-                this.chunking$cache2Ds = list;
+        if (this.chunking$plan != null) {
+            DensityFunction ret = cir.getReturnValue();
+            if (ret instanceof com.chunking.engine.noise.access.Cache2DAccess c2d) {
+                List<Object> list = this.chunking$cache2Ds;
+                if (list == null) {
+                    list = new java.util.ArrayList<>(8);
+                    this.chunking$cache2Ds = list;
+                }
+                list.add(c2d);
+            } else if (ret instanceof com.chunking.engine.noise.access.FlatCacheAccess fc) {
+                List<Object> list = this.chunking$flatCaches;
+                if (list == null) {
+                    list = new java.util.ArrayList<>(20);
+                    this.chunking$flatCaches = list;
+                }
+                if (!list.contains(fc)) {
+                    list.add(fc);
+                }
             }
-            list.add(c2d);
         }
     }
 
-    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "preliminarySurfaceLevel")
-    private int chunking$fastSharedPrelimSurfaceLevel(
-            int bx,
-            int bz,
-            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Integer> original
-    ) {
-        java.util.concurrent.atomic.AtomicLongArray cache = this.chunking$sharedPrelimCache;
-        if (cache == null) {
-            return original.call(bx, bz);
-        }
+    /**
+     * @author Chunking
+     * @reason Eliminate @WrapMethod and vanilla Long2IntFunction lambda allocations on preliminarySurfaceLevel.
+     */
+    @Overwrite
+    public int preliminarySurfaceLevel(int bx, int bz) {
         int qx = net.minecraft.core.QuartPos.fromBlock(bx);
         int qz = net.minecraft.core.QuartPos.fromBlock(bz);
-        if (qx < -16_000_000 || qx > 16_000_000 || qz < -16_000_000 || qz > 16_000_000) {
-            return original.call(bx, bz);
-        }
-        int slot = (qx * 73856093 ^ qz * 19349663) & 16383;
-        long p = cache.getOpaque(slot);
-        if ((p & 1L) != 0L) {
-            int cQx = (int) (p >> 39);
-            int cQz = (int) ((p << 25) >> 39);
-            if (cQx == qx && cQz == qz) {
-                return (int) ((p << 50) >> 51);
+        java.util.concurrent.atomic.AtomicLongArray cache = this.chunking$sharedPrelimCache;
+        if (cache != null && qx >= -16_000_000 && qx <= 16_000_000 && qz >= -16_000_000 && qz <= 16_000_000) {
+            int slot = (qx * 73856093 ^ qz * 19349663) & 16383;
+            long p = cache.getOpaque(slot);
+            if ((p & 1L) != 0L) {
+                int cQx = (int) (p >> 39);
+                int cQz = (int) ((p << 25) >> 39);
+                if (cQx == qx && cQz == qz) {
+                    return (int) ((p << 50) >> 51);
+                }
             }
+            int level = this.computePreliminarySurfaceLevel(
+                    net.minecraft.server.level.ColumnPos.asLong(
+                            net.minecraft.core.QuartPos.toBlock(qx),
+                            net.minecraft.core.QuartPos.toBlock(qz)));
+            if (level >= -4096 && level <= 4095) {
+                long packed = ((long) qx << 39)
+                        | (((long) qz & 0x1FFFFFFL) << 14)
+                        | (((long) level & 0x1FFFL) << 1)
+                        | 1L;
+                cache.setOpaque(slot, packed);
+            }
+            return level;
         }
-        int level = this.computePreliminarySurfaceLevel(
-                net.minecraft.server.level.ColumnPos.asLong(
-                        net.minecraft.core.QuartPos.toBlock(qx),
-                        net.minecraft.core.QuartPos.toBlock(qz)));
-        if (level >= -4096 && level <= 4095) {
-            long packed = ((long) qx << 39)
-                    | (((long) qz & 0x1FFFFFFL) << 14)
-                    | (((long) level & 0x1FFFL) << 1)
-                    | 1L;
-            cache.setOpaque(slot, packed);
+        long col = net.minecraft.server.level.ColumnPos.asLong(
+                net.minecraft.core.QuartPos.toBlock(qx),
+                net.minecraft.core.QuartPos.toBlock(qz));
+        if (this.preliminarySurfaceLevelCache.containsKey(col)) {
+            return this.preliminarySurfaceLevelCache.get(col);
         }
+        int level = this.computePreliminarySurfaceLevel(col);
+        this.preliminarySurfaceLevelCache.put(col, level);
         return level;
     }
 
@@ -1229,7 +1202,9 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         if (est == null || est.hasUnverifiedModBounds()) {
             return false;
         }
-        int span = Math.max(2, Math.min(8, 16 / Math.max(1, this.cellHeight)));
+        int span = (this.cellHeight == 8 && this.cellCountY == 48)
+                ? 4
+                : Math.max(2, Math.min(8, 16 / Math.max(1, this.cellHeight)));
         int cellYLo = Math.max(0, cellY - span + 1);
         int rangeStartY = (cellYLo + this.cellNoiseMinY) * this.cellHeight;
         int rangeEndY = (cellY + this.cellNoiseMinY + 1) * this.cellHeight - 1;
@@ -1303,7 +1278,9 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             fullCell = fc;
             this.chunking$fullNoiseCell = fc;
         }
-        if ((this.cellHeight <= 4 || this.cellCountY >= 64) && chunking$tryCoarseSkip(cellY, cellZ, fullCell)) {
+        if ((this.cellHeight <= 4 || this.cellCountY >= 64
+                || (this.cellHeight == 8 && this.cellCountY == 48))
+                && chunking$tryCoarseSkip(cellY, cellZ, fullCell)) {
             return;
         }
         NoiseInterpolatorAccess[] nonOreArr = this.chunking$nonOreSelectArr;
@@ -1488,9 +1465,10 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
                     oreInactive = true;
                 }
             }
-        } else if (!oreInactive && vtCell == null && !SharedConstants.DEBUG_ORE_VEINS && !SharedConstants.DEBUG_AQUIFERS
-                && com.chunking.engine.noise.FastOreVeins.IS_VANILLA_VEINS) {
-            NoiseInterpolatorAccess vtInterp = this.chunking$veinToggleInterp;
+        } else if (!oreInactive && vtCell == null && !SharedConstants.DEBUG_ORE_VEINS && !SharedConstants.DEBUG_AQUIFERS) {
+            NoiseInterpolatorAccess vtInterp = com.chunking.engine.noise.FastOreVeins.IS_VANILLA_VEINS
+                    ? this.chunking$veinToggleInterp
+                    : null;
             NoiseChunk selfNc = (NoiseChunk) (Object) this;
             if (vtInterp != null) {
                 int cw = this.cellWidth;
@@ -1663,6 +1641,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             this.inCellX = inX;
             this.inCellY = inY;
             this.inCellZ = inZ;
+            this.interpolationCounter++;
             coordsSet = true;
             vt = this.chunking$vtFn.compute((DensityFunction.FunctionContext) this);
         }
@@ -1695,6 +1674,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
                 this.inCellX = inX;
                 this.inCellY = inY;
                 this.inCellZ = inZ;
+                this.interpolationCounter++;
                 coordsSet = true;
             }
             vr = this.chunking$vrFn.compute((DensityFunction.FunctionContext) this);
@@ -1713,6 +1693,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
                 this.inCellX = inX;
                 this.inCellY = inY;
                 this.inCellZ = inZ;
+                this.interpolationCounter++;
             }
             DensityFunction vgFn = (this.chunking$veinGapCell != null)
                     ? this.chunking$veinGapCell.chunking$cellNoiseFiller()
@@ -1797,7 +1778,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         boolean customTarget = com.chunking.engine.base.compat.ModCompat.isCustomNoiseChunkTarget(this);
         if (!customTarget && ModConfig.SIMD_NOISE && (this.blender == null || this.blender.isEmpty())) {
             com.chunking.engine.noise.JitSupport.markUnusedInterpolators(
-                    this.cellCountXZ > 1 ? this.chunking$initRouter : null, interps, this.aquifer,
+                    this.chunking$initRouter, this.cellCountXZ <= 1, interps, this.aquifer,
                     this.preliminarySurfaceLevel, this.fullNoiseDensity,
                     this.chunking$vtFn, this.chunking$vrFn, this.chunking$vgFn);
         }
@@ -1836,30 +1817,16 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         for (int i = 0, n = interps.size(); i < n; i++) {
             ((NoiseInterpolatorAccess) interps.get(i)).chunking$recycleSlices();
         }
-    }
-
-    @Inject(method = "updateForY", at = @At("HEAD"), cancellable = true)
-    private void chunking$fastUpdateForY(int blockY, double ty, CallbackInfo ci) {
-        if (ModConfig.SIMD_NOISE) {
-            this.inCellY = blockY - this.cellStartBlockY;
-            ci.cancel();
+        List<Object> c2ds = this.chunking$cache2Ds;
+        if (c2ds != null) {
+            for (int i = 0, n = c2ds.size(); i < n; i++) {
+                ((com.chunking.engine.noise.access.Cache2DAccess) c2ds.get(i)).chunking$recycleCache2D();
+            }
         }
-    }
-
-    @Inject(method = "updateForX", at = @At("HEAD"), cancellable = true)
-    private void chunking$fastUpdateForX(int blockX, double tx, CallbackInfo ci) {
-        if (ModConfig.SIMD_NOISE) {
-            this.inCellX = blockX - this.cellStartBlockX;
-            ci.cancel();
-        }
-    }
-
-    @Inject(method = "updateForZ", at = @At("HEAD"), cancellable = true)
-    private void chunking$fastUpdateForZ(int blockZ, double tz, CallbackInfo ci) {
-        if (ModConfig.SIMD_NOISE) {
-            this.inCellZ = blockZ - this.cellStartBlockZ;
-            this.interpolationCounter++;
-            ci.cancel();
+        CellSkipper est = this.chunking$cellEstimator;
+        if (est != null) {
+            est.clearBindings();
+            this.chunking$cellEstimator = null;
         }
     }
 }

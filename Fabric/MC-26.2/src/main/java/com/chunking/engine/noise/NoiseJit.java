@@ -15,6 +15,7 @@ import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeBuilder;
@@ -25,6 +26,7 @@ import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LoadInstruction;
@@ -63,6 +65,8 @@ import com.chunking.engine.noise.access.NoiseInterpolatorAccess;
 // CubicSpline evaluation and graceful fallback for unknown mod nodes
 public final class NoiseJit {
     private static final int INLINE_SPLINE_NODE_LIMIT = 18;
+    private static final int SAFE_METHOD_BYTES = 7850;
+    private static final int HARD_METHOD_LIMIT = 7900;
     private static final int MAX_COL_SLICE_SLOTS = 32;
     private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final AtomicInteger CLASS_SEQ = new AtomicInteger(1);
@@ -70,6 +74,12 @@ public final class NoiseJit {
     public static final int PLAN_FLAT_CACHE = 0;
     public static final int PLAN_INTERP_SLICE = 1;
     public static final int PLAN_CELL_FILLER = 2;
+
+    public enum CompileMode {
+        COLUMN_ONLY,
+        GENERAL_ONLY,
+        BOTH
+    }
 
     private static final Cache<TemplateKey, CompiledTemplate> TEMPLATE_CACHE = CacheBuilder.newBuilder()
             .maximumSize(256)
@@ -79,7 +89,7 @@ public final class NoiseJit {
             .maximumSize(256)
             .build();
 
-    private static final CompiledTemplate FAILED_TEMPLATE = new CompiledTemplate(null);
+    private static final CompiledTemplate FAILED_TEMPLATE = new CompiledTemplate(null, false);
     private static final java.util.Set<String> LOGGED_JIT_FAILURES = ConcurrentHashMap.newKeySet();
 
     private static final ConcurrentMap<Object, NoiseChunkPlan> ROUTER_PLANS =
@@ -89,6 +99,7 @@ public final class NoiseJit {
         TEMPLATE_CACHE.invalidateAll();
         STATELESS_CACHE.invalidateAll();
         ROUTER_PLANS.clear();
+        JitSupport.clearSessionCaches();
     }
 
     public static NoiseChunkPlan getOrCreatePlan(NoiseRouter initRouter) {
@@ -295,13 +306,13 @@ public final class NoiseJit {
                     return null;
                 }
                 if (r == UNCACHEABLE) {
-                    return compileAndBind(fn);
+                    return compileAndBind(fn, compileModeForKind(kind));
                 }
                 if (r.fillerClass != fn.getClass()
                         || flatCaches.size() < r.minFlats
                         || cache2Ds.size() < r.minCache2Ds
                         || interpolators.size() < r.minInterps) {
-                    return compileAndBind(fn);
+                    return compileAndBind(fn, compileModeForKind(kind));
                 }
                 if (r.staticKernel != null) {
                     return r.staticKernel;
@@ -325,7 +336,7 @@ public final class NoiseJit {
                 return new BoundKernel(r.kernel, bindings, r.usesInterpolator);
             }
 
-            BoundKernel bound = compileAndBind(fn);
+            BoundKernel bound = compileAndBind(fn, compileModeForKind(kind));
             if (bound == null) {
                 putSlotIfAbsent(slotIdx, kind, ord, beardEmpty, DISABLED);
                 return null;
@@ -398,7 +409,7 @@ public final class NoiseJit {
             if (ok && sawUnknownModDf) {
                 Object[] prev = getPending(slotIdx, kind, ord, beardEmpty);
                 if (prev == null) {
-                    putPendingIfAbsent(slotIdx, kind, ord, beardEmpty, rawBindings);
+                    putPendingIfAbsent(slotIdx, kind, ord, beardEmpty, templateBindings);
                     return bound;
                 }
                 if (prev.length != rawBindings.length) {
@@ -489,6 +500,9 @@ public final class NoiseJit {
                 return false;
             }
             String sn = b.getClass().getSimpleName();
+            if (!ModCompat.isVanillaDensityFunctionsInner(b.getClass())) {
+                return false;
+            }
             return "BlendAlpha".equals(sn) || "BlendOffset".equals(sn) || "BeardifierMarker".equals(sn);
         }
 
@@ -548,6 +562,105 @@ public final class NoiseJit {
     private static final ClassDesc CD_METHOD_HANDLES = MethodHandles.class.describeConstable().orElseThrow();
     private static final ClassDesc CD_KERNEL = JitSupport.Kernel.class.describeConstable().orElseThrow();
     private static final ClassDesc CD_SUPPORT = JitSupport.class.describeConstable().orElseThrow();
+    private static final ClassDesc CD_NOISE_JIT = NoiseJit.class.describeConstable().orElseThrow();
+    private static final ClassDesc CD_DOUBLE_ARR_ARR = double[][].class.describeConstable().orElseThrow();
+    private static final class BranchColsStack {
+        double[][][] levels = new double[4][][];
+        int depth = 0;
+
+        double[][] push(int clearCount) {
+            int d = this.depth++;
+            if (d >= this.levels.length) {
+                this.levels = java.util.Arrays.copyOf(this.levels, this.levels.length * 2);
+            }
+            double[][] arr = this.levels[d];
+            if (arr == null) {
+                arr = new double[MAX_COL_SLICE_SLOTS][];
+                this.levels[d] = arr;
+            }
+            int limit = Math.min(Math.max(clearCount, 0), arr.length);
+            for (int i = 0; i < limit; i++) {
+                arr[i] = null;
+            }
+            return arr;
+        }
+
+        void pop() {
+            if (this.depth > 0) {
+                this.depth--;
+            }
+        }
+
+        int currentDepth() {
+            return this.depth;
+        }
+
+        void restoreDepth(int d) {
+            if (d >= 0 && d < this.depth) {
+                this.depth = d;
+            }
+        }
+    }
+
+    private static final ThreadLocal<BranchColsStack> BRANCH_COLS_TL =
+            ThreadLocal.withInitial(BranchColsStack::new);
+    private static final int[] ZERO_COORDS_256 = new int[256];
+
+    public static double[][] borrowBranchCols() {
+        return BRANCH_COLS_TL.get().push(MAX_COL_SLICE_SLOTS);
+    }
+
+    public static void releaseBranchCols() {
+        BRANCH_COLS_TL.get().pop();
+    }
+
+    public static double weirdScale(double value, int mapperKind) {
+        if (mapperKind == 2) {
+            if (value < -0.75D) return 0.5D;
+            if (value < -0.5D) return 0.75D;
+            if (value < 0.5D) return 1.0D;
+            return value < 0.75D ? 2.0D : 3.0D;
+        }
+        if (value < -0.5D) return 0.75D;
+        if (value < 0.0D) return 1.0D;
+        return value < 0.5D ? 1.5D : 2.0D;
+    }
+
+    public static void sampleShiftABatchInt(
+            NormalNoise noise, int[] bx, int[] by, int[] bz, double[] out, int count
+    ) {
+        JitSupport.sampleNormalNoiseBatchInt(noise, bx, by, bz, 0.25D, 0.0D, out, count);
+        for (int i = 0; i < count; i++) {
+            out[i] *= 4.0D;
+        }
+    }
+
+    public static void sampleShiftBBatchInt(
+            NormalNoise noise, int[] bx, int[] by, int[] bz, double[] out, int count
+    ) {
+        int[] z = count <= ZERO_COORDS_256.length ? ZERO_COORDS_256 : new int[count];
+        JitSupport.sampleNormalNoiseBatchInt(noise, bz, bx, z, 0.25D, 0.25D, out, count);
+        for (int i = 0; i < count; i++) {
+            out[i] *= 4.0D;
+        }
+    }
+
+    public static void sampleShiftedNoise2DBatch(
+            NormalNoise noise,
+            int[] bx, int[] bz,
+            double[] sxArr, double sxConst,
+            double[] szArr, double szConst,
+            double xzScale, boolean scaleAfterShift,
+            double[] out, int count
+    ) {
+        for (int i = 0; i < count; i++) {
+            double sx = sxArr != null ? sxArr[i] : sxConst;
+            double sz = szArr != null ? szArr[i] : szConst;
+            double x = scaleAfterShift ? ((double) bx[i] + sx) * xzScale : (double) bx[i] * xzScale + sx;
+            double z = scaleAfterShift ? ((double) bz[i] + sz) * xzScale : (double) bz[i] * xzScale + sz;
+            out[i] = JitSupport.sampleNormalNoise(noise, x, 0.0D, z);
+        }
+    }
     private static final ClassDesc CD_NOISE_CHUNK = NoiseChunk.class.describeConstable().orElseThrow();
     private static final ClassDesc CD_NORMAL_NOISE = NormalNoise.class.describeConstable().orElseThrow();
     private static final ClassDesc CD_BLENDED_NOISE = BlendedNoise.class.describeConstable().orElseThrow();
@@ -561,6 +674,23 @@ public final class NoiseJit {
             ConstantDescs.CD_void,
             CD_INT_ARR, CD_INT_ARR, CD_INT_ARR, CD_DOUBLE_ARR,
             ConstantDescs.CD_int, CD_OBJECT_ARR, CD_NOISE_CHUNK, ConstantDescs.CD_boolean);
+
+    private static final MethodTypeDesc MTD_EVAL_SPECIALIZED = MethodTypeDesc.of(
+            ConstantDescs.CD_void,
+            CD_INT_ARR, CD_INT_ARR, CD_INT_ARR, CD_DOUBLE_ARR,
+            ConstantDescs.CD_int, CD_OBJECT_ARR, CD_NOISE_CHUNK);
+    private static final MethodTypeDesc MTD_EVAL_COL_PRE = MethodTypeDesc.of(
+            ConstantDescs.CD_void,
+            ConstantDescs.CD_int, ConstantDescs.CD_int,
+            CD_OBJECT_ARR, CD_NOISE_CHUNK, CD_DOUBLE_ARR);
+    private static final MethodTypeDesc MTD_BRANCH = MethodTypeDesc.of(
+            ConstantDescs.CD_double,
+            ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int,
+            CD_OBJECT_ARR, CD_NOISE_CHUNK, CD_DOUBLE_ARR, CD_DOUBLE_ARR_ARR);
+    private static final int BRANCH_OUTLINE_THRESHOLD = 16;
+    private static final int COL_SINGLE = 0;
+    private static final int COL_SPLIT = 1;
+    private static final int COL_NONE = 2;
 
     private static final ClassValue<Map<String, MethodHandle>> PROPERTY_GETTERS = new ClassValue<>() {
         @Override
@@ -751,32 +881,145 @@ public final class NoiseJit {
     // Bound per-chunk or standalone executable kernel with its canonical chunk-local bindings array.
     public record BoundKernel(JitSupport.Kernel kernel, Object[] bindings, boolean usesInterpolator) {
         public void evalBatch(int[] bx, int[] by, int[] bz, double[] out, int count, NoiseChunk nc, boolean constantYColumn) {
-            JitSupport.enterJitScratchFrame();
+            JitSupport.ScratchBanks sb = JitSupport.enterJitScratchFrame();
+            BranchColsStack bcs = BRANCH_COLS_TL.get();
+            int savedBranchDepth = bcs.currentDepth();
             try {
                 this.kernel.evalBatch(bx, by, bz, out, count, this.bindings, nc, constantYColumn);
             } finally {
-                JitSupport.exitJitScratchFrame();
+                bcs.restoreDepth(savedBranchDepth);
+                JitSupport.exitJitScratchFrame(sb);
             }
         }
     }
 
+    private static CompileMode compileModeForKind(int kind) {
+        return kind == PLAN_INTERP_SLICE ? CompileMode.COLUMN_ONLY : CompileMode.GENERAL_ONLY;
+    }
+
     // Analyzes, compiles (once globally per canonical template), and binds a DensityFunction DAG.
     public static BoundKernel compileAndBind(DensityFunction root) {
+        return compileAndBind(root, CompileMode.BOTH);
+    }
+
+    public static BoundKernel compileAndBind(DensityFunction root, CompileMode mode) {
         IdentityKey sKey = new IdentityKey(root);
-        BoundKernel statelessHit = STATELESS_CACHE.getIfPresent(sKey);
-        if (statelessHit != null) {
-            return statelessHit;
+        if (mode == CompileMode.BOTH) {
+            BoundKernel statelessHit = STATELESS_CACHE.getIfPresent(sKey);
+            if (statelessHit != null) {
+                return statelessHit;
+            }
         }
-        GraphBuilder gb = new GraphBuilder();
+        GraphBuilder gb = new GraphBuilder(INLINE_SPLINE_NODE_LIMIT);
         IrNode rootIr = gb.visit(root, true);
-        Object[] bindings = gb.bindings.toArray();
-        boolean usesInterp = gb.interpSlotCount > 0;
-        TemplateKey key = new TemplateKey(gb.structuralKey(), gb.consts.toArray());
+        final String modePrefix = mode == CompileMode.BOTH ? "" : (mode.ordinal() + ":");
+        final TemplateKey key = new TemplateKey(modePrefix + gb.structuralKey(), gb.consts.toArray());
 
         CompiledTemplate template = TEMPLATE_CACHE.getIfPresent(key);
+        if (template == FAILED_TEMPLATE) {
+            return null;
+        }
         if (template == null) {
+            final GraphBuilder initialGb = gb;
+            final IrNode initialRoot = rootIr;
+            final int colModeInit = mode == CompileMode.GENERAL_ONLY ? COL_NONE : COL_SINGLE;
+            final boolean emitGen = mode != CompileMode.COLUMN_ONLY;
             try {
-                template = TEMPLATE_CACHE.get(key, () -> new CompiledTemplate(emitHiddenClass(gb, rootIr, key.consts)));
+                // Single-flight per TemplateKey prevents 16 worker threads from compiling the same template concurrently.
+                template = TEMPLATE_CACHE.get(key, () -> {
+                    GraphBuilder buildGb = initialGb;
+                    IrNode buildRoot = initialRoot;
+                    boolean compact = false;
+                    String className = NoiseJit.class.getPackageName() + ".ChunkingJitKernel$" + CLASS_SEQ.getAndIncrement();
+                    byte[] bytes = buildKernelBytes(className, buildGb, buildRoot, false, colModeInit, 0, 20, emitGen);
+                    int[] sizes = measureSpecializedCodeSizes(bytes);
+                    boolean compactSpline = false;
+                    if (Math.max(sizes[0], sizes[1]) > SAFE_METHOD_BYTES) {
+                        compact = true;
+                        bytes = buildKernelBytes(className, buildGb, buildRoot, true, colModeInit, 0, 20, emitGen);
+                        sizes = measureSpecializedCodeSizes(bytes);
+                        if (Math.max(sizes[0], sizes[1]) > SAFE_METHOD_BYTES && buildGb.usedInlineSpline) {
+                            GraphBuilder compactGb = new GraphBuilder(0);
+                            IrNode compactRoot = compactGb.visit(root, true);
+                            byte[] compactBytes = buildKernelBytes(className, compactGb, compactRoot, true, colModeInit, 0, 20, emitGen);
+                            int[] compactSizes = measureSpecializedCodeSizes(compactBytes);
+                            if (Math.max(compactSizes[0], compactSizes[1]) < Math.max(sizes[0], sizes[1])) {
+                                buildGb = compactGb;
+                                buildRoot = compactRoot;
+                                bytes = compactBytes;
+                                sizes = compactSizes;
+                                compactSpline = true;
+                            }
+                        }
+                    }
+                    boolean splitCol = false;
+                    if (colModeInit != COL_NONE && sizes[0] >= HARD_METHOD_LIMIT && (!emitGen || sizes[1] < HARD_METHOD_LIMIT)) {
+                        byte[] splitBytes = null;
+                        int[] splitSizes = null;
+                        int[] preOptions = {1, 2, 4, 6};
+                        int[] lazyCapOptions = {20, 14, 10, 8, 6, 5, 4, 3, 2, 0};
+                        // Try outlining heavy conditional branch arms BEFORE shrinking lazyCap toward 0.
+                        boolean[] outlineOptions = {false, true};
+                        outerSplit:
+                        for (int lazyCap : lazyCapOptions) {
+                            for (boolean outline : outlineOptions) {
+                                if (outline && lazyCap == 0) {
+                                    continue;
+                                }
+                                for (int pre : preOptions) {
+                                    byte[] candBytes = buildKernelBytes(className, buildGb, buildRoot, compact, COL_SPLIT, pre, lazyCap, emitGen, outline, false);
+                                    int[] candSizes = measureSpecializedCodeSizes(candBytes);
+                                    if (splitSizes == null || candSizes[0] < splitSizes[0]) {
+                                        splitBytes = candBytes;
+                                        splitSizes = candSizes;
+                                    }
+                                    if (splitSizes[0] < HARD_METHOD_LIMIT) {
+                                        break outerSplit;
+                                    }
+                                    if (candSizes[2] < SAFE_METHOD_BYTES || candSizes[3] >= HARD_METHOD_LIMIT) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (splitSizes[0] < HARD_METHOD_LIMIT) {
+                            bytes = splitBytes;
+                            sizes = splitSizes;
+                            splitCol = true;
+                        } else if (emitGen) {
+                            ChunkingMod.LOGGER.info(
+                                    "Chunking Density JIT COL_SPLIT fallback to COL_NONE for {} (splitColBody={}B, splitPreMax={}B, evalGeneral={}B)",
+                                    className, splitSizes[3], splitSizes[2], sizes[1]);
+                            bytes = buildKernelBytes(className, buildGb, buildRoot, compact, COL_NONE, 0, 0, true, false, false);
+                            sizes = measureSpecializedCodeSizes(bytes);
+                        }
+                    }
+                    if (emitGen && sizes[1] >= HARD_METHOD_LIMIT) {
+                        int effColMode = splitCol ? COL_SPLIT : (colModeInit != COL_NONE && sizes[0] < HARD_METHOD_LIMIT ? colModeInit : COL_NONE);
+                        byte[] genSplitBytes = buildKernelBytes(className, buildGb, buildRoot, compact, effColMode, splitCol ? 4 : 0, 20, true, splitCol, true);
+                        int[] genSplitSizes = measureSpecializedCodeSizes(genSplitBytes);
+                        if (genSplitSizes[1] < sizes[1]) {
+                            bytes = genSplitBytes;
+                            sizes = genSplitSizes;
+                        }
+                    }
+                    int maxBytes = Math.max(sizes[0], sizes[1]);
+                    if (maxBytes >= HARD_METHOD_LIMIT) {
+                        if (LOGGED_JIT_FAILURES.add(key.structure)) {
+                            ChunkingMod.LOGGER.warn(
+                                    "Chunking Density JIT skipped {} to stay under HugeMethodLimit (evalColumn={}B, evalColumnPre={}B, evalGeneral={}B, limit={}B)",
+                                    className, sizes[0], sizes[2], sizes[1], HARD_METHOD_LIMIT);
+                        }
+                        return FAILED_TEMPLATE;
+                    }
+                    JitSupport.Kernel k = defineHiddenKernel(bytes, buildGb.consts.toArray());
+                    if (maxBytes > 4000 || compact || splitCol) {
+                        ChunkingMod.LOGGER.info(
+                                "Chunking Density JIT compiled {} (mode={}, evalColumn={}B, evalColumnPre={}B, evalGeneral={}B, splitCol={}, compact={}, inlineSplineLimit={})",
+                                className, mode, sizes[0], sizes[2], sizes[1], splitCol, compact, buildGb.inlineSplineLimit);
+                    }
+                    return new CompiledTemplate(k, compactSpline);
+                });
             } catch (Throwable t) {
                 TEMPLATE_CACHE.put(key, FAILED_TEMPLATE);
                 if (LOGGED_JIT_FAILURES.add(key.structure)) {
@@ -788,19 +1031,137 @@ public final class NoiseJit {
         if (template == FAILED_TEMPLATE || template.kernel == null) {
             return null;
         }
+        if (template.compactSpline && gb.inlineSplineLimit != 0) {
+            gb = new GraphBuilder(0);
+            gb.visit(root, true);
+        }
+        Object[] bindings = gb.bindings.toArray();
+        boolean usesInterp = gb.interpSlotCount > 0;
         BoundKernel bound = new BoundKernel(template.kernel, bindings, usesInterp);
-        if (!gb.hasChunkLocal) {
+        if (!gb.hasChunkLocal && mode == CompileMode.BOTH) {
             STATELESS_CACHE.put(sKey, bound);
         }
         return bound;
     }
 
-    private static JitSupport.Kernel emitHiddenClass(GraphBuilder gb, IrNode rootIr, Object[] consts) throws Exception {
-        String internalPkg = NoiseJit.class.getPackageName();
-        String className = internalPkg + ".ChunkingJitKernel$" + CLASS_SEQ.getAndIncrement();
-        ClassDesc thisCd = ClassDesc.of(className);
+    public static BoundKernel compileForTest(DensityFunction root, boolean forceSplitColumn) {
+        GraphBuilder gb = new GraphBuilder(INLINE_SPLINE_NODE_LIMIT);
+        IrNode rootIr = gb.visit(root, true);
+        String className = NoiseJit.class.getPackageName() + ".ChunkingJitTestKernel$" + CLASS_SEQ.getAndIncrement();
+        byte[] bytes = buildKernelBytes(className, gb, rootIr, false, forceSplitColumn ? COL_SPLIT : COL_SINGLE, forceSplitColumn ? 2 : 0);
+        try {
+            JitSupport.Kernel k = defineHiddenKernel(bytes, gb.consts.toArray());
+            return new BoundKernel(k, gb.bindings.toArray(), gb.interpSlotCount > 0);
+        } catch (Exception e) {
+            throw new IllegalStateException("compileForTest failed", e);
+        }
+    }
 
-        byte[] bytes = CLASS_FILE.build(thisCd, cb -> {
+    private static byte[] buildKernelBytes(String className, GraphBuilder gb, IrNode rootIr, boolean compactMode) {
+        return buildKernelBytes(className, gb, rootIr, compactMode, COL_SINGLE, 0);
+    }
+
+    private static List<IrNode> collectColumnHoistNodes(List<IrNode> topoOrder, IrNode rootIr) {
+        for (IrNode n : topoOrder) {
+            n.yDependent = n.computeYDep();
+            n.quartInvariant = n.computeQuartInv();
+        }
+        List<IrNode> list = new ArrayList<>();
+        int colSlots = 0;
+        for (IrNode n : topoOrder) {
+            if (n.isCheapLeaf()) continue;
+            boolean shiftedColCandidate = n instanceof IrShiftedNoise sn
+                    && !sn.sx.yDependent && !sn.sz.yDependent
+                    && sn.sy instanceof IrConst syConst && syConst.val == 0.0D;
+            boolean colEligible = n.yDependent
+                    && (n instanceof IrNoise || n instanceof IrBlendedNoise
+                    || (n instanceof IrShift sh && sh.kind == 2)
+                    || shiftedColCandidate);
+            if (colEligible && colSlots < MAX_COL_SLICE_SLOTS) {
+                colSlots++;
+                if (n.unconditional) {
+                    continue;
+                }
+            }
+            boolean hoistCandidate = !n.yDependent && n.unconditional
+                    && (n.refCount >= 2 || n == rootIr || MethodEmitter.isExpensiveLeaf(n));
+            if (hoistCandidate) {
+                list.add(n);
+            }
+        }
+        return list;
+    }
+
+    private static byte[] buildKernelBytes(
+            String className, GraphBuilder gb, IrNode rootIr, boolean compactMode, int colMode, int preChunks
+    ) {
+        return buildKernelBytes(className, gb, rootIr, compactMode, colMode, preChunks, 20);
+    }
+
+    private static byte[] buildKernelBytes(
+            String className, GraphBuilder gb, IrNode rootIr, boolean compactMode, int colMode, int preChunks,
+            int maxLazyColInCompact
+    ) {
+        return buildKernelBytes(className, gb, rootIr, compactMode, colMode, preChunks, maxLazyColInCompact, true);
+    }
+
+    private static byte[] buildKernelBytes(
+            String className, GraphBuilder gb, IrNode rootIr, boolean compactMode, int colMode, int preChunks,
+            int maxLazyColInCompact, boolean emitGeneral
+    ) {
+        return buildKernelBytes(className, gb, rootIr, compactMode, colMode, preChunks, maxLazyColInCompact, emitGeneral, false, false);
+    }
+
+    private static int measureSubtreeSize(IrNode n, IdentityHashMap<IrNode, Integer> memo) {
+        Integer cached = memo.get(n);
+        if (cached != null) return cached;
+        int sz = 1;
+        for (IrNode ch : n.children()) {
+            sz += measureSubtreeSize(ch, memo);
+        }
+        memo.put(n, sz);
+        return sz;
+    }
+
+    private static List<IrNode> collectOutlinedBranchArms(List<IrNode> topoOrder) {
+        IdentityHashMap<IrNode, Integer> sizes = new IdentityHashMap<>();
+        List<IrNode> arms = new ArrayList<>();
+        IdentityHashMap<IrNode, Boolean> seen = new IdentityHashMap<>();
+        for (IrNode n : topoOrder) {
+            if (n instanceof IrRangeChoice rc) {
+                for (IrNode arm : new IrNode[]{rc.inRange, rc.outRange}) {
+                    if (!seen.containsKey(arm) && measureSubtreeSize(arm, sizes) >= BRANCH_OUTLINE_THRESHOLD) {
+                        seen.put(arm, Boolean.TRUE);
+                        arms.add(arm);
+                    }
+                }
+            } else if (n instanceof IrIntervalSelect is) {
+                for (IrNode arm : is.branches) {
+                    if (!seen.containsKey(arm) && measureSubtreeSize(arm, sizes) >= BRANCH_OUTLINE_THRESHOLD) {
+                        seen.put(arm, Boolean.TRUE);
+                        arms.add(arm);
+                    }
+                }
+            }
+        }
+        return arms;
+    }
+
+    private static byte[] buildKernelBytes(
+            String className, GraphBuilder gb, IrNode rootIr, boolean compactMode, int colMode, int preChunks,
+            int maxLazyColInCompact, boolean emitGeneral, boolean outlineColBranches, boolean outlineGenBranches
+    ) {
+        final boolean emitColumn = colMode != COL_NONE;
+        final boolean splitColumn = colMode == COL_SPLIT;
+        final List<IrNode> splitHoists = splitColumn ? collectColumnHoistNodes(gb.topoOrder, rootIr) : List.of();
+        final int effectivePreChunks = (splitColumn && !splitHoists.isEmpty())
+                ? Math.max(1, Math.min(preChunks, splitHoists.size()))
+                : 0;
+        final List<IrNode> colBranchArms = (emitColumn && outlineColBranches) ? collectOutlinedBranchArms(gb.topoOrder) : List.of();
+        final List<IrNode> genBranchArms = (emitGeneral && outlineGenBranches) ? collectOutlinedBranchArms(gb.topoOrder) : List.of();
+
+        ClassDesc thisCd = ClassDesc.of(className);
+        return CLASS_FILE.build(thisCd, cb -> {
             cb.withVersion(ClassFile.JAVA_25_VERSION, 0);
             cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER);
             cb.withInterfaceSymbols(CD_KERNEL);
@@ -823,10 +1184,130 @@ public final class NoiseJit {
                 code.return_();
             });
 
-            cb.withMethodBody("evalBatch", MTD_EVAL_BATCH, ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL, code ->
-                    new MethodEmitter(thisCd, code, gb.topoOrder, rootIr, gb.interpSlotCount, gb.maxFlatSplineCoords).emit());
-        });
+            cb.withMethodBody("evalBatch", MTD_EVAL_BATCH, ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL, code -> {
+                code.iload(5);
+                Label okCount = code.newLabel();
+                code.ifgt(okCount);
+                code.return_();
+                code.labelBinding(okCount);
+                if (emitColumn && emitGeneral) {
+                    code.iload(8);
+                    Label notCol = code.newLabel();
+                    code.ifeq(notCol);
+                    code.aload(0);
+                    code.aload(1);
+                    code.aload(2);
+                    code.aload(3);
+                    code.aload(4);
+                    code.iload(5);
+                    code.aload(6);
+                    code.aload(7);
+                    code.invokevirtual(thisCd, "evalColumn", MTD_EVAL_SPECIALIZED);
+                    code.return_();
+                    code.labelBinding(notCol);
+                }
+                code.aload(0);
+                code.aload(1);
+                code.aload(2);
+                code.aload(3);
+                code.aload(4);
+                code.iload(5);
+                code.aload(6);
+                code.aload(7);
+                code.invokevirtual(thisCd, emitGeneral ? "evalGeneral" : "evalColumn", MTD_EVAL_SPECIALIZED);
+                code.return_();
+            });
 
+            if (effectivePreChunks > 0) {
+                int total = splitHoists.size();
+                for (int c = 0; c < effectivePreChunks; c++) {
+                    int start = (c * total) / effectivePreChunks;
+                    int end = ((c + 1) * total) / effectivePreChunks;
+                    String mName = "evalColumnPre" + c;
+                    cb.withMethodBody(mName, MTD_EVAL_COL_PRE, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL, code -> {
+                        for (IrNode n : gb.topoOrder) {
+                            n.resetEmitterState();
+                        }
+                        for (int i = 0; i < total; i++) {
+                            splitHoists.get(i).hoistArrayIdx = i;
+                        }
+                        new MethodEmitter(thisCd, code, gb.topoOrder, rootIr, gb.interpSlotCount,
+                                gb.maxFlatSplineCoords, true, compactMode, true, 0, maxLazyColInCompact).emitHoistPreMethod(splitHoists, start, end);
+                    });
+                }
+            }
+
+            if (emitColumn) {
+                cb.withMethodBody("evalColumn", MTD_EVAL_SPECIALIZED, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL, code -> {
+                    for (IrNode n : gb.topoOrder) {
+                        n.resetEmitterState();
+                    }
+                    if (effectivePreChunks > 0) {
+                        for (int i = 0; i < splitHoists.size(); i++) {
+                            splitHoists.get(i).hoistArrayIdx = i;
+                        }
+                    }
+                    MethodEmitter me = new MethodEmitter(thisCd, code, gb.topoOrder, rootIr, gb.interpSlotCount,
+                            gb.maxFlatSplineCoords, true, compactMode, splitColumn, effectivePreChunks, maxLazyColInCompact);
+                    me.setOutlinedBranches(colBranchArms, "evalColBranch");
+                    me.emit();
+                });
+                // Emit outlined branch helpers AFTER evalColumn so colSliceSlot/hoistArrayIdx are populated.
+                for (int b = 0; b < colBranchArms.size(); b++) {
+                    IrNode arm = colBranchArms.get(b);
+                    String mName = "evalColBranch" + b;
+                    cb.withMethodBody(mName, MTD_BRANCH, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL, code -> {
+                        new MethodEmitter(thisCd, code, gb.topoOrder, null, gb.interpSlotCount,
+                                gb.maxFlatSplineCoords, true, compactMode, splitColumn, 0, maxLazyColInCompact)
+                                .emitBranchMethod(arm, splitHoists, colBranchArms, "evalColBranch");
+                    });
+                }
+            }
+
+            if (emitGeneral) {
+                cb.withMethodBody("evalGeneral", MTD_EVAL_SPECIALIZED, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL, code -> {
+                    for (IrNode n : gb.topoOrder) {
+                        n.resetEmitterState();
+                    }
+                    MethodEmitter me = new MethodEmitter(thisCd, code, gb.topoOrder, rootIr, gb.interpSlotCount,
+                            gb.maxFlatSplineCoords, false, compactMode, false, 0, maxLazyColInCompact);
+                    me.setOutlinedBranches(genBranchArms, "evalGenBranch");
+                    me.emit();
+                });
+                // Emit outlined branch helpers AFTER evalGeneral so colSliceSlot is populated.
+                for (int b = 0; b < genBranchArms.size(); b++) {
+                    IrNode arm = genBranchArms.get(b);
+                    String mName = "evalGenBranch" + b;
+                    cb.withMethodBody(mName, MTD_BRANCH, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL, code -> {
+                        new MethodEmitter(thisCd, code, gb.topoOrder, null, gb.interpSlotCount,
+                                gb.maxFlatSplineCoords, false, compactMode, false, 0, maxLazyColInCompact)
+                                .emitBranchMethod(arm, List.of(), genBranchArms, "evalGenBranch");
+                    });
+                }
+            }
+        });
+    }
+
+    private static int[] measureSpecializedCodeSizes(byte[] classBytes) {
+        int colBytes = 0;
+        int genBytes = 0;
+        int preMaxBytes = 0;
+        ClassModel cm = CLASS_FILE.parse(classBytes);
+        for (MethodModel m : cm.methods()) {
+            String name = m.methodName().stringValue();
+            int len = m.findAttribute(Attributes.code()).map(CodeAttribute::codeLength).orElse(0);
+            if ("evalColumn".equals(name)) {
+                colBytes = len;
+            } else if (name.startsWith("evalColumnPre")) {
+                if (len > preMaxBytes) preMaxBytes = len;
+            } else if ("evalGeneral".equals(name)) {
+                genBytes = len;
+            }
+        }
+        return new int[]{Math.max(colBytes, preMaxBytes), genBytes, preMaxBytes, colBytes};
+    }
+
+    private static JitSupport.Kernel defineHiddenKernel(byte[] bytes, Object[] consts) throws Exception {
         MethodHandles.Lookup hiddenLookup = MethodHandles.lookup().defineHiddenClassWithClassData(
                 bytes, consts, true);
         try {
@@ -876,7 +1357,7 @@ public final class NoiseJit {
         }
     }
 
-    private record CompiledTemplate(JitSupport.Kernel kernel) {}
+    private record CompiledTemplate(JitSupport.Kernel kernel, boolean compactSpline) {}
 
     private static final class GraphBuilder {
         final Map<DensityFunction, IrNode> visited = new IdentityHashMap<>();
@@ -885,9 +1366,19 @@ public final class NoiseJit {
         final List<Object> bindings = new ArrayList<>();
         final List<Object> consts = new ArrayList<>();
         final List<IrNode> topoOrder = new ArrayList<>();
+        final int inlineSplineLimit;
+        boolean usedInlineSpline = false;
         int interpSlotCount = 0;
         int maxFlatSplineCoords = 0;
         boolean hasChunkLocal = false;
+
+        GraphBuilder() {
+            this(INLINE_SPLINE_NODE_LIMIT);
+        }
+
+        GraphBuilder(int inlineSplineLimit) {
+            this.inlineSplineLimit = inlineSplineLimit;
+        }
 
         IrNode visit(DensityFunction raw, boolean unconditional) {
             DensityFunction node = unwrapTransparent(raw);
@@ -1091,6 +1582,17 @@ public final class NoiseJit {
                     NormalNoise nn = ((DensityFunction.NoiseHolder) invokeObj(node, "offsetNoise")).noise();
                     return nn == null ? new IrConst(0.0D) : new IrShift(2, bindObj(nn));
                 }
+                case "WeirdScaledSampler" -> {
+                    DensityFunction.NoiseHolder nh = (DensityFunction.NoiseHolder) invokeObj(node, "noise");
+                    NormalNoise nn = nh != null ? nh.noise() : null;
+                    if (nn == null) {
+                        return new IrConst(0.0D);
+                    }
+                    Object mapperObj = invokeObj(node, "rarityValueMapper");
+                    int mapperKind = (mapperObj instanceof Enum<?> e && "TYPE2".equals(e.name())) ? 2 : 1;
+                    IrNode in = visit((DensityFunction) invokeObj(node, "input"), unconditional);
+                    return new IrWeirdScaledSampler(bindObj(nn), in, mapperKind);
+                }
                 case "BlendDensity" -> {
                     if (node instanceof DensityFunctions.MarkerOrMarked mom) {
                         IrNode inner = visit(mom.wrapped(), unconditional);
@@ -1098,15 +1600,22 @@ public final class NoiseJit {
                     }
                 }
                 case "BlendAlpha" -> {
+                    if (node.getClass().getEnclosingClass() == DensityFunctions.class) {
+                        return new IrConst(1.0D);
+                    }
                     return new IrBlendMarker(true, bindObj(node));
                 }
                 case "BlendOffset" -> {
+                    if (node.getClass().getEnclosingClass() == DensityFunctions.class) {
+                        return new IrConst(0.0D);
+                    }
                     return new IrBlendMarker(false, bindObj(node));
                 }
                 case "Spline" -> {
                     CubicSpline<DensityFunctions.Spline.Coordinate> cs = ((DensityFunctions.Spline) node).spline();
                     int totalNodes = countSplineNodes(cs, 0);
-                    if (totalNodes <= INLINE_SPLINE_NODE_LIMIT) {
+                    if (totalNodes <= this.inlineSplineLimit) {
+                        this.usedInlineSpline = true;
                         InlineSpline inline = buildInlineSpline(cs, unconditional);
                         return new IrInlineSpline(inline);
                     }
@@ -1138,7 +1647,7 @@ public final class NoiseJit {
                                 && minDf.minValue() <= maxDf.minValue()) {
                             IrNode in = visit((DensityFunction) invokeObj(node, "input"), unconditional);
                             return new IrClamp(in, minDf.minValue(), maxDf.minValue());
-                        } else if (minDf != null && maxDf != null) {
+                        } else if (minDf != null && maxDf != null && minDf.maxValue() <= maxDf.minValue()) {
                             IrNode in = visit((DensityFunction) invokeObj(node, "input"), unconditional);
                             IrNode minIr = visit(minDf, unconditional);
                             IrNode maxIr = visit(maxDf, unconditional);
@@ -1177,6 +1686,25 @@ public final class NoiseJit {
                 return new IrBlendedNoise(bindObj(bn));
             }
 
+            if (node instanceof BoundFlatSpline bfs) {
+                DensityFunction[] coords = bfs.boundCoords();
+                if (bfs.nodeCount() <= this.inlineSplineLimit) {
+                    this.usedInlineSpline = true;
+                    IrNode[] coordIr = new IrNode[coords.length];
+                    for (int i = 0; i < coords.length; i++) {
+                        coordIr[i] = visit(coords[i], i == 0 && unconditional);
+                    }
+                    return new IrInlineSpline(buildInlineFromFlat(bfs.flat(), coordIr));
+                }
+                IrNode[] coordIr = new IrNode[coords.length];
+                for (int i = 0; i < coords.length; i++) {
+                    coordIr[i] = visit(coords[i], unconditional);
+                }
+                if (coordIr.length > this.maxFlatSplineCoords) {
+                    this.maxFlatSplineCoords = coordIr.length;
+                }
+                return new IrFlatSpline(bindObj(bfs.flat()), coordIr);
+            }
             if (ModCompat.isEffectivelyEmptyBeardifier(node)) {
                 return new IrConst(0.0D);
             }
@@ -1192,11 +1720,15 @@ public final class NoiseJit {
                 this.hasChunkLocal = true;
                 return new IrBindingFallback(bindObj(node));
             }
-            return new IrConstFallback(addConst(node));
+            if (cls.equals("EndIslandDensityFunction")) {
+                return new IrEndIsland(addConst(node));
+            }
+            this.hasChunkLocal = true;
+            return new IrBindingFallback(bindObj(node));
         }
 
         private int countSplineNodes(CubicSpline<DensityFunctions.Spline.Coordinate> cs, int acc) {
-            if (acc > INLINE_SPLINE_NODE_LIMIT) {
+            if (acc > this.inlineSplineLimit) {
                 return acc;
             }
             if (cs instanceof CubicSpline.Constant) {
@@ -1207,7 +1739,7 @@ public final class NoiseJit {
             int total = acc + 1;
             for (CubicSpline<DensityFunctions.Spline.Coordinate> child : mp.values()) {
                 total = countSplineNodes(child, total);
-                if (total > INLINE_SPLINE_NODE_LIMIT) {
+                if (total > this.inlineSplineLimit) {
                     return total;
                 }
             }
@@ -1229,6 +1761,19 @@ public final class NoiseJit {
                 children[i] = buildInlineSpline(vals.get(i), false);
             }
             return new InlineSplineMulti(coord, locs, children, derivs);
+        }
+
+        private InlineSpline buildInlineFromFlat(JitSupport.FlatSpline sp, IrNode[] coordIr) {
+            if (sp instanceof JitSupport.FlatConst fc) {
+                return new InlineSplineConst(fc.value());
+            }
+            JitSupport.FlatBranch b = (JitSupport.FlatBranch) sp;
+            JitSupport.FlatSpline[] vals = b.values();
+            InlineSpline[] children = new InlineSpline[vals.length];
+            for (int i = 0; i < vals.length; i++) {
+                children[i] = buildInlineFromFlat(vals[i], coordIr);
+            }
+            return new InlineSplineMulti(coordIr[b.coordSlot()], b.locs(), children, b.derivs());
         }
 
         private JitSupport.FlatSpline flattenSpline(
@@ -1281,8 +1826,18 @@ public final class NoiseJit {
         int cseValueLocal = -1;
         int cseComputedFlagLocal = -1;
         int hoistedLocal = -1;
+        int hoistArrayIdx = -1;
         int colSliceArrayLocal = -1;
         int colSliceSlot = -1;
+
+        void resetEmitterState() {
+            this.cseValueLocal = -1;
+            this.cseComputedFlagLocal = -1;
+            this.hoistedLocal = -1;
+            this.hoistArrayIdx = -1;
+            this.colSliceArrayLocal = -1;
+            this.colSliceSlot = -1;
+        }
 
         abstract boolean computeYDep();
         boolean computeQuartInv() {
@@ -1464,6 +2019,19 @@ public final class NoiseJit {
         @Override void appendKey(StringBuilder sb) { sb.append("SH(").append(kind).append(',').append(noiseConstSlot).append(')'); }
     }
 
+    private static final class IrWeirdScaledSampler extends IrNode {
+        final int noiseConstSlot; final IrNode in; final int mapperKind;
+        IrWeirdScaledSampler(int noiseConstSlot, IrNode in, int mapperKind) {
+            this.noiseConstSlot = noiseConstSlot; this.in = in; this.mapperKind = mapperKind;
+        }
+        @Override boolean computeYDep() { return true; }
+        @Override boolean isCheapLeaf() { return false; }
+        @Override List<IrNode> children() { return List.of(in); }
+        @Override void appendKey(StringBuilder sb) {
+            sb.append("WSS(").append(noiseConstSlot).append(',').append(in.topoId).append(',').append(mapperKind).append(')');
+        }
+    }
+
     private static final class IrBlendedNoise extends IrNode {
         final int constSlot;
         IrBlendedNoise(int constSlot) { this.constSlot = constSlot; }
@@ -1597,6 +2165,15 @@ public final class NoiseJit {
         @Override void appendKey(StringBuilder sb) { sb.append("FB(").append(bindingSlot).append(')'); }
     }
 
+    private static final class IrEndIsland extends IrNode {
+        final int constSlot;
+        IrEndIsland(int constSlot) { this.constSlot = constSlot; }
+        @Override boolean computeYDep() { return false; }
+        @Override boolean isCheapLeaf() { return false; }
+        @Override List<IrNode> children() { return List.of(); }
+        @Override void appendKey(StringBuilder sb) { sb.append("END(").append(constSlot).append(')'); }
+    }
+
     private static final class IrConstFallback extends IrNode {
         final int constSlot;
         IrConstFallback(int constSlot) { this.constSlot = constSlot; }
@@ -1608,7 +2185,7 @@ public final class NoiseJit {
 
         // Java 25 ClassFile Method Bytecode Emitter
         private static final class MethodEmitter {
-        // Argument locals of evalBatch
+        // Argument locals of evalColumn / evalGeneral (7 args; no constantYColumn param)
         private static final int P_BX = 1;
         private static final int P_BY = 2;
         private static final int P_BZ = 3;
@@ -1616,7 +2193,13 @@ public final class NoiseJit {
         private static final int P_COUNT = 5;
         private static final int P_BINDINGS = 6;
         private static final int P_NOISE_CHUNK = 7;
-        private static final int P_CONST_Y_COL = 8;
+
+        // Argument locals of evalColumnPre* (5 args)
+        private static final int P_PRE_BX = 1;
+        private static final int P_PRE_BZ = 2;
+        private static final int P_PRE_BINDINGS = 3;
+        private static final int P_PRE_NC = 4;
+        private static final int P_PRE_HOIST = 5;
 
         private final ClassDesc thisCd;
         private final CodeBuilder cb;
@@ -1624,12 +2207,72 @@ public final class NoiseJit {
         private final IrNode root;
         private final int interpCount;
         private final int maxFlatSplineCoords;
+        private final boolean columnOnly;
+        private final boolean compactMode;
+        private final boolean splitColumn;
+        private final int preChunks;
+        private final int maxLazyColInCompact;
+        private int paramBindings = P_BINDINGS;
+        private int paramNoiseChunk = P_NOISE_CHUNK;
+        private int lHoistArr = -1;
+        private int lBranchCols = -1;
+        private List<IrNode> outlinedArms = List.of();
+        private String outlinedPrefix = "";
+        private final IdentityHashMap<IrNode, Integer> outlinedArmIdx = new IdentityHashMap<>();
+        private boolean inBranchMethod = false;
+
+        void setOutlinedBranches(List<IrNode> arms, String prefix) {
+            this.outlinedArms = arms;
+            this.outlinedPrefix = prefix;
+            this.outlinedArmIdx.clear();
+            for (int i = 0; i < arms.size(); i++) {
+                this.outlinedArmIdx.put(arms.get(i), i);
+            }
+        }
+
+        void emitBranchMethod(IrNode armRoot, List<IrNode> splitHoists, List<IrNode> allArms, String prefix) {
+            this.inBranchMethod = true;
+            this.paramBindings = 5;
+            this.paramNoiseChunk = 6;
+            this.lHoistArr = 7;
+            this.lBranchCols = 8;
+            setOutlinedBranches(allArms, prefix);
+
+            this.lConsts = cb.allocateLocal(TypeKind.REFERENCE);
+            cb.getstatic(this.thisCd, "CONSTS", CD_OBJECT_ARR);
+            cb.astore(this.lConsts);
+
+            this.lBlenderEmpty = cb.allocateLocal(TypeKind.INT);
+            cb.aload(this.paramNoiseChunk);
+            cb.invokestatic(CD_SUPPORT, "isBlenderEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean, CD_NOISE_CHUNK));
+            cb.istore(this.lBlenderEmpty);
+
+            if (this.maxFlatSplineCoords > 0) {
+                this.lSplineFloatScratch = cb.allocateLocal(TypeKind.REFERENCE);
+                cb.loadConstant(this.maxFlatSplineCoords);
+                cb.invokestatic(CD_SUPPORT, "borrowSplineFloatScratch",
+                        MethodTypeDesc.of(CD_FLOAT_ARR, ConstantDescs.CD_int));
+                cb.astore(this.lSplineFloatScratch);
+            }
+
+            this.lIdx = cb.allocateLocal(TypeKind.INT);
+            this.lBx = cb.allocateLocal(TypeKind.INT);
+            this.lBy = cb.allocateLocal(TypeKind.INT);
+            this.lBz = cb.allocateLocal(TypeKind.INT);
+            cb.iload(1); cb.istore(this.lIdx);
+            cb.iload(2); cb.istore(this.lBx);
+            cb.iload(3); cb.istore(this.lBy);
+            cb.iload(4); cb.istore(this.lBz);
+
+            emitRawNode(armRoot, false);
+            cb.dreturn();
+        }
 
         private int lConsts;
         private int lBlenderEmpty;
         private int lCanCellLerp;
-        private int lCanQuartHoist;
-        private int lUseCellArr;
+        private int lCanQuartHoist = -1;
+        private int lUseCellArr = -1;
         private int lCellStartX, lCellStartY, lCellStartZ;
         private int lInvCw, lInvCh;
         private int lTx, lTy, lTz;
@@ -1642,13 +2285,69 @@ public final class NoiseJit {
         private final List<IrNode> colSliceNodes = new ArrayList<>();
         private final List<IrNode> lazyColSliceNodes = new ArrayList<>();
 
-        MethodEmitter(ClassDesc thisCd, CodeBuilder cb, List<IrNode> topoOrder, IrNode root, int interpCount, int maxFlatSplineCoords) {
+        MethodEmitter(
+                ClassDesc thisCd,
+                CodeBuilder cb,
+                List<IrNode> topoOrder,
+                IrNode root,
+                int interpCount,
+                int maxFlatSplineCoords,
+                boolean columnOnly,
+                boolean compactMode,
+                boolean splitColumn,
+                int preChunks,
+                int maxLazyColInCompact
+        ) {
             this.thisCd = thisCd;
             this.cb = cb;
             this.topoOrder = topoOrder;
             this.root = root;
             this.interpCount = interpCount;
             this.maxFlatSplineCoords = maxFlatSplineCoords;
+            this.columnOnly = columnOnly;
+            this.compactMode = compactMode;
+            this.splitColumn = splitColumn;
+            this.preChunks = preChunks;
+            this.maxLazyColInCompact = maxLazyColInCompact;
+        }
+
+        void emitHoistPreMethod(List<IrNode> splitHoists, int startIdx, int endIdx) {
+            this.paramBindings = P_PRE_BINDINGS;
+            this.paramNoiseChunk = P_PRE_NC;
+            this.lHoistArr = P_PRE_HOIST;
+
+            this.lConsts = cb.allocateLocal(TypeKind.REFERENCE);
+            cb.getstatic(this.thisCd, "CONSTS", CD_OBJECT_ARR);
+            cb.astore(this.lConsts);
+
+            this.lBlenderEmpty = cb.allocateLocal(TypeKind.INT);
+            cb.aload(this.paramNoiseChunk);
+            cb.invokestatic(CD_SUPPORT, "isBlenderEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean, CD_NOISE_CHUNK));
+            cb.istore(this.lBlenderEmpty);
+
+            if (this.maxFlatSplineCoords > 0) {
+                this.lSplineFloatScratch = cb.allocateLocal(TypeKind.REFERENCE);
+                cb.loadConstant(this.maxFlatSplineCoords);
+                cb.invokestatic(CD_SUPPORT, "borrowSplineFloatScratch",
+                        MethodTypeDesc.of(CD_FLOAT_ARR, ConstantDescs.CD_int));
+                cb.astore(this.lSplineFloatScratch);
+            }
+
+            this.lBx = cb.allocateLocal(TypeKind.INT);
+            this.lBy = cb.allocateLocal(TypeKind.INT);
+            this.lBz = cb.allocateLocal(TypeKind.INT);
+            cb.iload(P_PRE_BX); cb.istore(this.lBx);
+            cb.iconst_0(); cb.istore(this.lBy);
+            cb.iload(P_PRE_BZ); cb.istore(this.lBz);
+
+            for (int i = startIdx; i < endIdx; i++) {
+                IrNode h = splitHoists.get(i);
+                cb.aload(this.lHoistArr);
+                cb.loadConstant(h.hoistArrayIdx);
+                emitRawNode(h, false);
+                cb.dastore();
+            }
+            cb.return_();
         }
 
         void emit() {
@@ -1672,13 +2371,22 @@ public final class NoiseJit {
             cb.astore(this.lConsts);
 
             this.lBlenderEmpty = cb.allocateLocal(TypeKind.INT);
-            cb.aload(P_NOISE_CHUNK);
+            cb.aload(this.paramNoiseChunk);
             cb.invokestatic(CD_SUPPORT, "isBlenderEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean, CD_NOISE_CHUNK));
             cb.istore(this.lBlenderEmpty);
 
+            boolean usePrefill = !this.columnOnly && !this.compactMode && this.interpCount > 0 && this.interpCount <= 19;
+            boolean emitQuartHoist = !this.columnOnly && !this.compactMode && this.interpCount > 0;
             this.lCanCellLerp = cb.allocateLocal(TypeKind.INT);
-            this.lCanQuartHoist = cb.allocateLocal(TypeKind.INT);
-            this.lUseCellArr = cb.allocateLocal(TypeKind.INT);
+            cb.iconst_0(); cb.istore(this.lCanCellLerp);
+            if (emitQuartHoist) {
+                this.lCanQuartHoist = cb.allocateLocal(TypeKind.INT);
+                cb.iconst_0(); cb.istore(this.lCanQuartHoist);
+            }
+            if (usePrefill) {
+                this.lUseCellArr = cb.allocateLocal(TypeKind.INT);
+                cb.iconst_0(); cb.istore(this.lUseCellArr);
+            }
             this.lCellStartX = cb.allocateLocal(TypeKind.INT);
             this.lCellStartY = cb.allocateLocal(TypeKind.INT);
             this.lCellStartZ = cb.allocateLocal(TypeKind.INT);
@@ -1687,9 +2395,6 @@ public final class NoiseJit {
             this.lTx = cb.allocateLocal(TypeKind.DOUBLE);
             this.lTy = cb.allocateLocal(TypeKind.DOUBLE);
             this.lTz = cb.allocateLocal(TypeKind.DOUBLE);
-            cb.iconst_0(); cb.istore(this.lCanCellLerp);
-            cb.iconst_0(); cb.istore(this.lCanQuartHoist);
-            cb.iconst_0(); cb.istore(this.lUseCellArr);
             cb.iconst_0(); cb.istore(this.lCellStartX);
             cb.iconst_0(); cb.istore(this.lCellStartY);
             cb.iconst_0(); cb.istore(this.lCellStartZ);
@@ -1711,12 +2416,14 @@ public final class NoiseJit {
                     cb.dconst_0();
                     cb.dstore(this.lInterpCorners[i]);
                 }
-                this.lInterpCellArr = new int[this.interpCount];
-                for (int i = 0; i < this.interpCount; i++) {
-                    this.lInterpCellArr[i] = cb.allocateLocal(TypeKind.REFERENCE);
-                    cb.aconst_null();
-                    cb.checkcast(CD_DOUBLE_ARR);
-                    cb.astore(this.lInterpCellArr[i]);
+                if (usePrefill) {
+                    this.lInterpCellArr = new int[this.interpCount];
+                    for (int i = 0; i < this.interpCount; i++) {
+                        this.lInterpCellArr[i] = cb.allocateLocal(TypeKind.REFERENCE);
+                        cb.aconst_null();
+                        cb.checkcast(CD_DOUBLE_ARR);
+                        cb.astore(this.lInterpCellArr[i]);
+                    }
                 }
             }
 
@@ -1737,37 +2444,100 @@ public final class NoiseJit {
             cb.iconst_0(); cb.istore(this.lBy);
             cb.iconst_0(); cb.istore(this.lBz);
 
-            // Classify hoisted 2D nodes, vertical column-slice / 3D-batch noise nodes, and per-point CSE nodes
+            // Classify hoisted 2D nodes, vertical column-slice / 3D-batch noise nodes, and per-point CSE nodes.
+            // In columnOnly mode, prioritize IrBlendedNoise (32 octaves -> highest AVX2 payoff) before NormalNoise
+            // so large modded graphs (Terralith) never starve BlendedNoise out of SIMD column-slice slots.
+            if (!this.outlinedArms.isEmpty()) {
+                this.lBranchCols = cb.allocateLocal(TypeKind.REFERENCE);
+                cb.invokestatic(CD_NOISE_JIT, "borrowBranchCols", MethodTypeDesc.of(CD_DOUBLE_ARR_ARR));
+                cb.astore(this.lBranchCols);
+            }
+            if (this.columnOnly) {
+                int lazyLimit = (this.splitColumn && this.compactMode)
+                        ? Math.max(0, this.maxLazyColInCompact)
+                        : MAX_COL_SLICE_SLOTS;
+                int colSliceLimit = (this.splitColumn && this.compactMode)
+                        ? Math.min(MAX_COL_SLICE_SLOTS, 12 + lazyLimit)
+                        : MAX_COL_SLICE_SLOTS;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (IrNode n : this.topoOrder) {
+                        if (n.isCheapLeaf() || n.colSliceArrayLocal >= 0) continue;
+                        if (!n.yDependent) continue;
+                        boolean isBlended = n instanceof IrBlendedNoise;
+                        if (pass == 0 && !isBlended) continue;
+                        if (pass == 1 && isBlended) continue;
+                        boolean shiftedColCandidate = n instanceof IrShiftedNoise sn
+                                && !sn.sx.yDependent && !sn.sz.yDependent
+                                && sn.sy instanceof IrConst syConst && syConst.val == 0.0D;
+                        boolean colEligible = isBlended || n instanceof IrNoise
+                                || (n instanceof IrShift sh && sh.kind == 2)
+                                || shiftedColCandidate;
+                        if (colEligible && (this.colSliceNodes.size() + this.lazyColSliceNodes.size()) < colSliceLimit
+                                && (n.unconditional || this.lazyColSliceNodes.size() < lazyLimit)) {
+                            int cal = cb.allocateLocal(TypeKind.REFERENCE);
+                            cb.aconst_null();
+                            cb.checkcast(CD_DOUBLE_ARR);
+                            cb.astore(cal);
+                            n.colSliceArrayLocal = cal;
+                            if (n.unconditional) {
+                                n.colSliceSlot = this.colSliceNodes.size();
+                                this.colSliceNodes.add(n);
+                            } else {
+                                this.lazyColSliceNodes.add(n);
+                            }
+                        }
+                    }
+                }
+            }
             for (IrNode n : this.topoOrder) {
                 if (n.isCheapLeaf()) continue;
-                boolean shiftedColCandidate = n instanceof IrShiftedNoise sn
-                        && !sn.sx.yDependent && !sn.sz.yDependent
-                        && sn.sy instanceof IrConst syConst && syConst.val == 0.0D;
-                boolean colEligible = n.yDependent
-                        && (n instanceof IrNoise || n instanceof IrBlendedNoise
-                        || (n instanceof IrShift sh && sh.kind == 2)
-                        || shiftedColCandidate);
-                if (colEligible && (this.colSliceNodes.size() + this.lazyColSliceNodes.size()) < MAX_COL_SLICE_SLOTS) {
-                    int cal = cb.allocateLocal(TypeKind.REFERENCE);
-                    cb.aconst_null();
-                    cb.checkcast(CD_DOUBLE_ARR);
-                    cb.astore(cal);
-                    n.colSliceArrayLocal = cal;
-                    if (n.unconditional) {
+                if (this.columnOnly) {
+                    if (n.colSliceArrayLocal >= 0 && n.unconditional) {
+                        continue;
+                    }
+                    boolean hoistCandidate = !n.yDependent && n.unconditional
+                            && (n.refCount >= 2 || n == this.root || isExpensiveLeaf(n));
+                    if (hoistCandidate) {
+                        if (this.splitColumn && n.hoistArrayIdx >= 0) {
+                            this.hoistNodes.add(n);
+                            continue;
+                        }
+                        int hl = cb.allocateLocal(TypeKind.DOUBLE);
+                        cb.dconst_0();
+                        cb.dstore(hl);
+                        n.hoistedLocal = hl;
+                        this.hoistNodes.add(n);
+                    }
+                } else {
+                    boolean is2DNoise = (n instanceof IrNoise nn && nn.yScale == 0.0D)
+                            || (n instanceof IrShift sh && (sh.kind == 0 || sh.kind == 1))
+                            || (n instanceof IrShiftedNoise sn && sn.yScale == 0.0D
+                                    && sn.sy instanceof IrConst syC && syC.val == 0.0D
+                                    && (sn.sx.colSliceArrayLocal >= 0 || sn.sx instanceof IrConst)
+                                    && (sn.sz.colSliceArrayLocal >= 0 || sn.sz instanceof IrConst));
+                    boolean batchEligible = n.unconditional && (
+                            (n.yDependent && (n instanceof IrNoise || (n instanceof IrShift sh && sh.kind == 2)))
+                            || is2DNoise
+                    );
+                    if (batchEligible && this.colSliceNodes.size() < MAX_COL_SLICE_SLOTS) {
+                        int cal = cb.allocateLocal(TypeKind.REFERENCE);
+                        cb.aconst_null();
+                        cb.checkcast(CD_DOUBLE_ARR);
+                        cb.astore(cal);
+                        n.colSliceArrayLocal = cal;
                         n.colSliceSlot = this.colSliceNodes.size();
                         this.colSliceNodes.add(n);
                         continue;
                     }
-                    this.lazyColSliceNodes.add(n);
-                }
-                boolean hoistCandidate = !n.yDependent && n.unconditional
-                        && (n.refCount >= 2 || n == this.root || isExpensiveLeaf(n));
-                if (hoistCandidate) {
-                    int hl = cb.allocateLocal(TypeKind.DOUBLE);
-                    cb.dconst_0();
-                    cb.dstore(hl);
-                    n.hoistedLocal = hl;
-                    this.hoistNodes.add(n);
+                    boolean hoistCandidate = emitQuartHoist && !n.yDependent && n.unconditional && n.quartInvariant
+                            && (n.refCount >= 2 || n == this.root || isExpensiveLeaf(n));
+                    if (hoistCandidate) {
+                        int hl = cb.allocateLocal(TypeKind.DOUBLE);
+                        cb.dconst_0();
+                        cb.dstore(hl);
+                        n.hoistedLocal = hl;
+                        this.hoistNodes.add(n);
+                    }
                 }
                 if (n.refCount >= 2) {
                     int vl = cb.allocateLocal(TypeKind.DOUBLE);
@@ -1802,12 +2572,10 @@ public final class NoiseJit {
                 cb.invokestatic(CD_SUPPORT, "getCellStartZ", MethodTypeDesc.of(ConstantDescs.CD_int, CD_NOISE_CHUNK));
                 cb.istore(this.lCellStartZ);
 
-                if (this.interpCount <= 19 && this.colSliceNodes.size() <= 12) {
+                if (usePrefill && this.colSliceNodes.size() <= 12) {
                     Label fallbackCorners = cb.newLabel();
                     // Fast separable Y->X->Z trilinear pre-fill for 128-voxel (4x8x4) cells
-                    // matching NoiseChunkMixin.chunking$simdFillAllDirectly's (y=7..0, x=0..3, z=0..3) layout
-                    cb.iload(P_CONST_Y_COL);
-                    cb.ifne(fallbackCorners);
+                    // matching NoiseChunkMixin.fillAllDirectly's (y=7..0, x=0..3, z=0..3) layout
                     cb.iload(P_COUNT);
                     cb.loadConstant(128);
                     cb.if_icmpne(fallbackCorners);
@@ -1853,18 +2621,20 @@ public final class NoiseJit {
                 cb.invokestatic(CD_SUPPORT, "getInvCellHeight", MethodTypeDesc.of(ConstantDescs.CD_double, CD_NOISE_CHUNK));
                 cb.dstore(this.lInvCh);
 
-                // Quart hoisting is only valid when cellWidth <= 4 and all voxels in the batch lie in the same 4x4 quart
-                Label notSingleQuart = cb.newLabel();
-                cb.dload(this.lInvCw); cb.loadConstant(0.25D); cb.dcmpg(); cb.iflt(notSingleQuart);
-                cb.aload(P_BX); cb.iconst_0(); cb.iaload(); cb.iconst_2(); cb.ishr();
-                cb.aload(P_BX); cb.iload(P_COUNT); cb.iconst_1(); cb.isub(); cb.iaload(); cb.iconst_2(); cb.ishr();
-                cb.if_icmpne(notSingleQuart);
-                cb.aload(P_BZ); cb.iconst_0(); cb.iaload(); cb.iconst_2(); cb.ishr();
-                cb.aload(P_BZ); cb.iload(P_COUNT); cb.iconst_1(); cb.isub(); cb.iaload(); cb.iconst_2(); cb.ishr();
-                cb.if_icmpne(notSingleQuart);
-                cb.iconst_1();
-                cb.istore(this.lCanQuartHoist);
-                cb.labelBinding(notSingleQuart);
+                if (emitQuartHoist) {
+                    // Quart hoisting is only valid when cellWidth <= 4 and all voxels in the batch lie in the same 4x4 quart
+                    Label notSingleQuart = cb.newLabel();
+                    cb.dload(this.lInvCw); cb.loadConstant(0.25D); cb.dcmpg(); cb.iflt(notSingleQuart);
+                    cb.aload(P_BX); cb.iconst_0(); cb.iaload(); cb.iconst_2(); cb.ishr();
+                    cb.aload(P_BX); cb.iload(P_COUNT); cb.iconst_1(); cb.isub(); cb.iaload(); cb.iconst_2(); cb.ishr();
+                    cb.if_icmpne(notSingleQuart);
+                    cb.aload(P_BZ); cb.iconst_0(); cb.iaload(); cb.iconst_2(); cb.ishr();
+                    cb.aload(P_BZ); cb.iload(P_COUNT); cb.iconst_1(); cb.isub(); cb.iaload(); cb.iconst_2(); cb.ishr();
+                    cb.if_icmpne(notSingleQuart);
+                    cb.iconst_1();
+                    cb.istore(this.lCanQuartHoist);
+                    cb.labelBinding(notSingleQuart);
+                }
 
                 for (IrNode n : this.topoOrder) {
                     if (n instanceof IrNoiseInterpolator ni) {
@@ -1893,90 +2663,110 @@ public final class NoiseJit {
                 this.lazyColSliceNodes.get(li).colSliceSlot = this.colSliceNodes.size() + li;
             }
 
-            // Pre-evaluate hoisted 2D nodes + column AVX2 slices (if constantYColumn) or 3D AVX2 batches (if count >= 4)
-            if (!this.hoistNodes.isEmpty() || !this.colSliceNodes.isEmpty()) {
-                cb.iload(P_CONST_Y_COL);
-                Label notConstCol = cb.newLabel();
-                Label donePre = cb.newLabel();
-                cb.ifeq(notConstCol);
-                cb.aload(P_BX); cb.iconst_0(); cb.iaload(); cb.istore(this.lBx);
-                cb.iconst_0(); cb.istore(this.lBy);
-                cb.aload(P_BZ); cb.iconst_0(); cb.iaload(); cb.istore(this.lBz);
-                for (IrNode h : this.hoistNodes) {
-                    emitRawNode(h, false);
-                    cb.dstore(h.hoistedLocal);
-                    if (h.cseValueLocal >= 0) {
-                        cb.dload(h.hoistedLocal);
-                        cb.dstore(h.cseValueLocal);
-                    }
-                }
-                for (int slot = 0; slot < this.colSliceNodes.size(); slot++) {
-                    IrNode cs = this.colSliceNodes.get(slot);
-                    cb.loadConstant(slot);
-                    cb.iload(P_COUNT);
-                    cb.invokestatic(CD_SUPPORT, "borrowColScratch",
-                            MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, ConstantDescs.CD_int));
-                    cb.astore(cs.colSliceArrayLocal);
-                    switch (cs) {
-                        case IrNoise n -> {
-                            loadBinding(n.noiseConstSlot, CD_NORMAL_NOISE);
-                            cb.iload(this.lBx); cb.i2d(); cb.loadConstant(n.xzScale); cb.dmul();
-                            cb.aload(P_BY);
-                            cb.loadConstant(n.yScale);
-                            cb.iload(this.lBz); cb.i2d(); cb.loadConstant(n.xzScale); cb.dmul();
-                            cb.aload(cs.colSliceArrayLocal);
-                            cb.iload(P_COUNT);
-                            cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumn",
-                                    MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
-                                            CD_INT_ARR, ConstantDescs.CD_double, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
-                        }
-                        case IrShiftedNoise sn -> {
-                            loadBinding(sn.noiseConstSlot, CD_NORMAL_NOISE);
-                            if (sn.scaleAfterShift) {
-                                cb.iload(this.lBx); cb.i2d(); emitUseNode(sn.sx); cb.dadd(); cb.loadConstant(sn.xzScale); cb.dmul();
-                            } else {
-                                cb.iload(this.lBx); cb.i2d(); cb.loadConstant(sn.xzScale); cb.dmul(); emitUseNode(sn.sx); cb.dadd();
-                            }
-                            cb.aload(P_BY);
-                            cb.loadConstant(sn.yScale);
-                            if (sn.scaleAfterShift) {
-                                cb.iload(this.lBz); cb.i2d(); emitUseNode(sn.sz); cb.dadd(); cb.loadConstant(sn.xzScale); cb.dmul();
-                            } else {
-                                cb.iload(this.lBz); cb.i2d(); cb.loadConstant(sn.xzScale); cb.dmul(); emitUseNode(sn.sz); cb.dadd();
-                            }
-                            cb.aload(cs.colSliceArrayLocal);
-                            cb.iload(P_COUNT);
-                            cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumn",
-                                    MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
-                                            CD_INT_ARR, ConstantDescs.CD_double, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
-                        }
-                        case IrShift sh -> {
-                            loadBinding(sh.noiseConstSlot, CD_NORMAL_NOISE);
-                            cb.iload(this.lBx); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
-                            cb.aload(P_BY);
-                            cb.iload(this.lBz); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
-                            cb.aload(cs.colSliceArrayLocal);
-                            cb.iload(P_COUNT);
-                            cb.invokestatic(CD_SUPPORT, "sampleShiftColumn",
-                                    MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
-                                            CD_INT_ARR, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
-                        }
-                        case IrBlendedNoise bn -> {
-                            loadBinding(bn.constSlot, CD_BLENDED_NOISE);
+            if (this.columnOnly) {
+                if (!this.hoistNodes.isEmpty() || !this.colSliceNodes.isEmpty()) {
+                    cb.aload(P_BX); cb.iconst_0(); cb.iaload(); cb.istore(this.lBx);
+                    cb.iconst_0(); cb.istore(this.lBy);
+                    cb.aload(P_BZ); cb.iconst_0(); cb.iaload(); cb.istore(this.lBz);
+                    if (this.splitColumn && this.preChunks > 0) {
+                        this.lHoistArr = cb.allocateLocal(TypeKind.REFERENCE);
+                        cb.loadConstant(this.hoistNodes.size());
+                        cb.invokestatic(CD_SUPPORT, "borrowHoistScratch",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                        cb.astore(this.lHoistArr);
+                        for (int c = 0; c < this.preChunks; c++) {
+                            cb.aload(0);
                             cb.iload(this.lBx);
-                            cb.aload(P_BY);
                             cb.iload(this.lBz);
-                            cb.aload(cs.colSliceArrayLocal);
-                            cb.iload(P_COUNT);
-                            cb.invokestatic(CD_SUPPORT, "sampleBlendedNoiseColumn",
-                                    MethodTypeDesc.of(ConstantDescs.CD_void, CD_BLENDED_NOISE, ConstantDescs.CD_int,
-                                            CD_INT_ARR, ConstantDescs.CD_int, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            cb.aload(this.paramBindings);
+                            cb.aload(this.paramNoiseChunk);
+                            cb.aload(this.lHoistArr);
+                            cb.invokevirtual(this.thisCd, "evalColumnPre" + c, MTD_EVAL_COL_PRE);
                         }
-                        default -> {}
+                    } else {
+                        for (IrNode h : this.hoistNodes) {
+                            emitRawNode(h, false);
+                            cb.dstore(h.hoistedLocal);
+                            if (h.cseValueLocal >= 0) {
+                                cb.dload(h.hoistedLocal);
+                                cb.dstore(h.cseValueLocal);
+                            }
+                        }
+                    }
+                    for (int slot = 0; slot < this.colSliceNodes.size(); slot++) {
+                        IrNode cs = this.colSliceNodes.get(slot);
+                        cb.loadConstant(slot);
+                        cb.iload(P_COUNT);
+                        cb.invokestatic(CD_SUPPORT, "borrowColScratch",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, ConstantDescs.CD_int));
+                        cb.astore(cs.colSliceArrayLocal);
+                        switch (cs) {
+                            case IrNoise n -> {
+                                loadBinding(n.noiseConstSlot, CD_NORMAL_NOISE);
+                                cb.iload(this.lBx); cb.i2d(); cb.loadConstant(n.xzScale); cb.dmul();
+                                cb.aload(P_BY);
+                                cb.loadConstant(n.yScale);
+                                cb.iload(this.lBz); cb.i2d(); cb.loadConstant(n.xzScale); cb.dmul();
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumn",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                                                CD_INT_ARR, ConstantDescs.CD_double, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            }
+                            case IrShiftedNoise sn -> {
+                                loadBinding(sn.noiseConstSlot, CD_NORMAL_NOISE);
+                                if (sn.scaleAfterShift) {
+                                    cb.iload(this.lBx); cb.i2d(); emitUseNode(sn.sx); cb.dadd(); cb.loadConstant(sn.xzScale); cb.dmul();
+                                } else {
+                                    cb.iload(this.lBx); cb.i2d(); cb.loadConstant(sn.xzScale); cb.dmul(); emitUseNode(sn.sx); cb.dadd();
+                                }
+                                cb.aload(P_BY);
+                                cb.loadConstant(sn.yScale);
+                                if (sn.scaleAfterShift) {
+                                    cb.iload(this.lBz); cb.i2d(); emitUseNode(sn.sz); cb.dadd(); cb.loadConstant(sn.xzScale); cb.dmul();
+                                } else {
+                                    cb.iload(this.lBz); cb.i2d(); cb.loadConstant(sn.xzScale); cb.dmul(); emitUseNode(sn.sz); cb.dadd();
+                                }
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumn",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                                                CD_INT_ARR, ConstantDescs.CD_double, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            }
+                            case IrShift sh -> {
+                                loadBinding(sh.noiseConstSlot, CD_NORMAL_NOISE);
+                                cb.iload(this.lBx); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
+                                cb.aload(P_BY);
+                                cb.iload(this.lBz); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_SUPPORT, "sampleShiftColumn",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                                                CD_INT_ARR, ConstantDescs.CD_double, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            }
+                            case IrBlendedNoise bn -> {
+                                loadBinding(bn.constSlot, CD_BLENDED_NOISE);
+                                cb.iload(this.lBx);
+                                cb.aload(P_BY);
+                                cb.iload(this.lBz);
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_SUPPORT, "sampleBlendedNoiseColumn",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_BLENDED_NOISE, ConstantDescs.CD_int,
+                                                CD_INT_ARR, ConstantDescs.CD_int, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            }
+                            default -> {}
+                        }
+                        if (this.lBranchCols >= 0) {
+                            cb.aload(this.lBranchCols);
+                            cb.loadConstant(slot);
+                            cb.aload(cs.colSliceArrayLocal);
+                            cb.aastore();
+                        }
                     }
                 }
-                cb.goto_(donePre);
-                cb.labelBinding(notConstCol);
+            } else if (!this.hoistNodes.isEmpty() || !this.colSliceNodes.isEmpty()) {
+                Label donePre = cb.newLabel();
                 if (!this.hoistNodes.isEmpty()) {
                     cb.iload(this.lCanQuartHoist);
                     Label skipCellHoist = cb.newLabel();
@@ -1985,13 +2775,11 @@ public final class NoiseJit {
                     cb.iconst_0(); cb.istore(this.lBy);
                     cb.aload(P_BZ); cb.iconst_0(); cb.iaload(); cb.istore(this.lBz);
                     for (IrNode h : this.hoistNodes) {
-                        if (h.quartInvariant) {
-                            emitRawNode(h, false);
-                            cb.dstore(h.hoistedLocal);
-                            if (h.cseValueLocal >= 0) {
-                                cb.dload(h.hoistedLocal);
-                                cb.dstore(h.cseValueLocal);
-                            }
+                        emitRawNode(h, false);
+                        cb.dstore(h.hoistedLocal);
+                        if (h.cseValueLocal >= 0) {
+                            cb.dload(h.hoistedLocal);
+                            cb.dstore(h.cseValueLocal);
                         }
                     }
                     cb.labelBinding(skipCellHoist);
@@ -2003,6 +2791,13 @@ public final class NoiseJit {
                     for (int slot = 0; slot < this.colSliceNodes.size(); slot++) {
                         IrNode cs = this.colSliceNodes.get(slot);
                         if (cs instanceof IrNoise n) {
+                            Label skip2D = null;
+                            if (n.yScale == 0.0D) {
+                                skip2D = cb.newLabel();
+                                cb.iload(P_COUNT);
+                                cb.bipush(8);
+                                cb.if_icmplt(skip2D);
+                            }
                             cb.loadConstant(slot);
                             cb.iload(P_COUNT);
                             cb.invokestatic(CD_SUPPORT, "borrowColScratch",
@@ -2021,7 +2816,23 @@ public final class NoiseJit {
                                             CD_INT_ARR, CD_INT_ARR, CD_INT_ARR,
                                             ConstantDescs.CD_double, ConstantDescs.CD_double,
                                             CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            if (this.lBranchCols >= 0) {
+                                cb.aload(this.lBranchCols);
+                                cb.loadConstant(slot);
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.aastore();
+                            }
+                            if (skip2D != null) {
+                                cb.labelBinding(skip2D);
+                            }
                         } else if (cs instanceof IrShift sh) {
+                            Label skip2D = null;
+                            if (sh.kind != 2) {
+                                skip2D = cb.newLabel();
+                                cb.iload(P_COUNT);
+                                cb.bipush(8);
+                                cb.if_icmplt(skip2D);
+                            }
                             cb.loadConstant(slot);
                             cb.iload(P_COUNT);
                             cb.invokestatic(CD_SUPPORT, "borrowColScratch",
@@ -2031,12 +2842,80 @@ public final class NoiseJit {
                             cb.aload(P_BX);
                             cb.aload(P_BY);
                             cb.aload(P_BZ);
+                            if (sh.kind == 0) {
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_NOISE_JIT, "sampleShiftABatchInt",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE,
+                                                CD_INT_ARR, CD_INT_ARR, CD_INT_ARR,
+                                                CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            } else if (sh.kind == 1) {
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_NOISE_JIT, "sampleShiftBBatchInt",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE,
+                                                CD_INT_ARR, CD_INT_ARR, CD_INT_ARR,
+                                                CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            } else {
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.iload(P_COUNT);
+                                cb.invokestatic(CD_SUPPORT, "sampleShiftBatchInt",
+                                        MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE,
+                                                CD_INT_ARR, CD_INT_ARR, CD_INT_ARR,
+                                                CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            }
+                            if (this.lBranchCols >= 0) {
+                                cb.aload(this.lBranchCols);
+                                cb.loadConstant(slot);
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.aastore();
+                            }
+                            if (skip2D != null) {
+                                cb.labelBinding(skip2D);
+                            }
+                        } else if (cs instanceof IrShiftedNoise sn) {
+                            Label skip2D = cb.newLabel();
+                            cb.iload(P_COUNT);
+                            cb.bipush(8);
+                            cb.if_icmplt(skip2D);
+                            cb.loadConstant(slot);
+                            cb.iload(P_COUNT);
+                            cb.invokestatic(CD_SUPPORT, "borrowColScratch",
+                                    MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, ConstantDescs.CD_int));
+                            cb.astore(cs.colSliceArrayLocal);
+                            loadBinding(sn.noiseConstSlot, CD_NORMAL_NOISE);
+                            cb.aload(P_BX);
+                            cb.aload(P_BZ);
+                            if (sn.sx.colSliceArrayLocal >= 0) {
+                                cb.aload(sn.sx.colSliceArrayLocal);
+                                cb.dconst_0();
+                            } else {
+                                cb.aconst_null();
+                                cb.loadConstant(((IrConst) sn.sx).val);
+                            }
+                            if (sn.sz.colSliceArrayLocal >= 0) {
+                                cb.aload(sn.sz.colSliceArrayLocal);
+                                cb.dconst_0();
+                            } else {
+                                cb.aconst_null();
+                                cb.loadConstant(((IrConst) sn.sz).val);
+                            }
+                            cb.loadConstant(sn.xzScale);
+                            if (sn.scaleAfterShift) cb.iconst_1(); else cb.iconst_0();
                             cb.aload(cs.colSliceArrayLocal);
                             cb.iload(P_COUNT);
-                            cb.invokestatic(CD_SUPPORT, "sampleShiftBatchInt",
+                            cb.invokestatic(CD_NOISE_JIT, "sampleShiftedNoise2DBatch",
                                     MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE,
-                                            CD_INT_ARR, CD_INT_ARR, CD_INT_ARR,
-                                            CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                                            CD_INT_ARR, CD_INT_ARR, CD_DOUBLE_ARR, ConstantDescs.CD_double,
+                                            CD_DOUBLE_ARR, ConstantDescs.CD_double, ConstantDescs.CD_double,
+                                            ConstantDescs.CD_boolean, CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                            if (this.lBranchCols >= 0) {
+                                cb.aload(this.lBranchCols);
+                                cb.loadConstant(slot);
+                                cb.aload(cs.colSliceArrayLocal);
+                                cb.aastore();
+                            }
+                            cb.labelBinding(skip2D);
                         }
                     }
                 }
@@ -2067,8 +2946,10 @@ public final class NoiseJit {
                 cb.iload(this.lCanCellLerp);
                 Label skipVoxelFrac = cb.newLabel();
                 cb.ifeq(skipVoxelFrac);
-                cb.iload(this.lUseCellArr);
-                cb.ifne(skipVoxelFrac);
+                if (this.lUseCellArr >= 0) {
+                    cb.iload(this.lUseCellArr);
+                    cb.ifne(skipVoxelFrac);
+                }
                 cb.iload(this.lBx); cb.iload(this.lCellStartX); cb.isub(); cb.i2d(); cb.dload(this.lInvCw); cb.dmul(); cb.dstore(this.lTx);
                 cb.iload(this.lBy); cb.iload(this.lCellStartY); cb.isub(); cb.i2d(); cb.dload(this.lInvCh); cb.dmul(); cb.dstore(this.lTy);
                 cb.iload(this.lBz); cb.iload(this.lCellStartZ); cb.isub(); cb.i2d(); cb.dload(this.lInvCw); cb.dmul(); cb.dstore(this.lTz);
@@ -2078,6 +2959,9 @@ public final class NoiseJit {
             // Precompute unconditional shared CSE nodes once for this voxel in topological order
             for (IrNode n : this.topoOrder) {
                 if (n.cseValueLocal >= 0 && n.unconditional) {
+                    if (this.columnOnly && (n.hoistedLocal >= 0 || n.hoistArrayIdx >= 0)) {
+                        continue;
+                    }
                     emitNodeWithHoistCheck(n);
                     cb.dstore(n.cseValueLocal);
                 }
@@ -2092,6 +2976,9 @@ public final class NoiseJit {
             cb.iinc(this.lIdx, 1);
             cb.goto_(loopTop);
             cb.labelBinding(loopEnd);
+            if (!this.outlinedArms.isEmpty()) {
+                cb.invokestatic(CD_NOISE_JIT, "releaseBranchCols", MethodTypeDesc.of(ConstantDescs.CD_void));
+            }
             cb.return_();
         }
 
@@ -2124,6 +3011,12 @@ public final class NoiseJit {
         private void emitNodeWithHoistCheck(IrNode n) {
             if (n.colSliceArrayLocal >= 0) {
                 if (n.unconditional) {
+                    if (this.columnOnly) {
+                        cb.aload(n.colSliceArrayLocal);
+                        cb.iload(this.lIdx);
+                        cb.daload();
+                        return;
+                    }
                     cb.aload(n.colSliceArrayLocal);
                     Label notCol = cb.newLabel();
                     Label done = cb.newLabel();
@@ -2137,34 +3030,27 @@ public final class NoiseJit {
                     cb.labelBinding(done);
                     return;
                 }
-                cb.iload(P_CONST_Y_COL);
-                Label notCol = cb.newLabel();
                 Label haveArr = cb.newLabel();
-                Label done = cb.newLabel();
-                cb.ifeq(notCol);
                 cb.aload(n.colSliceArrayLocal);
                 cb.ifnonnull(haveArr);
-                cb.loadConstant(n.colSliceSlot);
-                cb.iload(P_COUNT);
-                cb.invokestatic(CD_SUPPORT, "borrowColScratch",
-                        MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, ConstantDescs.CD_int));
-                cb.astore(n.colSliceArrayLocal);
                 switch (n) {
                     case IrNoise nn -> {
+                        cb.loadConstant(n.colSliceSlot);
                         loadBinding(nn.noiseConstSlot, CD_NORMAL_NOISE);
                         cb.iload(this.lBx); cb.i2d(); cb.loadConstant(nn.xzScale); cb.dmul();
                         cb.aload(P_BY);
                         cb.iload(this.lIdx);
                         cb.loadConstant(nn.yScale);
                         cb.iload(this.lBz); cb.i2d(); cb.loadConstant(nn.xzScale); cb.dmul();
-                        cb.aload(n.colSliceArrayLocal);
                         cb.iload(P_COUNT);
-                        cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumnRange",
-                                MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                        cb.invokestatic(CD_SUPPORT, "fillLazyNormalCol",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, CD_NORMAL_NOISE, ConstantDescs.CD_double,
                                         CD_INT_ARR, ConstantDescs.CD_int, ConstantDescs.CD_double, ConstantDescs.CD_double,
-                                        CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                                        ConstantDescs.CD_int));
+                        cb.astore(n.colSliceArrayLocal);
                     }
                     case IrShiftedNoise sn -> {
+                        cb.loadConstant(n.colSliceSlot);
                         loadBinding(sn.noiseConstSlot, CD_NORMAL_NOISE);
                         if (sn.scaleAfterShift) {
                             cb.iload(this.lBx); cb.i2d(); emitUseNode(sn.sx); cb.dadd(); cb.loadConstant(sn.xzScale); cb.dmul();
@@ -2179,38 +3065,40 @@ public final class NoiseJit {
                         } else {
                             cb.iload(this.lBz); cb.i2d(); cb.loadConstant(sn.xzScale); cb.dmul(); emitUseNode(sn.sz); cb.dadd();
                         }
-                        cb.aload(n.colSliceArrayLocal);
                         cb.iload(P_COUNT);
-                        cb.invokestatic(CD_SUPPORT, "sampleNormalNoiseColumnRange",
-                                MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                        cb.invokestatic(CD_SUPPORT, "fillLazyNormalCol",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, CD_NORMAL_NOISE, ConstantDescs.CD_double,
                                         CD_INT_ARR, ConstantDescs.CD_int, ConstantDescs.CD_double, ConstantDescs.CD_double,
-                                        CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                                        ConstantDescs.CD_int));
+                        cb.astore(n.colSliceArrayLocal);
                     }
                     case IrShift sh -> {
+                        cb.loadConstant(n.colSliceSlot);
                         loadBinding(sh.noiseConstSlot, CD_NORMAL_NOISE);
                         cb.iload(this.lBx); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
                         cb.aload(P_BY);
                         cb.iload(this.lIdx);
                         cb.iload(this.lBz); cb.i2d(); cb.loadConstant(0.25D); cb.dmul();
-                        cb.aload(n.colSliceArrayLocal);
                         cb.iload(P_COUNT);
-                        cb.invokestatic(CD_SUPPORT, "sampleShiftColumnRange",
-                                MethodTypeDesc.of(ConstantDescs.CD_void, CD_NORMAL_NOISE, ConstantDescs.CD_double,
+                        cb.invokestatic(CD_SUPPORT, "fillLazyShiftCol",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, CD_NORMAL_NOISE, ConstantDescs.CD_double,
                                         CD_INT_ARR, ConstantDescs.CD_int, ConstantDescs.CD_double,
-                                        CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                                        ConstantDescs.CD_int));
+                        cb.astore(n.colSliceArrayLocal);
                     }
                     case IrBlendedNoise bn -> {
+                        cb.loadConstant(n.colSliceSlot);
                         loadBinding(bn.constSlot, CD_BLENDED_NOISE);
                         cb.iload(this.lBx);
                         cb.aload(P_BY);
                         cb.iload(this.lIdx);
                         cb.iload(this.lBz);
-                        cb.aload(n.colSliceArrayLocal);
                         cb.iload(P_COUNT);
-                        cb.invokestatic(CD_SUPPORT, "sampleBlendedNoiseColumnRange",
-                                MethodTypeDesc.of(ConstantDescs.CD_void, CD_BLENDED_NOISE, ConstantDescs.CD_int,
+                        cb.invokestatic(CD_SUPPORT, "fillLazyBlendedCol",
+                                MethodTypeDesc.of(CD_DOUBLE_ARR, ConstantDescs.CD_int, CD_BLENDED_NOISE, ConstantDescs.CD_int,
                                         CD_INT_ARR, ConstantDescs.CD_int, ConstantDescs.CD_int,
-                                        CD_DOUBLE_ARR, ConstantDescs.CD_int));
+                                        ConstantDescs.CD_int));
+                        cb.astore(n.colSliceArrayLocal);
                     }
                     default -> {}
                 }
@@ -2218,18 +3106,20 @@ public final class NoiseJit {
                 cb.aload(n.colSliceArrayLocal);
                 cb.iload(this.lIdx);
                 cb.daload();
-                cb.goto_(done);
-                cb.labelBinding(notCol);
-                emitRawNode(n, true);
-                cb.labelBinding(done);
+                return;
+            }
+            if (this.splitColumn && n.hoistArrayIdx >= 0 && this.lHoistArr >= 0) {
+                cb.aload(this.lHoistArr);
+                cb.loadConstant(n.hoistArrayIdx);
+                cb.daload();
                 return;
             }
             if (n.hoistedLocal >= 0) {
-                cb.iload(P_CONST_Y_COL);
-                if (n.quartInvariant) {
-                    cb.iload(this.lCanQuartHoist);
-                    cb.ior();
+                if (this.columnOnly) {
+                    cb.dload(n.hoistedLocal);
+                    return;
                 }
+                cb.iload(this.lCanQuartHoist);
                 Label notHoisted = cb.newLabel();
                 Label done = cb.newLabel();
                 cb.ifeq(notHoisted);
@@ -2355,16 +3245,27 @@ public final class NoiseJit {
                             MethodTypeDesc.of(ConstantDescs.CD_double, CD_OBJECT, ConstantDescs.CD_int, ConstantDescs.CD_int));
                 }
                 case IrNoiseInterpolator ni -> {
-                    Label notPreFilled = cb.newLabel();
+                    if (this.inBranchMethod || this.lInterpCorners == null) {
+                        loadBinding(ni.bindingSlot, CD_OBJECT);
+                        cb.aload(this.paramNoiseChunk);
+                        cb.iload(this.lBx); cb.iload(this.lBy); cb.iload(this.lBz);
+                        cb.invokestatic(CD_SUPPORT, "sampleInterpolatorPoint",
+                                MethodTypeDesc.of(ConstantDescs.CD_double, CD_OBJECT, CD_NOISE_CHUNK,
+                                        ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int));
+                        break;
+                    }
                     Label slowPath = cb.newLabel();
                     Label done = cb.newLabel();
-                    cb.aload(this.lInterpCellArr[ni.interpOrdinal]);
-                    cb.ifnull(notPreFilled);
-                    cb.aload(this.lInterpCellArr[ni.interpOrdinal]);
-                    cb.iload(this.lIdx);
-                    cb.daload();
-                    cb.goto_(done);
-                    cb.labelBinding(notPreFilled);
+                    if (this.lInterpCellArr != null) {
+                        Label notPreFilled = cb.newLabel();
+                        cb.aload(this.lInterpCellArr[ni.interpOrdinal]);
+                        cb.ifnull(notPreFilled);
+                        cb.aload(this.lInterpCellArr[ni.interpOrdinal]);
+                        cb.iload(this.lIdx);
+                        cb.daload();
+                        cb.goto_(done);
+                        cb.labelBinding(notPreFilled);
+                    }
                     cb.iload(this.lCanCellLerp);
                     cb.ifeq(slowPath);
                     cb.dload(this.lTx);
@@ -2382,7 +3283,7 @@ public final class NoiseJit {
                     cb.goto_(done);
                     cb.labelBinding(slowPath);
                     loadBinding(ni.bindingSlot, CD_OBJECT);
-                    cb.aload(P_NOISE_CHUNK);
+                    cb.aload(this.paramNoiseChunk);
                     cb.iload(this.lBx); cb.iload(this.lBy); cb.iload(this.lBz);
                     cb.invokestatic(CD_SUPPORT, "sampleInterpolatorPoint",
                             MethodTypeDesc.of(ConstantDescs.CD_double, CD_OBJECT, CD_NOISE_CHUNK,
@@ -2396,13 +3297,31 @@ public final class NoiseJit {
                     cb.ifne(done);
                     int tmp = cb.allocateLocal(TypeKind.DOUBLE);
                     cb.dstore(tmp);
-                    cb.aload(P_NOISE_CHUNK);
+                    cb.aload(this.paramNoiseChunk);
                     cb.iload(this.lBx); cb.iload(this.lBy); cb.iload(this.lBz);
                     cb.dload(tmp);
                     cb.invokestatic(CD_SUPPORT, "blendDensity",
                             MethodTypeDesc.of(ConstantDescs.CD_double, CD_NOISE_CHUNK,
                                     ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_double));
                     cb.labelBinding(done);
+                }
+                case IrWeirdScaledSampler ws -> {
+                    emitChild(ws.in, allowCseChildren);
+                    cb.loadConstant(ws.mapperKind);
+                    cb.invokestatic(CD_NOISE_JIT, "weirdScale",
+                            MethodTypeDesc.of(ConstantDescs.CD_double, ConstantDescs.CD_double, ConstantDescs.CD_int));
+                    int qLoc = cb.allocateLocal(TypeKind.DOUBLE);
+                    cb.dstore(qLoc);
+                    loadBinding(ws.noiseConstSlot, CD_NORMAL_NOISE);
+                    cb.iload(this.lBx); cb.i2d(); cb.dload(qLoc); cb.ddiv();
+                    cb.iload(this.lBy); cb.i2d(); cb.dload(qLoc); cb.ddiv();
+                    cb.iload(this.lBz); cb.i2d(); cb.dload(qLoc); cb.ddiv();
+                    cb.invokestatic(CD_SUPPORT, "sampleNormalNoise",
+                            MethodTypeDesc.of(ConstantDescs.CD_double, CD_NORMAL_NOISE,
+                                    ConstantDescs.CD_double, ConstantDescs.CD_double, ConstantDescs.CD_double));
+                    cb.invokestatic(CD_MATH, "abs", MethodTypeDesc.of(ConstantDescs.CD_double, ConstantDescs.CD_double));
+                    cb.dload(qLoc);
+                    cb.dmul();
                 }
                 case IrBlendMarker bm -> {
                     cb.iload(this.lBlenderEmpty);
@@ -2412,7 +3331,7 @@ public final class NoiseJit {
                     if (bm.isAlpha) cb.dconst_1(); else cb.dconst_0();
                     cb.goto_(done);
                     cb.labelBinding(doSlow);
-                    cb.aload(P_NOISE_CHUNK);
+                    cb.aload(this.paramNoiseChunk);
                     cb.iload(this.lBx); cb.iload(this.lBy); cb.iload(this.lBz);
                     loadBinding(bm.bindingSlot, CD_DF);
                     cb.invokestatic(CD_SUPPORT, bm.isAlpha ? "blendAlpha" : "blendOffset",
@@ -2455,21 +3374,90 @@ public final class NoiseJit {
                             MethodTypeDesc.of(ConstantDescs.CD_double, CD_DF,
                                     ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int));
                 }
+                case IrEndIsland ei -> {
+                    loadConst(ei.constSlot, CD_DF);
+                    cb.iload(this.lBx); cb.iload(this.lBy); cb.iload(this.lBz);
+                    cb.invokestatic(CD_SUPPORT, "evalFallback",
+                            MethodTypeDesc.of(ConstantDescs.CD_double, CD_DF,
+                                    ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int));
+                }
                 default -> cb.dconst_0();
             }
         }
 
         private void emitChild(IrNode child, boolean allowCse) {
+            if (this.inBranchMethod && child != this.root) {
+                Integer nestedArm = this.outlinedArmIdx.get(child);
+                if (nestedArm != null) {
+                    emitOutlinedBranchCall(nestedArm);
+                    return;
+                }
+                if (child.colSliceSlot >= 0 && child.unconditional && this.lBranchCols >= 0) {
+                    cb.aload(this.lBranchCols);
+                    cb.loadConstant(child.colSliceSlot);
+                    cb.aaload();
+                    Label miss = cb.newLabel();
+                    Label done = cb.newLabel();
+                    cb.dup();
+                    cb.ifnull(miss);
+                    cb.iload(this.lIdx);
+                    cb.daload();
+                    cb.goto_(done);
+                    cb.labelBinding(miss);
+                    cb.pop();
+                    emitRawNode(child, false);
+                    cb.labelBinding(done);
+                    return;
+                }
+                if (child.hoistArrayIdx >= 0 && this.lHoistArr >= 0) {
+                    cb.aload(this.lHoistArr);
+                    cb.loadConstant(child.hoistArrayIdx);
+                    cb.daload();
+                    return;
+                }
+            }
             if (allowCse) {
                 emitUseNode(child);
             } else {
                 // Pre-loop hoisted evaluation: also allow reading any already-hoisted child
-                if (child.hoistedLocal >= 0 && child != this.root) {
+                if (this.splitColumn && child.hoistArrayIdx >= 0 && this.lHoistArr >= 0 && child != this.root) {
+                    cb.aload(this.lHoistArr);
+                    cb.loadConstant(child.hoistArrayIdx);
+                    cb.daload();
+                } else if (!this.inBranchMethod && child.hoistedLocal >= 0 && child != this.root) {
                     cb.dload(child.hoistedLocal);
                 } else {
                     emitRawNode(child, false);
                 }
             }
+        }
+
+        private void emitOutlinedBranchCall(int armIdx) {
+            cb.aload(0);
+            cb.iload(this.lIdx);
+            cb.iload(this.lBx);
+            cb.iload(this.lBy);
+            cb.iload(this.lBz);
+            cb.aload(this.paramBindings);
+            cb.aload(this.paramNoiseChunk);
+            if (this.lHoistArr >= 0) {
+                cb.aload(this.lHoistArr);
+            } else {
+                cb.aconst_null();
+            }
+            cb.aload(this.lBranchCols);
+            cb.invokevirtual(this.thisCd, this.outlinedPrefix + armIdx, MTD_BRANCH);
+        }
+
+        private void emitBranchArm(IrNode arm, boolean allowCse) {
+            if (!this.outlinedArms.isEmpty()) {
+                Integer armIdx = this.outlinedArmIdx.get(arm);
+                if (armIdx != null) {
+                    emitOutlinedBranchCall(armIdx);
+                    return;
+                }
+            }
+            emitChild(arm, allowCse);
         }
 
         private void emitMappedOp(int typeOrd) {
@@ -2607,10 +3595,10 @@ public final class NoiseJit {
             cb.loadConstant(rc.maxExc);
             cb.dcmpg();
             cb.ifge(outRange);
-            emitChild(rc.inRange, allowCse);
+            emitBranchArm(rc.inRange, allowCse);
             cb.goto_(done);
             cb.labelBinding(outRange);
-            emitChild(rc.outRange, allowCse);
+            emitBranchArm(rc.outRange, allowCse);
             cb.labelBinding(done);
         }
 
@@ -2625,11 +3613,11 @@ public final class NoiseJit {
                 cb.loadConstant(is.thresholds[i]);
                 cb.dcmpg();
                 cb.ifge(next);
-                emitChild(is.branches[i], allowCse);
+                emitBranchArm(is.branches[i], allowCse);
                 cb.goto_(done);
                 cb.labelBinding(next);
             }
-            emitChild(is.branches[is.branches.length - 1], allowCse);
+            emitBranchArm(is.branches[is.branches.length - 1], allowCse);
             cb.labelBinding(done);
         }
 
@@ -2745,7 +3733,7 @@ public final class NoiseJit {
         }
 
         private void loadBinding(int slot, ClassDesc type) {
-            cb.aload(P_BINDINGS);
+            cb.aload(this.paramBindings);
             cb.loadConstant(slot);
             cb.aaload();
             if (!CD_OBJECT.equals(type)) {

@@ -2,6 +2,7 @@ package com.chunking.engine.scheduler;
 
 import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.base.core.ChunkEngine;
+import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,7 +19,7 @@ import java.util.function.Supplier;
 // sharing with AreaLock for 2-8+ workers.
 public final class TaskQueue {
     private static final int BUCKET_COUNT = 64;
-    private static final ThreadLocal<CompletableFuture<?>> CAPTURED_STAGE_FUTURE = new ThreadLocal<>();
+    private static final ThreadLocal<CompletableFuture<?>[]> CAPTURED_STAGE_FUTURE = ThreadLocal.withInitial(() -> new CompletableFuture<?>[1]);
 
     private static final class PaddedAtomicLong extends AtomicLong {
         @SuppressWarnings("unused")
@@ -45,17 +46,63 @@ public final class TaskQueue {
 
     private static final class HeadlessTask<T> implements Runnable {
         final Supplier<T> work;
+        final Supplier<CompletableFuture<T>> asyncWork;
         final CompletableFuture<T> future;
         final Executor pool;
 
         HeadlessTask(Supplier<T> work, CompletableFuture<T> future, Executor pool) {
             this.work = work;
+            this.asyncWork = null;
+            this.future = future;
+            this.pool = pool;
+        }
+
+        HeadlessTask(Supplier<CompletableFuture<T>> asyncWork, CompletableFuture<T> future, Executor pool, boolean async) {
+            this.work = null;
+            this.asyncWork = asyncWork;
             this.future = future;
             this.pool = pool;
         }
 
         @Override
         public void run() {
+            if (this.asyncWork != null) {
+                CompletableFuture<T> inner = null;
+                Throwable error = null;
+                try {
+                    inner = this.asyncWork.get();
+                } catch (Throwable t) {
+                    error = t;
+                } finally {
+                    IN_FLIGHT.decrementAndGet();
+                    if (FrameGuard.get().hasActiveClientFrames()) {
+                        WorkerPool.recordCurrentWorkerAllocation();
+                    }
+                }
+                if (error != null) {
+                    this.future.completeExceptionally(error);
+                } else if (inner == null) {
+                    this.future.complete(null);
+                } else if (inner.isDone()) {
+                    completeFromDone(inner, this.future);
+                } else {
+                    inner.whenComplete((res, err) -> {
+                        if (err != null) {
+                            this.future.completeExceptionally(err);
+                        } else {
+                            this.future.complete(res);
+                        }
+                    });
+                }
+                if (this.pool != null) {
+                    if (NON_EMPTY_MASK.get() != 0L) {
+                        pump(this.pool);
+                    } else if (ChunkEngine.get().featureLock().activeDispatchedCount() < ModConfig.WORLDGEN_WORKERS) {
+                        ChunkEngine.get().featureLock().pumpPending();
+                    }
+                }
+                return;
+            }
             T result = null;
             Throwable error = null;
             try {
@@ -64,6 +111,9 @@ public final class TaskQueue {
                 error = t;
             } finally {
                 IN_FLIGHT.decrementAndGet();
+                if (FrameGuard.get().hasActiveClientFrames()) {
+                    WorkerPool.recordCurrentWorkerAllocation();
+                }
             }
             if (error != null) {
                 this.future.completeExceptionally(error);
@@ -72,6 +122,8 @@ public final class TaskQueue {
             }
             if (NON_EMPTY_MASK.get() != 0L && this.pool != null) {
                 pump(this.pool);
+            } else if (ChunkEngine.get().featureLock().activeDispatchedCount() < ModConfig.WORLDGEN_WORKERS) {
+                ChunkEngine.get().featureLock().pumpPending();
             }
         }
     }
@@ -81,6 +133,7 @@ public final class TaskQueue {
         final int chunkZ;
         final int statusRank;
         final Supplier<T> work;
+        final Supplier<CompletableFuture<T>> asyncWork;
         final CompletableFuture<T> future;
         Executor pool;
 
@@ -89,6 +142,16 @@ public final class TaskQueue {
             this.chunkZ = chunkZ;
             this.statusRank = statusRank;
             this.work = work;
+            this.asyncWork = null;
+            this.future = future;
+        }
+
+        PrioritizedTask(int chunkX, int chunkZ, int statusRank, Supplier<CompletableFuture<T>> asyncWork, CompletableFuture<T> future, boolean async) {
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+            this.statusRank = statusRank;
+            this.work = null;
+            this.asyncWork = asyncWork;
             this.future = future;
         }
 
@@ -96,6 +159,43 @@ public final class TaskQueue {
         public void run() {
             Executor exec = this.pool;
             this.pool = null;
+            if (this.asyncWork != null) {
+                CompletableFuture<T> inner = null;
+                Throwable error = null;
+                try {
+                    inner = this.asyncWork.get();
+                } catch (Throwable t) {
+                    error = t;
+                } finally {
+                    IN_FLIGHT.decrementAndGet();
+                    if (FrameGuard.get().hasActiveClientFrames()) {
+                        WorkerPool.recordCurrentWorkerAllocation();
+                    }
+                }
+                if (error != null) {
+                    this.future.completeExceptionally(error);
+                } else if (inner == null) {
+                    this.future.complete(null);
+                } else if (inner.isDone()) {
+                    completeFromDone(inner, this.future);
+                } else {
+                    inner.whenComplete((res, err) -> {
+                        if (err != null) {
+                            this.future.completeExceptionally(err);
+                        } else {
+                            this.future.complete(res);
+                        }
+                    });
+                }
+                if (exec != null) {
+                    if (NON_EMPTY_MASK.get() != 0L) {
+                        pump(exec);
+                    } else if (ChunkEngine.get().featureLock().activeDispatchedCount() < ModConfig.WORLDGEN_WORKERS) {
+                        ChunkEngine.get().featureLock().pumpPending();
+                    }
+                }
+                return;
+            }
             T result = null;
             Throwable error = null;
             try {
@@ -104,6 +204,9 @@ public final class TaskQueue {
                 error = t;
             } finally {
                 IN_FLIGHT.decrementAndGet();
+                if (FrameGuard.get().hasActiveClientFrames()) {
+                    WorkerPool.recordCurrentWorkerAllocation();
+                }
             }
             if (error != null) {
                 this.future.completeExceptionally(error);
@@ -111,8 +214,22 @@ public final class TaskQueue {
                 this.future.complete(result);
             }
             if (exec != null) {
-                pump(exec);
+                if (NON_EMPTY_MASK.get() != 0L) {
+                    pump(exec);
+                } else if (ChunkEngine.get().featureLock().activeDispatchedCount() < ModConfig.WORLDGEN_WORKERS) {
+                    ChunkEngine.get().featureLock().pumpPending();
+                }
             }
+        }
+    }
+
+    private static <T> void completeFromDone(CompletableFuture<T> inner, CompletableFuture<T> outer) {
+        try {
+            outer.complete(inner.join());
+        } catch (java.util.concurrent.CompletionException ce) {
+            outer.completeExceptionally(ce.getCause() != null ? ce.getCause() : ce);
+        } catch (Throwable t) {
+            outer.completeExceptionally(t);
         }
     }
 
@@ -124,6 +241,7 @@ public final class TaskQueue {
     private static final AtomicInteger QUEUED_COUNT = new PaddedAtomicInteger();
     private static final AtomicInteger PUMP_WIP = new PaddedAtomicInteger();
     private static final AtomicBoolean REBALANCING = new PaddedAtomicBoolean(false);
+    private static volatile boolean urgentRebalancePending = false;
 
     // Single-owner scratch buffers guarded exclusively by REBALANCING CAS
     private static final ArrayList<PrioritizedTask<?>> REBALANCE_STAY = new ArrayList<>(64);
@@ -136,6 +254,147 @@ public final class TaskQueue {
     private static volatile int lastRebalanceCz = Integer.MIN_VALUE;
     private static volatile int lastRebalanceDirCode = Integer.MIN_VALUE;
     private static volatile long lastRebalanceNs = 0L;
+    public static final long NO_URGENT_CHUNK = Long.MIN_VALUE;
+
+    private static final Object URGENT_LOCK = new Object();
+    private static final long[] URGENT_STACK = new long[16];
+    private static int urgentStackTop = 0;
+    private static final AtomicInteger URGENT_DEPTH = new PaddedAtomicInteger();
+    private static final AtomicInteger MANAGED_BLOCK_WAITERS = new PaddedAtomicInteger();
+    private static final AtomicLong PENDING_URGENT_PACKED = new PaddedAtomicLong(NO_URGENT_CHUNK);
+    private static volatile long urgentChunkPacked = NO_URGENT_CHUNK;
+
+    private static final ThreadLocal<int[]> RELEASE_REMOVED_COUNT = ThreadLocal.withInitial(() -> new int[2]);
+
+    public static void beginReleaseCount() {
+        int[] s = RELEASE_REMOVED_COUNT.get();
+        s[0] = 0;
+        s[1] = 1;
+    }
+
+    public static void addReleaseRemoved(int n) {
+        int[] s = RELEASE_REMOVED_COUNT.get();
+        if (s[1] != 0) {
+            s[0] += n;
+        }
+    }
+
+    public static int endReleaseCount() {
+        int[] s = RELEASE_REMOVED_COUNT.get();
+        int r = s[0];
+        s[0] = 0;
+        s[1] = 0;
+        return r;
+    }
+
+    public static boolean hasUrgentChunk() {
+        return URGENT_DEPTH.get() > 0 && urgentChunkPacked != NO_URGENT_CHUNK;
+    }
+
+    public static void enterManagedBlockWait() {
+        MANAGED_BLOCK_WAITERS.incrementAndGet();
+    }
+
+    public static void exitManagedBlockWait() {
+        MANAGED_BLOCK_WAITERS.updateAndGet(v -> v > 0 ? v - 1 : 0);
+    }
+
+    public static boolean isServerBlockedOnChunks() {
+        return MANAGED_BLOCK_WAITERS.get() > 0;
+    }
+
+    public static long urgentChunkPacked() {
+        return URGENT_DEPTH.get() > 0 ? urgentChunkPacked : NO_URGENT_CHUNK;
+    }
+
+    public static int urgentChunkX() {
+        long p = urgentChunkPacked();
+        return p == NO_URGENT_CHUNK ? Integer.MIN_VALUE : ChunkPos.getX(p);
+    }
+
+    public static int urgentChunkZ() {
+        long p = urgentChunkPacked();
+        return p == NO_URGENT_CHUNK ? Integer.MIN_VALUE : ChunkPos.getZ(p);
+    }
+
+    public static void recordSyncChunkCandidate(int cx, int cz) {
+        PENDING_URGENT_PACKED.set(ChunkPos.pack(cx, cz));
+    }
+
+    public static void clearPendingSyncChunkCandidate() {
+        PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
+    }
+
+    public static boolean enterUrgentManagedBlock() {
+        long packed = PENDING_URGENT_PACKED.getAndSet(NO_URGENT_CHUNK);
+        if (packed == NO_URGENT_CHUNK) {
+            return false;
+        }
+        synchronized (URGENT_LOCK) {
+            if (urgentStackTop < URGENT_STACK.length) {
+                URGENT_STACK[urgentStackTop] = packed;
+            }
+            urgentStackTop++;
+            urgentChunkPacked = packed;
+            URGENT_DEPTH.set(urgentStackTop);
+        }
+        try {
+            if (QUEUED_COUNT.get() > 4) {
+                triggerRebalance(true);
+            }
+            wakeIfQueued();
+            ChunkEngine.get().workerPool().executor().execute(() -> ChunkEngine.get().featureLock().pumpPending());
+            FrameGuard.get().wakeDispatchers();
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private static void triggerRebalance(boolean urgent) {
+        if (!REBALANCING.compareAndSet(false, true)) {
+            if (urgent) {
+                urgentRebalancePending = true;
+            }
+            return;
+        }
+        try {
+            ChunkEngine.get().workerPool().executor().execute(() -> {
+                try {
+                    rebalanceBuckets();
+                } finally {
+                    REBALANCING.set(false);
+                    while (urgentRebalancePending && REBALANCING.compareAndSet(false, true)) {
+                        urgentRebalancePending = false;
+                        try {
+                            rebalanceBuckets();
+                        } finally {
+                            REBALANCING.set(false);
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            REBALANCING.set(false);
+        }
+    }
+
+    public static void exitUrgentManagedBlock() {
+        synchronized (URGENT_LOCK) {
+            if (urgentStackTop > 0) {
+                urgentStackTop--;
+            }
+            if (urgentStackTop <= 0) {
+                urgentStackTop = 0;
+                URGENT_DEPTH.set(0);
+                PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
+                urgentChunkPacked = NO_URGENT_CHUNK;
+            } else {
+                int idx = Math.min(urgentStackTop - 1, URGENT_STACK.length - 1);
+                urgentChunkPacked = URGENT_STACK[idx];
+                URGENT_DEPTH.set(urgentStackTop);
+            }
+        }
+    }
 
     static {
         for (int i = 0; i < BUCKET_COUNT; i++) {
@@ -152,16 +411,25 @@ public final class TaskQueue {
         lastRebalanceCz = Integer.MIN_VALUE;
         lastRebalanceDirCode = Integer.MIN_VALUE;
         lastRebalanceNs = 0L;
+        synchronized (URGENT_LOCK) {
+            urgentStackTop = 0;
+            URGENT_DEPTH.set(0);
+            MANAGED_BLOCK_WAITERS.set(0);
+            PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
+            urgentChunkPacked = NO_URGENT_CHUNK;
+            urgentRebalancePending = false;
+        }
     }
 
     public static void captureStageFuture(CompletableFuture<?> future) {
-        CAPTURED_STAGE_FUTURE.set(future);
+        CAPTURED_STAGE_FUTURE.get()[0] = future;
     }
 
     public static CompletableFuture<?> pollCapturedStageFuture() {
-        CompletableFuture<?> f = CAPTURED_STAGE_FUTURE.get();
+        CompletableFuture<?>[] box = CAPTURED_STAGE_FUTURE.get();
+        CompletableFuture<?> f = box[0];
         if (f != null) {
-            CAPTURED_STAGE_FUTURE.remove();
+            box[0] = null;
         }
         return f;
     }
@@ -223,6 +491,25 @@ public final class TaskQueue {
             int statusRank,
             MoveTracker.PlayerMotion[] motions
     ) {
+        long up = urgentChunkPacked();
+        boolean urgent = up != NO_URGENT_CHUNK;
+        if (urgent) {
+            int ux = ChunkPos.getX(up);
+            int uz = ChunkPos.getZ(up);
+            long cheb = Math.max(Math.abs((long) chunkX - (long) ux), Math.abs((long) chunkZ - (long) uz));
+            if (cheb == 0L) {
+                return 0;
+            }
+            if (cheb == 1L) {
+                return 1;
+            }
+            if (cheb <= 3L) {
+                return Math.min(5, 2 + Math.max(0, (7 - statusRank) / 2));
+            }
+            if (cheb <= 8L) {
+                return Math.min(11, 6 + Math.max(0, (7 - statusRank) / 2));
+            }
+        }
         double bestEff = 63.0D;
         if (motions == null || motions.length == 0) {
             int ax = spawnAnchorX;
@@ -251,9 +538,12 @@ public final class TaskQueue {
             }
         }
         int ringBucket = bestEff <= 24.0D
-                ? Math.max(0, (int) Math.round(bestEff)) * 2
+                ? Math.max(0, (int) Math.round(bestEff * 2.0D))
                 : Math.min(55, 48 + (int) Math.round((bestEff - 24.0D) * 0.175D));
         int bucket = ringBucket + Math.max(0, 7 - statusRank);
+        if (urgent) {
+            return Math.min(BUCKET_COUNT - 1, Math.max(12, bucket + 12));
+        }
         return Math.max(0, Math.min(BUCKET_COUNT - 1, bucket));
     }
 
@@ -267,7 +557,8 @@ public final class TaskQueue {
             return;
         }
         long now = System.nanoTime();
-        if (lastRebalanceCx != Integer.MIN_VALUE && (now - lastRebalanceNs) < 400_000_000L) {
+        long debounceNs = primary.speedXZ >= 2.5D ? 200_000_000L : 400_000_000L;
+        if (lastRebalanceCx != Integer.MIN_VALUE && (now - lastRebalanceNs) < debounceNs) {
             return;
         }
         int pcx = ((int) Math.floor(primary.x)) >> 4;
@@ -281,6 +572,7 @@ public final class TaskQueue {
             return;
         }
         if (lastRebalanceCx != Integer.MIN_VALUE
+                && dirCode == lastRebalanceDirCode
                 && Math.abs(pcx - lastRebalanceCx) < 2
                 && Math.abs(pcz - lastRebalanceCz) < 2) {
             return;
@@ -290,20 +582,7 @@ public final class TaskQueue {
         lastRebalanceDirCode = dirCode;
         lastRebalanceNs = now;
 
-        if (!REBALANCING.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            ChunkEngine.get().workerPool().executor().execute(() -> {
-                try {
-                    rebalanceBuckets();
-                } finally {
-                    REBALANCING.set(false);
-                }
-            });
-        } catch (Throwable ignored) {
-            REBALANCING.set(false);
-        }
+        triggerRebalance(false);
     }
 
     private static void rebalanceBuckets() {
@@ -407,26 +686,49 @@ public final class TaskQueue {
 
         if (NON_EMPTY_MASK.get() == 0L) {
             int cap = effectiveUpstreamCap();
-            if (headless) {
-                if (IN_FLIGHT.incrementAndGet() <= cap) {
-                    return dispatchHeadless(work, pool);
-                }
-                IN_FLIGHT.decrementAndGet();
-            } else {
-                int cur = IN_FLIGHT.get();
-                if (cur < cap && IN_FLIGHT.compareAndSet(cur, cur + 1)) {
-                    return dispatchHeadless(work, pool);
-                }
+            int cur = IN_FLIGHT.get();
+            if (cur < cap && IN_FLIGHT.compareAndSet(cur, cur + 1)) {
+                return dispatchHeadless(work, pool);
             }
         }
 
         // Headless fallback bypasses computeBucket and spawnAnchorX/Z churn while keeping stage-completion bias.
-        int bucket = headless
+        int bucket = (headless && !hasUrgentChunk())
                 ? Math.max(0, Math.min(BUCKET_COUNT - 1, 7 - statusRank))
                 : computeBucket(chunkX, chunkZ, statusRank, motions);
         CompletableFuture<T> future = new CompletableFuture<>();
         QUEUED_COUNT.incrementAndGet();
         BUCKETS[bucket].offer(new PrioritizedTask<>(chunkX, chunkZ, statusRank, work, future));
+        setBucketBit(bucket);
+        pump(pool);
+        return future;
+    }
+
+    public static <T> CompletableFuture<T> submitFuture(
+            int chunkX,
+            int chunkZ,
+            int statusRank,
+            Supplier<CompletableFuture<T>> asyncWork,
+            Executor pool
+    ) {
+        MoveTracker.PlayerMotion[] motions =
+                ChunkEngine.get().velocityTracker().getAnyActiveMotions();
+        boolean headless = (motions == null || motions.length == 0);
+
+        if (NON_EMPTY_MASK.get() == 0L) {
+            int cap = effectiveUpstreamCap();
+            int cur = IN_FLIGHT.get();
+            if (cur < cap && IN_FLIGHT.compareAndSet(cur, cur + 1)) {
+                return dispatchHeadlessFuture(asyncWork, pool);
+            }
+        }
+
+        int bucket = (headless && !hasUrgentChunk())
+                ? Math.max(0, Math.min(BUCKET_COUNT - 1, 7 - statusRank))
+                : computeBucket(chunkX, chunkZ, statusRank, motions);
+        CompletableFuture<T> future = new CompletableFuture<>();
+        QUEUED_COUNT.incrementAndGet();
+        BUCKETS[bucket].offer(new PrioritizedTask<>(chunkX, chunkZ, statusRank, asyncWork, future, true));
         setBucketBit(bucket);
         pump(pool);
         return future;
@@ -441,6 +743,26 @@ public final class TaskQueue {
             future.completeExceptionally(submitError);
         }
         return future;
+    }
+
+    private static <T> CompletableFuture<T> dispatchHeadlessFuture(
+            Supplier<CompletableFuture<T>> asyncWork,
+            Executor pool
+    ) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        try {
+            pool.execute(new HeadlessTask<>(asyncWork, future, pool, true));
+        } catch (Throwable submitError) {
+            IN_FLIGHT.decrementAndGet();
+            future.completeExceptionally(submitError);
+        }
+        return future;
+    }
+
+    public static void wakeIfQueued() {
+        if (hasQueuedWork()) {
+            pump(ChunkEngine.get().workerPool().executor());
+        }
     }
 
     private static PrioritizedTask<?> pollHighestPriority() {
@@ -465,19 +787,27 @@ public final class TaskQueue {
 
     private static int effectiveUpstreamCap() {
         int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
+        if (hasUrgentChunk() || isServerBlockedOnChunks()) {
+            return workers;
+        }
         int activeFeatures = ChunkEngine.get().featureLock().activeDispatchedCount();
         FrameGuard gov = FrameGuard.get();
         int govCap = gov.inFlightCap(workers);
         if (activeFeatures == 0) {
             return govCap;
         }
+        if (govCap < workers) {
+            // Enforce a true combined concurrency ceiling during active client throttling.
+            return Math.max(1, govCap - activeFeatures);
+        }
         int reserved = Math.max(1, reservedUpstreamWorkers(workers));
         if (!gov.hasActiveClientFrames() && !TickBudget.hasOnlinePlayers()) {
             int headroom = Math.max(4, workers / 2);
             return Math.max(reserved, workers - activeFeatures + headroom);
         }
-        int cap = Math.max(reserved, workers - activeFeatures + reserved);
-        return gov.level() == FrameGuard.Level.SEVERE ? Math.min(govCap, cap) : cap;
+        int headroom = Math.max(2, reserved + 1);
+        int cap = Math.max(reserved + 1, workers - activeFeatures + headroom);
+        return gov.level() == FrameGuard.Level.SEVERE ? Math.min(govCap, cap) : Math.max(cap, govCap - activeFeatures);
     }
 
     public static void onFeatureReleased(Executor pool) {
@@ -487,6 +817,11 @@ public final class TaskQueue {
     }
 
     private static void pump(Executor pool) {
+        // Race-free fast exit: enqueue sets NON_EMPTY_MASK before calling pump, and task
+        // completion decrements IN_FLIGHT before reading NON_EMPTY_MASK.
+        if (NON_EMPTY_MASK.get() == 0L || IN_FLIGHT.get() >= effectiveUpstreamCap()) {
+            return;
+        }
         if (PUMP_WIP.getAndIncrement() != 0) {
             return;
         }

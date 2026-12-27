@@ -129,11 +129,20 @@ static CHUNKING_FORCEINLINE ColumnXZ prepare_column_xz(
 
 // ---- 3. Normal Perlin noise ----
 
+CHUNKING_EXPORT int32_t chunking_normal_col_abi_version() {
+    return 2;
+}
+
 CHUNKING_EXPORT void chunking_avx2_normal_col(
     const OctaveDesc* octs, int32_t numOctaves,
-    double xFixed, const int32_t* by, double yScale, double zFixed,
-    double* out, int32_t count
+    double xFixed, const int32_t* by, int32_t startIdx, double yScale, double zFixed,
+    double* out, int32_t totalCount
 ) {
+    if (startIdx < 0) startIdx = 0;
+    const int32_t count = totalCount - startIdx;
+    if (count <= 0) return;
+    by += startIdx;
+    out += startIdx;
     for (int32_t i = 0; i < count; i++) out[i] = 0.0;
     for (int32_t o = 0; o < numOctaves; o++) {
         const OctaveDesc& od = octs[o];

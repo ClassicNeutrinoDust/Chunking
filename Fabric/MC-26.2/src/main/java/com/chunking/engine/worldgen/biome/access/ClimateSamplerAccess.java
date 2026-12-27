@@ -9,6 +9,14 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 public interface ClimateSamplerAccess {
     boolean chunking$fillBiomesColumnFast(ChunkAccess chunkAccess, ClimateRTreeAccess<Holder<Biome>> biomeTree);
 
+    default Object[] chunking$fillBiomesToGrid(ChunkAccess chunkAccess, ClimateRTreeAccess<Holder<Biome>> biomeTree) {
+        return null;
+    }
+
+    default Object[] chunking$fillTerraBlenderBiomesToGrid(ChunkAccess chunkAccess, Climate.ParameterList<?> tbParams) {
+        return null;
+    }
+
     default boolean chunking$fillTerraBlenderBiomesColumnFast(ChunkAccess chunkAccess, Climate.ParameterList<?> tbParams) {
         return false;
     }

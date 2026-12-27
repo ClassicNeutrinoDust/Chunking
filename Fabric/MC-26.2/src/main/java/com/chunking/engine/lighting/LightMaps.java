@@ -4,6 +4,7 @@ import it.unimi.dsi.fastutil.HashCommon;
 import net.minecraft.world.level.chunk.DataLayer;
 
 import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 
 // Single-writer, optimistic-read primitive-key hash tables for visible lighting snapshots. All
 // mutations occur strictly under StampedLock#writeLock() inside
@@ -17,6 +18,20 @@ public final class LightMaps {
     private static final int INITIAL_CAP = 64;
 
     private LightMaps() {}
+
+    // Returns a fresh 2048-byte snapshot without calling getData() on homogenous layers,
+    // which in vanilla allocates an all-zero array before filling it and risks a visibility race.
+    public static byte[] snapshotDataLayerBytes(DataLayer layer) {
+        if (layer.isDefinitelyHomogenous()) {
+            byte[] bytes = new byte[DataLayer.SIZE];
+            int val = layer.get(0, 0, 0) & 0xF;
+            if (val != 0) {
+                Arrays.fill(bytes, (byte) ((val << 4) | val));
+            }
+            return bytes;
+        }
+        return layer.getData().clone();
+    }
 
     public static final class ObjTable {
         private static final class State {
@@ -137,15 +152,24 @@ public final class LightMaps {
                 return;
             }
             if (ks.length > INITIAL_CAP && this.size < (ks.length >>> 3)) {
-                ObjTable shrunk = new ObjTable(Math.max(INITIAL_CAP, ks.length >>> 1));
+                int newCap = Math.max(INITIAL_CAP, ks.length >>> 1);
+                State shrunk = new State(newCap);
+                long[] sks = shrunk.keys;
+                Object[] svs = shrunk.vals;
+                int sm = shrunk.mask;
                 for (int i = 0; i < ks.length; i++) {
                     long k = ks[i];
                     if (k != 0L && k != key) {
-                        shrunk.insertFresh(k, vs[i]);
+                        int p = ((int) HashCommon.mix(k)) & sm;
+                        while (sks[p] != 0L) {
+                            p = (p + 1) & sm;
+                        }
+                        sks[p] = k;
+                        svs[p] = vs[i];
                     }
                 }
                 VarHandle.releaseFence();
-                this.state = shrunk.state;
+                this.state = shrunk;
                 return;
             }
             while (true) {
@@ -328,15 +352,24 @@ public final class LightMaps {
                 return;
             }
             if (ks.length > INITIAL_CAP && this.size < (ks.length >>> 3)) {
-                IntTable shrunk = new IntTable(Math.max(INITIAL_CAP, ks.length >>> 1), this.defaultReturnValue);
+                int newCap = Math.max(INITIAL_CAP, ks.length >>> 1);
+                State shrunk = new State(newCap);
+                long[] sks = shrunk.keys;
+                int[] svs = shrunk.vals;
+                int sm = shrunk.mask;
                 for (int i = 0; i < ks.length; i++) {
                     long k = ks[i];
                     if (k != 0L && k != key) {
-                        shrunk.insertFresh(k, vs[i]);
+                        int p = ((int) HashCommon.mix(k)) & sm;
+                        while (sks[p] != 0L) {
+                            p = (p + 1) & sm;
+                        }
+                        sks[p] = k;
+                        svs[p] = vs[i];
                     }
                 }
                 VarHandle.releaseFence();
-                this.state = shrunk.state;
+                this.state = shrunk;
                 return;
             }
             while (true) {

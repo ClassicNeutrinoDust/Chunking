@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
@@ -35,6 +36,30 @@ import java.util.RandomAccess;
 // inside processBlockInfos.
 @Mixin(StructureTemplate.class)
 public abstract class StructureTemplateMixin {
+    @Unique
+    private static final ClassValue<Boolean> CHUNKING$UNSAFE_PROCESSOR = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            if (cls.getName().contains("FormationsStructureProcessor")) {
+                return Boolean.TRUE;
+            }
+            try {
+                Class<?> decl = cls.getMethod(
+                        "finalizeProcessing",
+                        ServerLevelAccessor.class,
+                        BlockPos.class,
+                        BlockPos.class,
+                        List.class,
+                        List.class,
+                        StructurePlaceSettings.class
+                ).getDeclaringClass();
+                return decl != StructureProcessor.class;
+            } catch (NoSuchMethodException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
     @Shadow
     @Final
     @Mutable
@@ -103,7 +128,8 @@ public abstract class StructureTemplateMixin {
         }
         List<StructureProcessor> processors = settings.getProcessors();
         for (int i = 0, n = processors.size(); i < n; i++) {
-            if (processors.get(i).evaluatesEntirePieceState()) {
+            StructureProcessor proc = processors.get(i);
+            if (proc.evaluatesEntirePieceState() || CHUNKING$UNSAFE_PROCESSOR.get(proc.getClass())) {
                 return blocks;
             }
         }
@@ -125,6 +151,12 @@ public abstract class StructureTemplateMixin {
     ) {
         List<StructureProcessor> procList = settings.getProcessors();
         int procCount = procList.size();
+        for (int i = 0; i < procCount; i++) {
+            StructureProcessor proc = procList.get(i);
+            if (proc.evaluatesEntirePieceState() || CHUNKING$UNSAFE_PROCESSOR.get(proc.getClass())) {
+                return original.call(level, origin, pivot, settings, blocks);
+            }
+        }
         int blockCount = blocks.size();
         if (blockCount == 0 && procCount == 0) {
             return new ArrayList<>(0);
@@ -158,8 +190,9 @@ public abstract class StructureTemplateMixin {
         int oy = origin.getY();
         int oz = origin.getZ();
 
-        List<StructureTemplate.StructureBlockInfo> processed = new ArrayList<>(blockCount);
-        List<StructureTemplate.StructureBlockInfo> rawOut = procs != null ? new ArrayList<>(blockCount) : null;
+        int initialCap = (cullByBB && blockCount > 64) ? 64 : blockCount;
+        List<StructureTemplate.StructureBlockInfo> processed = new ArrayList<>(initialCap);
+        List<StructureTemplate.StructureBlockInfo> rawOut = procs != null ? new ArrayList<>(initialCap) : null;
 
         boolean randomAccess = blocks instanceof RandomAccess;
         Iterator<StructureTemplate.StructureBlockInfo> it = randomAccess ? null : blocks.iterator();

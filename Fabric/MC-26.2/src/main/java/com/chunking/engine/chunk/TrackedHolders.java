@@ -215,6 +215,194 @@ public final class TrackedHolders<V> extends Long2ObjectLinkedOpenHashMap<V> {
         };
     }
 
+    @Override
+    public it.unimi.dsi.fastutil.longs.LongSortedSet keySet() {
+        it.unimi.dsi.fastutil.longs.LongSortedSet base = super.keySet();
+        return new it.unimi.dsi.fastutil.longs.AbstractLongSortedSet() {
+            @Override
+            public it.unimi.dsi.fastutil.longs.LongBidirectionalIterator iterator() {
+                final it.unimi.dsi.fastutil.longs.LongBidirectionalIterator it = base.iterator();
+                return new it.unimi.dsi.fastutil.longs.LongBidirectionalIterator() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public long nextLong() { return it.nextLong(); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public long previousLong() { return it.previousLong(); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override
+            public it.unimi.dsi.fastutil.longs.LongBidirectionalIterator iterator(long fromElement) {
+                final it.unimi.dsi.fastutil.longs.LongBidirectionalIterator it = base.iterator(fromElement);
+                return new it.unimi.dsi.fastutil.longs.LongBidirectionalIterator() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public long nextLong() { return it.nextLong(); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public long previousLong() { return it.previousLong(); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override public it.unimi.dsi.fastutil.longs.LongComparator comparator() { return base.comparator(); }
+            @Override public it.unimi.dsi.fastutil.longs.LongSortedSet subSet(long from, long to) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.subSet(from, to);
+            }
+            @Override public it.unimi.dsi.fastutil.longs.LongSortedSet headSet(long to) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.headSet(to);
+            }
+            @Override public it.unimi.dsi.fastutil.longs.LongSortedSet tailSet(long from) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.tailSet(from);
+            }
+            @Override public long firstLong() { return base.firstLong(); }
+            @Override public long lastLong() { return base.lastLong(); }
+            @Override public boolean contains(long k) { return base.contains(k); }
+            @Override public boolean remove(long k) {
+                boolean removed = base.remove(k);
+                if (removed) {
+                    TrackedHolders.this.pendingDeltas.put(k, REMOVED);
+                }
+                return removed;
+            }
+            @Override public int size() { return base.size(); }
+            @Override public void clear() { TrackedHolders.this.clear(); }
+        };
+    }
+
+    private Long2ObjectMap.Entry<V> wrapEntry(Long2ObjectMap.Entry<V> delegate) {
+        return new Long2ObjectMap.Entry<>() {
+            @Override public long getLongKey() { return delegate.getLongKey(); }
+            @Override public V getValue() { return delegate.getValue(); }
+            @Override public V setValue(V value) {
+                V prev = delegate.setValue(value);
+                TrackedHolders.this.fullSyncRequired = true;
+                return prev;
+            }
+            @Override public boolean equals(Object o) { return delegate.equals(o); }
+            @Override public int hashCode() { return delegate.hashCode(); }
+        };
+    }
+
+    @Override
+    public FastSortedEntrySet<V> long2ObjectEntrySet() {
+        FastSortedEntrySet<V> base = super.long2ObjectEntrySet();
+        return new FastSortedEntrySet<>() {
+            @Override
+            public it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<Long2ObjectMap.Entry<V>> fastIterator() {
+                final var it = base.fastIterator();
+                return new it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<>() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public Long2ObjectMap.Entry<V> next() { return wrapEntry(it.next()); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public Long2ObjectMap.Entry<V> previous() { return wrapEntry(it.previous()); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override
+            public it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<Long2ObjectMap.Entry<V>> fastIterator(Long2ObjectMap.Entry<V> from) {
+                final var it = base.fastIterator(from);
+                return new it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<>() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public Long2ObjectMap.Entry<V> next() { return wrapEntry(it.next()); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public Long2ObjectMap.Entry<V> previous() { return wrapEntry(it.previous()); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override
+            public it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<Long2ObjectMap.Entry<V>> iterator() {
+                final var it = base.iterator();
+                return new it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<>() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public Long2ObjectMap.Entry<V> next() { return wrapEntry(it.next()); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public Long2ObjectMap.Entry<V> previous() { return wrapEntry(it.previous()); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override
+            public it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<Long2ObjectMap.Entry<V>> iterator(Long2ObjectMap.Entry<V> from) {
+                final var it = base.iterator(from);
+                return new it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator<>() {
+                    @Override public boolean hasNext() { return it.hasNext(); }
+                    @Override public Long2ObjectMap.Entry<V> next() { return wrapEntry(it.next()); }
+                    @Override public boolean hasPrevious() { return it.hasPrevious(); }
+                    @Override public Long2ObjectMap.Entry<V> previous() { return wrapEntry(it.previous()); }
+                    @Override public void remove() {
+                        it.remove();
+                        TrackedHolders.this.fullSyncRequired = true;
+                    }
+                };
+            }
+            @Override public java.util.Comparator<? super Long2ObjectMap.Entry<V>> comparator() { return base.comparator(); }
+            @Override public it.unimi.dsi.fastutil.objects.ObjectSortedSet<Long2ObjectMap.Entry<V>> subSet(Long2ObjectMap.Entry<V> a, Long2ObjectMap.Entry<V> b) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.subSet(a, b);
+            }
+            @Override public it.unimi.dsi.fastutil.objects.ObjectSortedSet<Long2ObjectMap.Entry<V>> headSet(Long2ObjectMap.Entry<V> b) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.headSet(b);
+            }
+            @Override public it.unimi.dsi.fastutil.objects.ObjectSortedSet<Long2ObjectMap.Entry<V>> tailSet(Long2ObjectMap.Entry<V> a) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.tailSet(a);
+            }
+            @Override public Long2ObjectMap.Entry<V> first() { return base.first(); }
+            @Override public Long2ObjectMap.Entry<V> last() { return base.last(); }
+            @Override public int size() { return base.size(); }
+            @Override public boolean isEmpty() { return base.isEmpty(); }
+            @Override public boolean contains(Object o) { return base.contains(o); }
+            @Override public Object[] toArray() { return base.toArray(); }
+            @Override public <T> T[] toArray(T[] a) { return base.toArray(a); }
+            @Override public boolean add(Long2ObjectMap.Entry<V> e) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.add(e);
+            }
+            @Override public boolean remove(Object o) {
+                boolean removed = base.remove(o);
+                if (removed) {
+                    TrackedHolders.this.fullSyncRequired = true;
+                }
+                return removed;
+            }
+            @Override public boolean containsAll(java.util.Collection<?> c) { return base.containsAll(c); }
+            @Override public boolean addAll(java.util.Collection<? extends Long2ObjectMap.Entry<V>> c) {
+                TrackedHolders.this.fullSyncRequired = true;
+                return base.addAll(c);
+            }
+            @Override public boolean retainAll(java.util.Collection<?> c) {
+                boolean changed = base.retainAll(c);
+                if (changed) {
+                    TrackedHolders.this.fullSyncRequired = true;
+                }
+                return changed;
+            }
+            @Override public boolean removeAll(java.util.Collection<?> c) {
+                boolean changed = base.removeAll(c);
+                if (changed) {
+                    TrackedHolders.this.fullSyncRequired = true;
+                }
+                return changed;
+            }
+            @Override public void clear() { TrackedHolders.this.clear(); }
+        };
+    }
+
     @SuppressWarnings("unchecked")
     public void flushTo(
             Long2ObjectLinkedOpenHashMap<V> visibleMap,

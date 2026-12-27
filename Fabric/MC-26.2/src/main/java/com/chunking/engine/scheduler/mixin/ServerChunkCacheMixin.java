@@ -5,6 +5,7 @@ import com.chunking.engine.base.core.ChunkEngine;
 import com.chunking.engine.scheduler.mixin.accessor.ChunkMapAccessor;
 import com.chunking.engine.scheduler.FrameGuard;
 import com.chunking.engine.scheduler.MoveTracker;
+import com.chunking.engine.scheduler.PostLoadGuard;
 import com.chunking.engine.scheduler.TaskQueue;
 import com.chunking.engine.scheduler.TickBudget;
 import com.chunking.engine.lighting.access.ChunkHolderLightAccess;
@@ -23,7 +24,9 @@ import net.minecraft.server.level.Ticket;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
@@ -35,6 +38,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 import java.util.Set;
@@ -43,7 +47,7 @@ import java.util.function.BooleanSupplier;
 
 // Coalesces off-thread light updates, budgets between-tick pollTask draining under load, and pulses
 // sub-tick chunk streaming when tick headroom is healthy.
-@Mixin(ServerChunkCache.class)
+@Mixin(value = ServerChunkCache.class, priority = 1100)
 public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, DistanceCoalesceAccess {
     private static final long HOLDER_MAP_UPDATE_INTERVAL_NS = 50_000_000L;  // 50 ms
     private static final long BG_DISTANCE_UPDATE_INTERVAL_NS = 12_000_000L; // 12 ms coalescing in pollTask()
@@ -156,6 +160,48 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
         this.chunking$lastDistanceUpdateNs = 0L;
     }
 
+    @Unique
+    private int chunking$inSyncGetChunkDepth;
+
+    @Inject(
+            method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;",
+            at = @At("HEAD"),
+            cancellable = true
+    )
+    private void chunking$shortCircuitReEntrantPostLoad(
+            int chunkX, int chunkZ, ChunkStatus leastStatus, boolean create, CallbackInfoReturnable<ChunkAccess> cir
+    ) {
+        if (PostLoadGuard.isAnyActive()) {
+            LevelChunk active = PostLoadGuard.getActive(this.level, chunkX, chunkZ);
+            if (active != null) {
+                cir.setReturnValue(active);
+                return;
+            }
+        }
+        if (create && Thread.currentThread() == this.mainThread) {
+            this.chunking$inSyncGetChunkDepth++;
+            ChunkHolder holder = this.getVisibleChunkIfPresent(ChunkPos.pack(chunkX, chunkZ));
+            if (holder == null || holder.getChunkIfPresentUnchecked(leastStatus) == null) {
+                TaskQueue.recordSyncChunkCandidate(chunkX, chunkZ);
+            }
+        }
+    }
+
+    @Inject(
+            method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;",
+            at = @At("RETURN")
+    )
+    private void chunking$clearSyncChunkCandidateOnReturn(
+            int chunkX, int chunkZ, ChunkStatus leastStatus, boolean create, CallbackInfoReturnable<ChunkAccess> cir
+    ) {
+        if (create && Thread.currentThread() == this.mainThread) {
+            if (this.chunking$inSyncGetChunkDepth > 0) {
+                this.chunking$inSyncGetChunkDepth--;
+            }
+            TaskQueue.clearPendingSyncChunkCandidate();
+        }
+    }
+
     @Redirect(
             method = "getChunkFutureMainThread",
             at = @At(
@@ -171,6 +217,25 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
             if (this.chunking$syncChunkWaitDepth > 0) {
                 this.chunking$syncChunkWaitDepth--;
             }
+        }
+    }
+
+    @Inject(method = "getChunkFutureMainThread", at = @At("RETURN"))
+    private void chunking$registerUrgentBlockedChunk(
+            int chunkX,
+            int chunkZ,
+            net.minecraft.world.level.chunk.status.ChunkStatus targetStatus,
+            boolean create,
+            CallbackInfoReturnable<java.util.concurrent.CompletableFuture<net.minecraft.server.level.ChunkResult<ChunkAccess>>> cir
+    ) {
+        if (!create || Thread.currentThread() != this.mainThread || this.chunking$inSyncGetChunkDepth <= 0) {
+            return;
+        }
+        java.util.concurrent.CompletableFuture<?> future = cir.getReturnValue();
+        if (future != null && !future.isDone()) {
+            com.chunking.engine.scheduler.TaskQueue.recordSyncChunkCandidate(chunkX, chunkZ);
+        } else {
+            com.chunking.engine.scheduler.TaskQueue.clearPendingSyncChunkCandidate();
         }
     }
 
@@ -210,12 +275,15 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
                     true, effectiveMs, gov.isServerTickPressured(), gov.level());
             long tickStart = this.chunking$tickStartNs;
             long tickElapsedNs = tickStart != 0L ? (System.nanoTime() - tickStart) : 0L;
-            int minTasks = (effectiveMs >= 35.0D || gov.level() == FrameGuard.Level.SEVERE) ? 2 : 4;
+            int minTasks = (effectiveMs >= 42.0D || gov.level() == FrameGuard.Level.SEVERE)
+                    ? 1
+                    : (effectiveMs >= 30.0D || gov.isServerTickPressured() ? 2 : 6);
+            boolean overWall = tickElapsedNs >= TICK_WALL_YIELD_NS
+                    && (tickElapsedNs >= 46_000_000L || this.chunking$pollDrainNsThisTick >= 2_500_000L);
             if (tickStart != 0L
                     && tickElapsedNs < 120_000_000L
                     && this.chunking$pollTasksThisTick >= minTasks
-                    && (this.chunking$pollDrainNsThisTick >= drainBudgetNs
-                    || tickElapsedNs >= TICK_WALL_YIELD_NS)) {
+                    && (this.chunking$pollDrainNsThisTick >= drainBudgetNs || overWall)) {
                 return false;
             }
         }
@@ -248,13 +316,10 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
                         this.chunking$lastSubTickStreamNs = now;
                         shouldStream = true;
                     } else if (clientActive
-                            && tickHealthy
-                            && gov.level() == FrameGuard.Level.CALM
+                            && gov.level() != FrameGuard.Level.SEVERE
                             && !gov.isInFrameHitch()
-                            && !gov.isClientRenderPipelineBusy()
-                            && gov.clientRenderLoad() < 0.40F
                             && !gov.isInitialWorldLoadWindow()
-                            && TickBudget.lastRecordedTickMs() <= 20.0D
+                            && TickBudget.lastRecordedTickMs() <= 26.0D
                             && now - this.chunking$lastSubTickStreamNs >= CLIENT_SUB_TICK_STREAM_INTERVAL_NS
                             && chunking$hasFastMovingPlayer()) {
                         this.chunking$lastSubTickStreamNs = now;
@@ -278,6 +343,7 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
                             }
                             ServerPlayer player = players.get((startIdx + i) % players.size());
                             if (player == null || player.connection == null
+                                    || player.connection.chunkSender == null
                                     || player.hasDisconnected() || player.isRemoved()) {
                                 continue;
                             }
@@ -361,14 +427,12 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
             try {
                 boolean isClient = ModConfig.isClientEnvironment();
                 int targetPrio = isClient
-                        ? Thread.NORM_PRIORITY
+                        ? (Boolean.parseBoolean(System.getProperty("chunking.client_render_boost", "false"))
+                                ? Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1)
+                                : Thread.NORM_PRIORITY)
                         : Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2);
                 Thread.currentThread().setPriority(targetPrio);
-                if (isClient) {
-                    com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
-                } else {
-                    com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
-                }
+                com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
             } catch (Throwable ignored) {
             }
         }
@@ -422,13 +486,16 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
         double tickMs = (now - this.chunking$tickStartNs) / 1_000_000.0D;
         MinecraftServer server = this.level.getServer();
         if (server != null) {
-            TickBudget.recordDimensionTickMs(server.getTickCount(), tickMs);
+            int tickCount = server.getTickCount();
+            TickBudget.recordDimensionTickMs(tickCount, tickMs);
+            if (tickMs > 25.0D) {
+                FrameGuard.get().onServerTickSpikeCheck(tickCount, tickMs);
+            }
         } else {
             TickBudget.recordLastTickMs(tickMs);
-        }
-        double recordedMs = TickBudget.lastRecordedTickMs();
-        if (recordedMs > 25.0D) {
-            FrameGuard.get().onServerTickSpikeCheck(recordedMs);
+            if (tickMs > 25.0D) {
+                FrameGuard.get().onServerTickSpikeCheck(tickMs);
+            }
         }
     }
 }

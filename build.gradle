@@ -26,6 +26,7 @@ repositories {
 
 loom {
     splitEnvironmentSourceSets()
+    accessWidenerPath = file("src/main/resources/chunking.accesswidener")
     mods {
         "chunking" {
             sourceSet sourceSets.main
@@ -35,9 +36,11 @@ loom {
     runs {
         client {
             vmArg "--enable-native-access=ALL-UNNAMED"
-            vmArg "-Xms4G"
-            vmArg "-Xmx4G"
+            vmArg "-Xms6G"
+            vmArg "-Xmx6G"
             vmArg "-XX:+UseZGC"
+            
+           
             System.getProperties().stringPropertyNames().each { String prop ->
                 if (prop.startsWith("chunking.")) {
                     vmArg "-D${prop}=" + System.getProperty(prop)
@@ -97,6 +100,9 @@ tasks.register('chunkingRegressionTest', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.chunking.engine.EngineTests'
     jvmArgs '-ea', '--enable-native-access=ALL-UNNAMED', '-Xms4G', '-Xmx4G'
+    if (System.getProperty('chunking.threading_detector') != null) {
+        systemProperty 'chunking.threading_detector', System.getProperty('chunking.threading_detector')
+    }
 }
 
 tasks.register('chunkyBenchmark', JavaExec) {

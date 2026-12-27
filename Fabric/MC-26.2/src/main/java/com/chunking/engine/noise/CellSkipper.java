@@ -54,6 +54,19 @@ public final class CellSkipper {
     private static final byte OP_SQUEEZE = 19;
     private static final byte OP_INVERT = 20;
     private static final byte OP_MOD_BOUND = 21;
+    private static final byte OP_INTERVAL_SELECT = 22;
+
+    private static final class IntervalSelectAux {
+        final int inputIdx;
+        final double[] thresholds;
+        final int[] branchIndices;
+
+        IntervalSelectAux(int inputIdx, double[] thresholds, int[] branchIndices) {
+            this.inputIdx = inputIdx;
+            this.thresholds = thresholds;
+            this.branchIndices = branchIndices;
+        }
+    }
 
     private static final byte BEARD_EMPTY = 0;
     private static final byte BEARD_UNBOUNDED = 1;
@@ -487,6 +500,10 @@ public final class CellSkipper {
                                 || (baseZ + cwM1) < bb[off + 2] || baseZ > bb[off + 5]) {
                             los[i] = 0.0D;
                             his[i] = 0.0D;
+                        } else if (auxs[i] instanceof BeardifierAccess ba
+                                && !ba.chunking$intersectsBox(baseX, startY, baseZ, baseX + cwM1, endY, baseZ + cwM1)) {
+                            los[i] = 0.0D;
+                            his[i] = 0.0D;
                         } else {
                             los[i] = pA[i];
                             his[i] = pB[i];
@@ -510,12 +527,22 @@ public final class CellSkipper {
                     double top01 = c001 + tMax * (c011 - c001);
                     double top10 = c100 + tMax * (c110 - c100);
                     double top11 = c101 + tMax * (c111 - c101);
+                    // Tighten X/Z corners to [0, (cw-1)/cw] matching Y tightening.
+                    double txMax = cwM1 > 0 ? ((double) cwM1 / (double) (cwM1 + 1)) : 1.0D;
+                    double b10 = c000 + txMax * (c100 - c000);
+                    double b11 = c001 + txMax * (c101 - c001);
+                    double u10 = top00 + txMax * (top10 - top00);
+                    double u11 = top01 + txMax * (top11 - top01);
+                    double f00 = c000 + txMax * (c001 - c000);
+                    double f10 = b10 + txMax * (b11 - b10);
+                    double f01 = top00 + txMax * (top01 - top00);
+                    double f11 = u10 + txMax * (u11 - u10);
                     los[i] = Math.min(
-                            Math.min(Math.min(c000, c001), Math.min(c100, c101)),
-                            Math.min(Math.min(top00, top01), Math.min(top10, top11)));
+                            Math.min(Math.min(c000, f00), Math.min(b10, f10)),
+                            Math.min(Math.min(top00, f01), Math.min(u10, f11)));
                     his[i] = Math.max(
-                            Math.max(Math.max(c000, c001), Math.max(c100, c101)),
-                            Math.max(Math.max(top00, top01), Math.max(top10, top11)));
+                            Math.max(Math.max(c000, f00), Math.max(b10, f10)),
+                            Math.max(Math.max(top00, f01), Math.max(u10, f11)));
                 }
                 case OP_FLAT_CACHE -> {
                     double v = ((FlatCacheAccess) auxs[i]).chunking$sampleQuartFast(baseX, baseZ);
@@ -625,6 +652,63 @@ public final class CellSkipper {
                         int r = rights[i];
                         los[i] = Math.min(los[l], los[r]);
                         his[i] = Math.max(his[l], his[r]);
+                    }
+                }
+                case OP_INTERVAL_SELECT -> {
+                    IntervalSelectAux isa = (IntervalSelectAux) auxs[i];
+                    double selLo = los[isa.inputIdx];
+                    double selHi = his[isa.inputIdx];
+                    double[] thr = isa.thresholds;
+                    int[] br = isa.branchIndices;
+                    if (Double.isNaN(selLo) || Double.isNaN(selHi)) {
+                        double lo = Double.POSITIVE_INFINITY;
+                        double hi = Double.NEGATIVE_INFINITY;
+                        for (int b = 0; b < br.length; b++) {
+                            int bi = br[b];
+                            double bLo = los[bi];
+                            double bHi = his[bi];
+                            if (Double.isNaN(bLo) || Double.isNaN(bHi)) {
+                                lo = Double.NaN;
+                                hi = Double.NaN;
+                                break;
+                            }
+                            lo = Math.min(lo, bLo);
+                            hi = Math.max(hi, bHi);
+                        }
+                        if (!(lo <= hi)) {
+                            lo = Double.NaN;
+                            hi = Double.NaN;
+                        }
+                        los[i] = lo;
+                        his[i] = hi;
+                    } else {
+                        // Branch b is reachable iff selLo < thr[b] (for b < thr.length) and selHi >= thr[b - 1] (for b > 0).
+                        double lo = Double.POSITIVE_INFINITY;
+                        double hi = Double.NEGATIVE_INFINITY;
+                        for (int b = 0; b < br.length; b++) {
+                            if (b > 0 && selHi < thr[b - 1]) {
+                                break;
+                            }
+                            if (b < thr.length && selLo >= thr[b]) {
+                                continue;
+                            }
+                            int bi = br[b];
+                            double bLo = los[bi];
+                            double bHi = his[bi];
+                            if (Double.isNaN(bLo) || Double.isNaN(bHi)) {
+                                lo = Double.NaN;
+                                hi = Double.NaN;
+                                break;
+                            }
+                            lo = Math.min(lo, bLo);
+                            hi = Math.max(hi, bHi);
+                        }
+                        if (!(lo <= hi)) {
+                            lo = Double.NaN;
+                            hi = Double.NaN;
+                        }
+                        los[i] = lo;
+                        his[i] = hi;
                     }
                 }
                 case OP_ABS -> {
@@ -743,6 +827,22 @@ public final class CellSkipper {
         }
     }
 
+    public void clearBindings() {
+        int[] iNodes = this.interpNodeIndices;
+        for (int k = 0; k < iNodes.length; k++) {
+            this.aux[iNodes[k]] = null;
+        }
+        int[] fNodes = this.flatNodeIndices;
+        for (int k = 0; k < fNodes.length; k++) {
+            this.aux[fNodes[k]] = null;
+        }
+        int[] bNodes = this.beardNodeIndices;
+        for (int k = 0; k < bNodes.length; k++) {
+            this.aux[bNodes[k]] = null;
+        }
+        this.boundOwner = null;
+    }
+
     private void rebindBeardifierAt(int idx, Object beardifier) {
         if (beardifier == null || ModCompat.isEffectivelyEmptyBeardifier(beardifier)) {
             this.subOp[idx] = BEARD_EMPTY;
@@ -760,7 +860,7 @@ public final class CellSkipper {
                 this.paramB[idx] = Double.POSITIVE_INFINITY;
             } else {
                 this.subOp[idx] = BEARD_BOX;
-                this.aux[idx] = null;
+                this.aux[idx] = moogEnhanced ? null : ba;
                 int off = this.left[idx];
                 int[] bb = this.beardBounds;
                 bb[off] = ba.chunking$uMinX();
@@ -1104,6 +1204,13 @@ public final class CellSkipper {
                     remappedCoords[k] = remap[orig.coordIndices[k]];
                 }
                 aux[newIdx] = new FlatSplineAux(orig.spline, remappedCoords, orig.scratch);
+            } else if (code == OP_INTERVAL_SELECT) {
+                IntervalSelectAux orig = (IntervalSelectAux) rn.aux;
+                int[] remappedBr = new int[orig.branchIndices.length];
+                for (int k = 0; k < remappedBr.length; k++) {
+                    remappedBr[k] = remap[orig.branchIndices[k]];
+                }
+                aux[newIdx] = new IntervalSelectAux(remap[orig.inputIdx], orig.thresholds, remappedBr);
             } else {
                 aux[newIdx] = rn.aux;
             }
@@ -1263,6 +1370,23 @@ public final class CellSkipper {
             }
             return idx;
         }
+        if (df instanceof BoundFlatSpline bfs) {
+            DensityFunction[] coords = bfs.boundCoords();
+            int[] coordIndices = new int[coords.length];
+            boolean allYInv = true;
+            for (int i = 0; i < coords.length; i++) {
+                int ci = buildRawNode(coords[i], cellWidth, memo, rawNodes, interpolators, flatCaches, maxSlots);
+                if (ci < 0) {
+                    return -1;
+                }
+                coordIndices[i] = ci;
+                if (!rawNodes.get(ci).yInvariant) {
+                    allYInv = false;
+                }
+            }
+            FlatSplineAux spAux = new FlatSplineAux(bfs.flat(), coordIndices, new float[coordIndices.length]);
+            return addRaw(df, new RawNode(OP_FLAT_SPLINE, (byte) 0, 0, 0, 0, df.minValue(), df.maxValue(), spAux, allYInv), memo, rawNodes);
+        }
         if (df instanceof DensityFunctions.Spline sp) {
             try {
                 CubicSpline<DensityFunctions.Spline.Coordinate> cs = sp.spline();
@@ -1394,8 +1518,11 @@ public final class CellSkipper {
                         }
                         if (minDf.minValue() == minDf.maxValue()
                                 && maxDf.minValue() == maxDf.maxValue()
-                                && minDf.minValue() <= maxDf.minValue()) {
+                                && minDf.minValue() <= maxDf.maxValue()) {
                             return addRaw(df, new RawNode(OP_CLAMP, (byte) 0, ii, 0, 0, minDf.minValue(), maxDf.minValue(), null, rawNodes.get(ii).yInvariant), memo, rawNodes);
+                        }
+                        if (minDf.maxValue() > maxDf.minValue()) {
+                            return addRaw(df, new RawNode(OP_CONST, (byte) 0, 0, 0, 0, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, null, false), memo, rawNodes);
                         }
                         int minIdx = buildRawNode(minDf, cellWidth, memo, rawNodes, interpolators, flatCaches, maxSlots);
                         int maxIdx = buildRawNode(maxDf, cellWidth, memo, rawNodes, interpolators, flatCaches, maxSlots);
@@ -1513,11 +1640,51 @@ public final class CellSkipper {
                     return addRaw(df, new RawNode(OP_RANGE_CHOICE, (byte) 0, iWi, iWo, ii, mn, mx, null, yInv), memo, rawNodes);
                 }
             }
-            double mn = df.minValue();
-            double mx = df.maxValue();
-            if (mn <= mx) {
-                return addRaw(df, new RawNode(OP_CONST, (byte) 0, 0, 0, 0, mn, mx, null, true), memo, rawNodes);
+            if ("IntervalSelect".equals(cn)) {
+                Object inObj = invoke0(df, "input");
+                Object thrObj = invoke0(df, "thresholds");
+                Object fnObj = invoke0(df, "functions");
+                if (inObj instanceof DensityFunction inp && thrObj instanceof List<?> thrList
+                        && fnObj instanceof List<?> fnList && fnList.size() == thrList.size() + 1 && !fnList.isEmpty()) {
+                    int ii = buildRawNode(inp, cellWidth, memo, rawNodes, interpolators, flatCaches, maxSlots);
+                    if (ii < 0) {
+                        return -1;
+                    }
+                    double[] thr = new double[thrList.size()];
+                    for (int k = 0; k < thr.length; k++) {
+                        Object t = thrList.get(k);
+                        if (!(t instanceof Double d)) {
+                            return -1;
+                        }
+                        thr[k] = d;
+                    }
+                    int[] br = new int[fnList.size()];
+                    boolean yInv = rawNodes.get(ii).yInvariant;
+                    for (int k = 0; k < br.length; k++) {
+                        Object f = fnList.get(k);
+                        if (!(f instanceof DensityFunction bdf)) {
+                            return -1;
+                        }
+                        int bi = buildRawNode(bdf, cellWidth, memo, rawNodes, interpolators, flatCaches, maxSlots);
+                        if (bi < 0) {
+                            return -1;
+                        }
+                        br[k] = bi;
+                        yInv &= rawNodes.get(bi).yInvariant;
+                    }
+                    return addRaw(df, new RawNode(OP_INTERVAL_SELECT, (byte) 0, 0, 0, 0, 0.0D, 0.0D,
+                            new IntervalSelectAux(ii, thr, br), yInv), memo, rawNodes);
+                }
             }
+            // Do not trust unverified modded DensityFunction minValue()/maxValue() bounds (C2ME #236/#566/#616).
+            if (ModCompat.isStatelessModDensityFunction(df)) {
+                double mn = df.minValue();
+                double mx = df.maxValue();
+                if (mn <= mx) {
+                    return addRaw(df, new RawNode(OP_CONST, (byte) 0, 0, 0, 0, mn, mx, null, true), memo, rawNodes);
+                }
+            }
+            return -1;
         } else {
             double mn = df.minValue();
             double mx = df.maxValue();

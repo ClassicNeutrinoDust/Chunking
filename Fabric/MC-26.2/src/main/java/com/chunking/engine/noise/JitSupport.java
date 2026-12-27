@@ -33,9 +33,15 @@ import com.chunking.engine.noise.access.RandomStateAccess;
 
 // Runtime support helpers invoked directly by Java 25 ClassFile-generated hidden density kernels.
 public final class JitSupport {
+    private static final int MAX_SLICE_POOL_SIZE =
+            (com.chunking.engine.base.config.ModConfig.isClientEnvironment()
+                    && Runtime.getRuntime().maxMemory() <= 8L * 1024L * 1024L * 1024L) ? 16 : 64;
+    private static final java.util.concurrent.atomic.AtomicInteger SLICE_POOL_GEN =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final ThreadLocal<int[]> SLICE_POOL_GEN_TL = ThreadLocal.withInitial(() -> new int[1]);
     private static final ThreadLocal<MutableContext> CTX_TL = ThreadLocal.withInitial(MutableContext::new);
     private static final ThreadLocal<ArrayDeque<double[][]>> SLICE_POOL_OW_TL =
-            ThreadLocal.withInitial(() -> new ArrayDeque<>(64));
+            ThreadLocal.withInitial(() -> new ArrayDeque<>(MAX_SLICE_POOL_SIZE));
     private static final ThreadLocal<ArrayDeque<double[][]>> SLICE_POOL_NETHER_TL =
             ThreadLocal.withInitial(() -> new ArrayDeque<>(64));
     private static final ThreadLocal<ArrayDeque<double[][]>> SLICE_POOL_END_TL =
@@ -68,7 +74,7 @@ public final class JitSupport {
             for (int i = 0; i < this.count; i++) {
                 if (this.dimXZs[i] == dimXZ && this.dimYs[i] == dimY) {
                     ArrayDeque<double[][]> q = this.pools[i];
-                    if (q.size() < 64) {
+                    if (q.size() < MAX_SLICE_POOL_SIZE) {
                         q.addLast(slice);
                     }
                     return;
@@ -93,10 +99,12 @@ public final class JitSupport {
             q.addLast(slice);
         }
     }
-    private static final class ScratchBanks {
+    static final class ScratchBanks {
         int depth;
         @SuppressWarnings("unchecked")
         ArrayList<double[]>[] banks = new ArrayList[4];
+        double[][] hoistBanks = new double[4][];
+        double[] vtVals;
     }
 
     private static final ThreadLocal<ScratchBanks> COL_SCRATCH_TL =
@@ -104,8 +112,16 @@ public final class JitSupport {
 
     private JitSupport() {}
 
-    public static void enterJitScratchFrame() {
-        COL_SCRATCH_TL.get().depth++;
+    public static ScratchBanks enterJitScratchFrame() {
+        ScratchBanks sb = COL_SCRATCH_TL.get();
+        sb.depth++;
+        return sb;
+    }
+
+    public static void exitJitScratchFrame(ScratchBanks sb) {
+        if (sb.depth > 0) {
+            sb.depth--;
+        }
     }
 
     public static void exitJitScratchFrame() {
@@ -115,8 +131,30 @@ public final class JitSupport {
         }
     }
 
+    public static double[] borrowHoistScratch(int count) {
+        ScratchBanks sb = COL_SCRATCH_TL.get();
+        int d = Math.max(0, sb.depth - 1);
+        if (d >= sb.hoistBanks.length) {
+            sb.hoistBanks = java.util.Arrays.copyOf(sb.hoistBanks, d + 2);
+        }
+        double[] arr = sb.hoistBanks[d];
+        if (arr == null || arr.length < count) {
+            arr = new double[Math.max(count, 64)];
+            sb.hoistBanks[d] = arr;
+        }
+        return arr;
+    }
+
     public static double[] borrowColScratch(int slot, int count) {
         ScratchBanks sb = COL_SCRATCH_TL.get();
+        if (slot == 43) {
+            double[] vt = sb.vtVals;
+            if (vt == null || vt.length < count) {
+                vt = new double[Math.max(128, count)];
+                sb.vtVals = vt;
+            }
+            return vt;
+        }
         int idx = Math.max(0, sb.depth - 1);
         if (idx >= sb.banks.length) {
             sb.banks = java.util.Arrays.copyOf(sb.banks, idx + 2);
@@ -127,11 +165,11 @@ public final class JitSupport {
             sb.banks[idx] = list;
         }
         while (list.size() <= slot) {
-            list.add(new double[Math.max(128, count)]);
+            list.add(null);
         }
         double[] buf = list.get(slot);
-        if (buf.length < count) {
-            buf = new double[count];
+        if (buf == null || buf.length < count) {
+            buf = new double[Math.max(128, count)];
             list.set(slot, buf);
         }
         return buf;
@@ -183,6 +221,31 @@ public final class JitSupport {
         ((NormalNoiseAccess) noise).chunking$sampleColumnRange(xFixed, by, startIdx, yScale, zFixed, out, totalCount);
     }
 
+    // Combined scratch-borrow + SIMD column-range fill helpers to keep evalColumn bytecode compact under HugeMethodLimit.
+    public static double[] fillLazyNormalCol(
+            int slot, NormalNoise noise, double xFixed, int[] by, int startIdx, double yScale, double zFixed, int totalCount
+    ) {
+        double[] out = borrowColScratch(slot, totalCount);
+        ((NormalNoiseAccess) noise).chunking$sampleColumnRange(xFixed, by, startIdx, yScale, zFixed, out, totalCount);
+        return out;
+    }
+
+    public static double[] fillLazyShiftCol(
+            int slot, NormalNoise noise, double xFixed, int[] by, int startIdx, double zFixed, int totalCount
+    ) {
+        double[] out = borrowColScratch(slot, totalCount);
+        sampleShiftColumnRange(noise, xFixed, by, startIdx, zFixed, out, totalCount);
+        return out;
+    }
+
+    public static double[] fillLazyBlendedCol(
+            int slot, BlendedNoise bn, int bx, int[] by, int startIdx, int bz, int totalCount
+    ) {
+        double[] out = borrowColScratch(slot, totalCount);
+        sampleBlendedNoiseColumnRange(bn, bx, by, startIdx, bz, out, totalCount);
+        return out;
+    }
+
     public static void sampleShiftColumnRange(
             NormalNoise noise, double xFixed, int[] by, int startIdx, double zFixed, double[] out, int totalCount
     ) {
@@ -204,7 +267,20 @@ public final class JitSupport {
         ((BlendedNoiseAccess) noise).chunking$evalColumnFast(bx, by, bz, out, count);
     }
 
+    private static void checkSlicePoolGeneration() {
+        int cur = SLICE_POOL_GEN.get();
+        int[] seen = SLICE_POOL_GEN_TL.get();
+        if (seen[0] != cur) {
+            seen[0] = cur;
+            SLICE_POOL_OW_TL.get().clear();
+            SLICE_POOL_NETHER_TL.get().clear();
+            SLICE_POOL_END_TL.get().clear();
+            CUSTOM_SLICE_POOL_TL.remove();
+        }
+    }
+
     public static double[][] borrowInterpolatorSlice(int dimXZ, int dimY) {
+        checkSlicePoolGeneration();
         if (dimXZ == 5 && dimY == 49) {
             return SLICE_POOL_OW_TL.get().pollLast();
         }
@@ -234,8 +310,9 @@ public final class JitSupport {
             CUSTOM_SLICE_POOL_TL.get().recycle(dimXZ, dimY, slice);
             return;
         }
+        checkSlicePoolGeneration();
         ArrayDeque<double[][]> pool = tl.get();
-        if (pool.size() < 64) {
+        if (pool.size() < MAX_SLICE_POOL_SIZE) {
             pool.addLast(slice);
         }
     }
@@ -297,6 +374,10 @@ public final class JitSupport {
     }
 
     public static double evalFallback(DensityFunction fn, int bx, int by, int bz) {
+        if (fn instanceof com.chunking.engine.noise.access.BeardifierAccess ba
+                && !ba.chunking$hasMoogEnhanced()) {
+            return ba.chunking$computeDirect(bx, by, bz);
+        }
         MutableContext ctx = CTX_TL.get();
         int px = ctx.x, py = ctx.y, pz = ctx.z;
         ctx.set(bx, by, bz);
@@ -641,8 +722,33 @@ public final class JitSupport {
     private static final java.util.concurrent.ConcurrentMap<Object, byte[]> INTERP_ROLE_CACHE =
             new com.google.common.collect.MapMaker().weakKeys().makeMap();
 
+    private static final java.util.concurrent.ConcurrentMap<Object, byte[]> COLUMN_INTERP_ROLE_CACHE =
+            new com.google.common.collect.MapMaker().weakKeys().makeMap();
+
+    public static void clearSessionCaches() {
+        INTERP_ROLE_CACHE.clear();
+        COLUMN_INTERP_ROLE_CACHE.clear();
+        SLICE_POOL_GEN.incrementAndGet();
+    }
+
     public static void markUnusedInterpolators(
             NoiseRouter routerKey,
+            List<? extends Object> interpolators,
+            Object aquifer,
+            DensityFunction preliminarySurfaceLevel,
+            DensityFunction fullNoiseDensity,
+            DensityFunction veinToggle,
+            DensityFunction veinRidged,
+            DensityFunction veinGap
+    ) {
+        markUnusedInterpolators(
+                routerKey, false, interpolators, aquifer,
+                preliminarySurfaceLevel, fullNoiseDensity, veinToggle, veinRidged, veinGap);
+    }
+
+    public static void markUnusedInterpolators(
+            NoiseRouter routerKey,
+            boolean columnMode,
             List<? extends Object> interpolators,
             Object aquifer,
             DensityFunction preliminarySurfaceLevel,
@@ -655,7 +761,8 @@ public final class JitSupport {
             return;
         }
         int size = interpolators.size();
-        byte[] roles = routerKey != null ? INTERP_ROLE_CACHE.get(routerKey) : null;
+        var cache = columnMode ? COLUMN_INTERP_ROLE_CACHE : INTERP_ROLE_CACHE;
+        byte[] roles = routerKey != null ? cache.get(routerKey) : null;
         if (roles == null || roles.length != size) {
             IdentityHashMap<Object, Boolean> vNonOre = new IdentityHashMap<>(128);
             IdentityHashMap<Object, Boolean> sNonOre = new IdentityHashMap<>(size);
@@ -684,7 +791,7 @@ public final class JitSupport {
                 }
             }
             if (routerKey != null) {
-                INTERP_ROLE_CACHE.putIfAbsent(routerKey, roles);
+                cache.putIfAbsent(routerKey, roles);
             }
         }
         for (int i = 0; i < size; i++) {

@@ -26,6 +26,9 @@ public abstract class DisabledAquiferMixin implements AquiferAccess {
 
     @Override
     public boolean chunking$isGlobalFluidAirRange(int bx, int minY, int maxY, int bz) {
+        if (!this.val$fluidRule.getClass().getName().startsWith("net.minecraft.")) {
+            return false;
+        }
         return this.val$fluidRule.computeFluid(bx, minY, bz).at(minY).is(Blocks.AIR)
                 && this.val$fluidRule.computeFluid(bx, maxY, bz).at(maxY).is(Blocks.AIR);
     }
@@ -37,7 +40,8 @@ public abstract class DisabledAquiferMixin implements AquiferAccess {
 
     @Override
     public BlockState chunking$getUniformBoxFluid(int x0, int y0, int z0, int cw, int ch) {
-        if (SharedConstants.DEBUG_DISABLE_FLUID_GENERATION) {
+        if (SharedConstants.DEBUG_DISABLE_FLUID_GENERATION
+                || !this.val$fluidRule.getClass().getName().startsWith("net.minecraft.")) {
             return null;
         }
         int endY = y0 + ch - 1;

@@ -34,6 +34,14 @@ public final class FlatBiomeTree {
     public final Object[] leafValues;
     public final ClimateNodeAccess[] nodes;
     public final MemorySegment nativeNodes;
+    private record CachedBands(
+            long[] minsArr,
+            long[] maxsArr,
+            MemorySegment minsSeg,
+            MemorySegment maxsSeg,
+            int count
+    ) {}
+    private volatile CachedBands cachedBands;
 
     private FlatBiomeTree(
             long[] bounds,
@@ -459,14 +467,40 @@ public final class FlatBiomeTree {
             Object[] outBiomes, int outOffset, int outStride
     ) {
         if (flat.nativeNodes != null && NativeAvx2.hasRTreeKernel()) {
+            MemorySegment bandMinsSeg = MemorySegment.NULL;
+            MemorySegment bandMaxsSeg = MemorySegment.NULL;
+            int bandCount = 0;
+            if (disjointDepthBands && depthBandMins != null && depthBandMaxs != null) {
+                CachedBands cb = flat.cachedBands;
+                if (cb == null || cb.minsArr != depthBandMins || cb.maxsArr != depthBandMaxs) {
+                    synchronized (flat) {
+                        cb = flat.cachedBands;
+                        if (cb == null || cb.minsArr != depthBandMins || cb.maxsArr != depthBandMaxs) {
+                            int bc = Math.min(depthBandMins.length, depthBandMaxs.length);
+                            cb = new CachedBands(
+                                    depthBandMins,
+                                    depthBandMaxs,
+                                    bc > 0 ? NativeAvx2.packLongArray(depthBandMins) : MemorySegment.NULL,
+                                    bc > 0 ? NativeAvx2.packLongArray(depthBandMaxs) : MemorySegment.NULL,
+                                    bc
+                            );
+                            flat.cachedBands = cb;
+                        }
+                    }
+                }
+                bandMinsSeg = cb.minsSeg;
+                bandMaxsSeg = cb.maxsSeg;
+                bandCount = cb.count;
+            }
             int lastLeaf = NativeAvx2.searchRTreeColumn(
                     flat.nativeNodes,
                     flat.offsetSq.length,
                     seedLeafIdx,
                     allDepthNonNeg,
                     disjointDepthBands,
-                    depthBandMins,
-                    depthBandMaxs,
+                    bandMinsSeg,
+                    bandMaxsSeg,
+                    bandCount,
                     t0, t1, t2, t3, t5,
                     dQs,
                     count,

@@ -95,87 +95,99 @@ public abstract class PalettedContainerLockMixin<T> {
         if (!ModConfig.SIMD_NOISE) {
             return original.call(strategy);
         }
+        PalettedContainerRO.PackedData<T> fast = null;
         this.acquire();
         try {
             @SuppressWarnings("unchecked")
             PalettedDataAccess<T> d = ((PalettedContainerAccess<T>) this).chunking$dataAccess();
-            if (d == null) {
-                return original.call(strategy);
-            }
-            BitStorage storage = d.chunking$storage();
-            Palette<T> oldPal = d.chunking$palette();
-            int oldSize = oldPal.getSize();
-            if (storage instanceof ZeroBitStorage || oldSize == 1) {
-                return new PalettedContainerRO.PackedData<>(List.of(oldPal.valueFor(0)), Optional.empty(), 0);
-            }
-            if ((oldPal instanceof LinearPalette || oldPal instanceof HashMapPalette) && oldSize <= 256) {
-                int entryCount = strategy.entryCount();
-                int[] buf = CHUNKING$PACK_SCRATCH_TL.get();
-                if (buf.length < entryCount) {
-                    buf = new int[entryCount];
-                    CHUNKING$PACK_SCRATCH_TL.set(buf);
-                }
-                storage.unpack(buf);
-                int[] remap = CHUNKING$REMAP_SCRATCH_TL.get();
-                Arrays.fill(remap, 0, oldSize, 0);
-                int usedCount = 0;
-                for (int i = 0; i < entryCount; i++) {
-                    int oldId = buf[i];
-                    if (remap[oldId] == 0) {
-                        remap[oldId] = 1;
-                        if (++usedCount == oldSize) {
+            if (d != null) {
+                BitStorage storage = d.chunking$storage();
+                Palette<T> oldPal = d.chunking$palette();
+                int oldSize = oldPal.getSize();
+                if (storage instanceof ZeroBitStorage || oldSize == 1) {
+                    fast = new PalettedContainerRO.PackedData<>(List.of(oldPal.valueFor(0)), Optional.empty(), 0);
+                } else if ((oldPal instanceof LinearPalette || oldPal instanceof HashMapPalette) && oldSize <= 256) {
+                    int entryCount = strategy.entryCount();
+                    int[] buf = CHUNKING$PACK_SCRATCH_TL.get();
+                    if (buf.length < entryCount) {
+                        buf = new int[entryCount];
+                        CHUNKING$PACK_SCRATCH_TL.set(buf);
+                    }
+                    storage.unpack(buf);
+                    int[] remap = CHUNKING$REMAP_SCRATCH_TL.get();
+                    Arrays.fill(remap, 0, oldSize, 0);
+                    int usedCount = 0;
+                    boolean valid = true;
+                    boolean exactFull = oldSize == (1 << storage.getBits());
+                    for (int i = 0; i < entryCount; i++) {
+                        int oldId = buf[i];
+                        if (oldId < 0 || oldId >= oldSize) {
+                            valid = false;
                             break;
+                        }
+                        if (remap[oldId] == 0) {
+                            remap[oldId] = 1;
+                            if (++usedCount == oldSize && exactFull) {
+                                break;
+                            }
+                        }
+                    }
+                    if (valid) {
+                        if (usedCount == 1) {
+                            int singleId = 0;
+                            for (int id = 0; id < oldSize; id++) {
+                                if (remap[id] != 0) {
+                                    singleId = id;
+                                    break;
+                                }
+                            }
+                            fast = new PalettedContainerRO.PackedData<>(List.of(oldPal.valueFor(singleId)), Optional.empty(), 0);
+                        } else {
+                            Configuration cfg = ((StrategyAccessor) (Object) strategy)
+                                    .chunking$getConfigForPaletteSize(usedCount);
+                            int bits = cfg.bitsInStorage();
+                            if (usedCount == oldSize && bits == storage.getBits() && storage instanceof SimpleBitStorage) {
+                                ArrayList<T> compact = new ArrayList<>(oldSize);
+                                for (int id = 0; id < oldSize; id++) {
+                                    compact.add(oldPal.valueFor(id));
+                                }
+                                fast = new PalettedContainerRO.PackedData<>(
+                                        compact,
+                                        Optional.of(Arrays.stream(storage.getRaw().clone())),
+                                        bits
+                                );
+                            } else {
+                                ArrayList<T> compact = new ArrayList<>(usedCount);
+                                int nextId = 0;
+                                for (int oldId = 0; oldId < oldSize; oldId++) {
+                                    if (remap[oldId] != 0) {
+                                        remap[oldId] = nextId++;
+                                        compact.add(oldPal.valueFor(oldId));
+                                    }
+                                }
+                                for (int i = 0; i < entryCount; i++) {
+                                    buf[i] = remap[buf[i]];
+                                }
+                                Optional<LongStream> opt;
+                                if (bits == 0) {
+                                    opt = Optional.empty();
+                                } else {
+                                    SimpleBitStorage repacked = new SimpleBitStorage(bits, entryCount, buf);
+                                    opt = Optional.of(Arrays.stream(repacked.getRaw()));
+                                }
+                                fast = new PalettedContainerRO.PackedData<>(compact, opt, bits);
+                            }
                         }
                     }
                 }
-                if (usedCount == 1) {
-                    int singleId = 0;
-                    for (int id = 0; id < oldSize; id++) {
-                        if (remap[id] != 0) {
-                            singleId = id;
-                            break;
-                        }
-                    }
-                    return new PalettedContainerRO.PackedData<>(List.of(oldPal.valueFor(singleId)), Optional.empty(), 0);
-                }
-                Configuration cfg = ((StrategyAccessor) (Object) strategy)
-                        .chunking$getConfigForPaletteSize(usedCount);
-                int bits = cfg.bitsInStorage();
-                if (usedCount == oldSize && bits == storage.getBits() && storage instanceof SimpleBitStorage) {
-                    ArrayList<T> compact = new ArrayList<>(oldSize);
-                    for (int id = 0; id < oldSize; id++) {
-                        compact.add(oldPal.valueFor(id));
-                    }
-                    return new PalettedContainerRO.PackedData<>(
-                            compact,
-                            Optional.of(Arrays.stream(storage.getRaw().clone())),
-                            bits
-                    );
-                }
-                ArrayList<T> compact = new ArrayList<>(usedCount);
-                int nextId = 0;
-                for (int oldId = 0; oldId < oldSize; oldId++) {
-                    if (remap[oldId] != 0) {
-                        remap[oldId] = nextId++;
-                        compact.add(oldPal.valueFor(oldId));
-                    }
-                }
-                for (int i = 0; i < entryCount; i++) {
-                    buf[i] = remap[buf[i]];
-                }
-                Optional<LongStream> opt;
-                if (bits == 0) {
-                    opt = Optional.empty();
-                } else {
-                    SimpleBitStorage repacked = new SimpleBitStorage(bits, entryCount, buf);
-                    opt = Optional.of(Arrays.stream(repacked.getRaw()));
-                }
-                return new PalettedContainerRO.PackedData<>(compact, opt, bits);
             }
-            return original.call(strategy);
         } finally {
             this.release();
         }
+        if (fast != null) {
+            return fast;
+        }
+        return original.call(strategy);
     }
 
     /**
@@ -206,31 +218,39 @@ public abstract class PalettedContainerLockMixin<T> {
             storage.unpack(buf);
             int[] counts = CHUNKING$REMAP_SCRATCH_TL.get();
             Arrays.fill(counts, 0, palSize, 0);
+            boolean outOfBounds = false;
             for (int i = 0; i < entryCount; i++) {
-                counts[buf[i]]++;
-            }
-            // Snapshot non-zero counts before invoking consumer so re-entrant count()/pack() calls cannot clobber scratch.
-            int nonZero = 0;
-            for (int id = 0; id < palSize; id++) {
-                if (counts[id] != 0) {
-                    nonZero++;
+                int id = buf[i];
+                if (id < 0 || id >= palSize) {
+                    outOfBounds = true;
+                    break;
                 }
+                counts[id]++;
             }
-            int[] snapIds = new int[nonZero];
-            int[] snapCounts = new int[nonZero];
-            int k = 0;
-            for (int id = 0; id < palSize; id++) {
-                int c = counts[id];
-                if (c != 0) {
-                    snapIds[k] = id;
-                    snapCounts[k] = c;
-                    k++;
+            if (!outOfBounds) {
+                // Snapshot non-zero counts before invoking consumer so re-entrant count()/pack() calls cannot clobber scratch.
+                int nonZero = 0;
+                for (int id = 0; id < palSize; id++) {
+                    if (counts[id] != 0) {
+                        nonZero++;
+                    }
                 }
+                int[] snapIds = new int[nonZero];
+                int[] snapCounts = new int[nonZero];
+                int k = 0;
+                for (int id = 0; id < palSize; id++) {
+                    int c = counts[id];
+                    if (c != 0) {
+                        snapIds[k] = id;
+                        snapCounts[k] = c;
+                        k++;
+                    }
+                }
+                for (int i = 0; i < nonZero; i++) {
+                    consumer.accept(pal.valueFor(snapIds[i]), snapCounts[i]);
+                }
+                return;
             }
-            for (int i = 0; i < nonZero; i++) {
-                consumer.accept(pal.valueFor(snapIds[i]), snapCounts[i]);
-            }
-            return;
         }
         Int2IntOpenHashMap countsMap = new Int2IntOpenHashMap();
         storage.getAll(id -> countsMap.addTo(id, 1));

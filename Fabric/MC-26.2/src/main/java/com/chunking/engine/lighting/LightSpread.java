@@ -27,8 +27,15 @@ public final class LightSpread {
 
     private static final Direction[] DIRECTIONS = Direction.values();
     public static final boolean ALL_AIR_IS_PLAIN = detectAllAirIsPlain();
-
     private LightSpread() {}
+
+    // Kept as no-op compatibility hooks; mid-BFS client light aborts are intentionally disabled so
+    // sections always commit atomically without triggering multi-frame Sodium mesh rebuild churn.
+    public static void setClientLightDeadlineNs(long deadlineNs) {}
+
+    public static long clientLightDeadlineNs() {
+        return 0L;
+    }
 
     private static boolean detectAllAirIsPlain() {
         for (net.minecraft.world.level.block.Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
@@ -76,6 +83,9 @@ public final class LightSpread {
             LightChunk lc = engine.chunking$getChunk(cx, cz);
             if (lc == null) {
                 return;
+            }
+            if (lc instanceof net.minecraft.world.level.chunk.ImposterProtoChunk imp) {
+                lc = imp.getWrapped();
             }
             if (lc instanceof ChunkAccess ca && !(ca instanceof LevelChunk dbg && dbg.getLevel().isDebug())) {
                 int secIdx = ca.getSectionIndexFromSectionY(sy);
@@ -278,6 +288,9 @@ public final class LightSpread {
                         if (!blockSecResolved) {
                             blockSecResolved = true;
                             LightChunk lc = engine.chunking$getChunk(cx, cz);
+                            if (lc instanceof net.minecraft.world.level.chunk.ImposterProtoChunk imp) {
+                                lc = imp.getWrapped();
+                            }
                             if (lc instanceof ChunkAccess ca && !(ca instanceof LevelChunk dbg && dbg.getLevel().isDebug())) {
                                 int secIdx = ca.getSectionIndexFromSectionY(sy);
                                 LevelChunkSection[] secs = ca.getSections();

@@ -19,6 +19,7 @@ import java.util.Properties;
 public final class ModConfig {
     private static final Path CONFIG_PATH = resolveConfigPath();
     private static volatile Properties FILE = loadFile();
+    private static boolean missingKeys;
 
     public static volatile int CONFIGURED_FULL_CHUNK_RADIUS;
     public static volatile int FULL_CHUNK_RADIUS;
@@ -39,6 +40,7 @@ public final class ModConfig {
 
     static {
         applyProperties();
+        boolean missingInFile = missingKeys;
         MAX_CONCURRENT_DISPATCHES = integer(
                 "chunking.max_concurrent_dispatches",
                 "max_concurrent_dispatches",
@@ -46,7 +48,7 @@ public final class ModConfig {
                 2,
                 2048
         );
-        if (!Files.isRegularFile(CONFIG_PATH)) {
+        if (!Files.isRegularFile(CONFIG_PATH) || missingInFile) {
             save();
         }
     }
@@ -54,6 +56,7 @@ public final class ModConfig {
     private ModConfig() {}
 
     private static void applyProperties() {
+        missingKeys = false;
         int rawRadius = integer("chunking.full_chunk_radius", "full_chunk_radius", 0, 0, 64);
         setConfiguredFullChunkRadius(rawRadius);
         PARALLEL_STATUS_TASKS = bool("chunking.parallel_status_tasks", "parallel_status_tasks", true);
@@ -148,9 +151,15 @@ public final class ModConfig {
                 : (int) Math.max(1L, Math.min(256L, maxHeapMb / 220L));
         int result = Math.max(1, Math.min(byCpu, byHeap));
         if (isClientEnvironment()) {
-            int byClientCpu = maxHeapMb <= 4608L
-                    ? Math.max(2, Math.min(4, cpus / 4))
-                    : Math.max(2, Math.min(6, Math.max(2, cpus / 3)));
+            int byClientCpu;
+            if (maxHeapMb <= 4608L) {
+                byClientCpu = Math.max(2, Math.min(4, cpus / 4));
+            } else if (cpus >= 16) {
+                int eCoreCount = com.chunking.engine.base.core.CpuTopology.get().eCoreCount();
+                byClientCpu = Math.max(cpus / 3, Math.min(10, eCoreCount));
+            } else {
+                byClientCpu = Math.max(2, cpus / 3);
+            }
             int clientWorkers = Math.min(result, byClientCpu);
             return MixinPlugin.isLodModLoaded() ? Math.max(1, clientWorkers - 2) : clientWorkers;
         }
@@ -251,14 +260,22 @@ public final class ModConfig {
     }
 
     private static boolean bool(String sysKey, String fileKey, boolean fallback) {
+        String fileVal = FILE.getProperty(fileKey);
+        if (fileVal == null) {
+            missingKeys = true;
+        }
         String val = System.getProperty(sysKey);
-        if (val == null) val = FILE.getProperty(fileKey);
+        if (val == null) val = fileVal;
         return val == null ? fallback : Boolean.parseBoolean(val.trim());
     }
 
     private static int integer(String sysKey, String fileKey, int fallback, int min, int max) {
+        String fileVal = FILE.getProperty(fileKey);
+        if (fileVal == null) {
+            missingKeys = true;
+        }
         String val = System.getProperty(sysKey);
-        if (val == null) val = FILE.getProperty(fileKey);
+        if (val == null) val = fileVal;
         if (val == null) return fallback;
         String trimmed = val.trim();
         if ("auto".equalsIgnoreCase(trimmed)) {

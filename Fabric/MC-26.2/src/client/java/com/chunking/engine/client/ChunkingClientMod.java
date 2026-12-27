@@ -27,7 +27,9 @@ public final class ChunkingClientMod implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ClientBenchDriver.register();
-        if (Boolean.getBoolean("chunking.passive")) {
+        if (Boolean.getBoolean("chunking.passive")
+                || Boolean.getBoolean("chunking.bench_only")
+                || com.chunking.engine.base.MixinPlugin.isC2meLoaded()) {
             return;
         }
         KeyMapping toggleHudKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(

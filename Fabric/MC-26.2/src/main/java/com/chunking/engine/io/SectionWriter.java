@@ -145,6 +145,13 @@ public final class SectionWriter {
         BIOME_TAG_CACHE_SIZE.set(0);
     }
 
+    public static void clearSessionCaches() {
+        clearBiomeCache();
+        synchronized (STATE_CACHE_GROW_LOCK) {
+            Arrays.fill(stateTagCache, null);
+        }
+    }
+
     public static CompoundTag encodeBlockStates(PalettedContainer<BlockState> container) {
         return encodeContainer(container, true);
     }
@@ -211,7 +218,7 @@ public final class SectionWriter {
                 return null;
             }
             ListTag paletteNbt = new ListTag();
-            paletteNbt.add(singleTag);
+            paletteNbt.add(isBlockState ? singleTag.copy() : singleTag);
             CompoundTag out = new CompoundTag();
             out.put("palette", paletteNbt);
             return out;
@@ -230,6 +237,7 @@ public final class SectionWriter {
                 && isDenseLocal) {
             int bits = sbs.getBits();
             if (bits > 0 && bits <= 64) {
+                boolean exactFull = bits < 31 && oldSize == (1 << bits);
                 long[] raw = sbs.getRaw();
                 int valuesPerLong = 64 / bits;
                 long valueMask = bits == 64 ? -1L : ((1L << bits) - 1L);
@@ -248,7 +256,7 @@ public final class SectionWriter {
                         v >>>= bits;
                     }
                     remaining -= limit;
-                    if (usedMask == fullMask) {
+                    if (exactFull && usedMask == fullMask) {
                         break;
                     }
                 }
@@ -269,7 +277,8 @@ public final class SectionWriter {
                         }
                         ListTag paletteNbt = new ListTag();
                         for (int i = 0; i < oldSize; i++) {
-                            paletteNbt.add(entryTags[i]);
+                            Tag t = entryTags[i];
+                            paletteNbt.add(isBlockState ? t.copy() : t);
                             entryTags[i] = null;
                         }
                         CompoundTag out = new CompoundTag();
@@ -302,9 +311,7 @@ public final class SectionWriter {
             }
             if (remap[oldId] == 0) {
                 remap[oldId] = 1;
-                if (++usedCount == oldSize) {
-                    break;
-                }
+                usedCount++;
             }
         }
 
@@ -321,7 +328,7 @@ public final class SectionWriter {
                 return null;
             }
             ListTag paletteNbt = new ListTag();
-            paletteNbt.add(singleTag);
+            paletteNbt.add(isBlockState ? singleTag.copy() : singleTag);
             CompoundTag out = new CompoundTag();
             out.put("palette", paletteNbt);
             return out;
@@ -356,7 +363,8 @@ public final class SectionWriter {
 
         ListTag paletteNbt = new ListTag();
         for (int i = 0; i < usedCount; i++) {
-            paletteNbt.add(entryTags[i]);
+            Tag t = entryTags[i];
+            paletteNbt.add(isBlockState ? t.copy() : t);
             entryTags[i] = null;
         }
 
@@ -432,7 +440,7 @@ public final class SectionWriter {
             if (t == null) {
                 return null;
             }
-            paletteNbt.add(t);
+            paletteNbt.add(isBlockState ? t.copy() : t);
         }
 
         CompoundTag out = new CompoundTag();

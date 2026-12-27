@@ -111,9 +111,14 @@ public abstract class NoiseFlatCacheMixin implements FlatCacheAccess {
             bound.evalBatch(buf.bx, buf.by, buf.bz, this.values, count, this.this$0, false);
         } else {
             JitSupport.MutableContext ctx = JitSupport.borrowContext(0, 0, 0);
-            for (int i = 0; i < count; i++) {
-                ctx.set(buf.bx[i], 0, buf.bz[i]);
-                this.values[i] = this.noiseFiller.compute(ctx);
+            int px = ctx.x, py = ctx.y, pz = ctx.z;
+            try {
+                for (int i = 0; i < count; i++) {
+                    ctx.set(buf.bx[i], 0, buf.bz[i]);
+                    this.values[i] = this.noiseFiller.compute(ctx);
+                }
+            } finally {
+                ctx.set(px, py, pz);
             }
         }
     }
@@ -129,7 +134,7 @@ public abstract class NoiseFlatCacheMixin implements FlatCacheAccess {
         if (qx >= 0 && qz >= 0 && qx < this.sizeXZ && qz < this.sizeXZ) {
             return this.values[qx + qz * this.sizeXZ];
         }
-        return this.noiseFiller.compute(JitSupport.borrowContext(bx, 0, bz));
+        return JitSupport.evalFallback(this.noiseFiller, bx, 0, bz);
     }
 
     @Override

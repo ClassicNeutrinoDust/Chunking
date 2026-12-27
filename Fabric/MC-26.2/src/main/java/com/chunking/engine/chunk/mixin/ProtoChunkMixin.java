@@ -1,5 +1,7 @@
 package com.chunking.engine.chunk.mixin;
 
+import com.chunking.engine.chunk.access.ChunkAccessCleanup;
+import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import com.chunking.engine.chunk.mixin.accessor.HeightmapAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -33,7 +35,7 @@ import java.util.function.Predicate;
 // LevelChunkSection writes, no-op (prev == state) light and heightmap skips, solid-to-solid heightmap
 // property equivalence skips, and a flat cached Heightmap + predicate array keyed by ChunkStatus.
 @Mixin(value = ProtoChunk.class, priority = 500)
-public abstract class ProtoChunkMixin extends ChunkAccess {
+public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccessCleanup {
     protected ProtoChunkMixin(
             ChunkPos chunkPos,
             UpgradeData upgradeData,
@@ -94,6 +96,14 @@ public abstract class ProtoChunkMixin extends ChunkAccess {
     private int chunking$maxQuartY;
 
     @Unique
+    private volatile int chunking$lightWriteEpoch;
+
+    @Override
+    public int chunking$lightWriteEpoch() {
+        return this.chunking$lightWriteEpoch;
+    }
+
+    @Unique
     private LevelChunkSection[] chunking$ensureSectionCache() {
         LevelChunkSection[] secs = this.chunking$sections;
         if (secs == null) {
@@ -135,7 +145,21 @@ public abstract class ProtoChunkMixin extends ChunkAccess {
             return !hasNoLeaves
                     || (!(prev.getBlock() instanceof LeavesBlock) && !(state.getBlock() instanceof LeavesBlock));
         }
+        if (prev.getBlock() instanceof LeavesBlock
+                && state.getBlock() instanceof LeavesBlock
+                && prev.getFluidState().isEmpty() == state.getFluidState().isEmpty()
+                && prev.blocksMotion() == state.blocksMotion()) {
+            return true;
+        }
         return false;
+    }
+
+    @Unique
+    private static boolean chunking$isUniformAir(LevelChunkSection section) {
+        if ((Object) section.getStates() instanceof PalettedContainerAccess<?> acc) {
+            return acc.chunking$getSingleUniformValue() == CHUNKING$AIR;
+        }
+        return section.hasOnlyAir();
     }
 
     /**
@@ -155,7 +179,12 @@ public abstract class ProtoChunkMixin extends ChunkAccess {
         }
         LevelChunkSection section = secs[secIdx];
         boolean wasEmpty = section.hasOnlyAir();
-        if (wasEmpty && (state == CHUNKING$AIR || state.is(Blocks.AIR))) {
+        if (chunking$isUniformAir(section) && (state == CHUNKING$AIR || state.is(Blocks.AIR))) {
+            CachedHeightmaps cached = this.chunking$hmCache;
+            ChunkStatus curStatus = this.status;
+            if (cached == null || curStatus != cached.status()) {
+                chunking$ensureHeightmapsCached(curStatus, x & 15, y, z & 15, state, state);
+            }
             return state;
         }
         int lx = x & 15;
@@ -172,13 +201,18 @@ public abstract class ProtoChunkMixin extends ChunkAccess {
             return prev;
         }
 
+        boolean lightChanged = curStatus.isOrAfter(ChunkStatus.FEATURES)
+                && LightEngine.hasDifferentLightProperties(prev, state);
+        if (lightChanged) {
+            this.chunking$lightWriteEpoch++;
+        }
         LevelLightEngine le = this.lightEngine;
         if (le != null && curStatus.isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
             boolean nowEmpty = section.hasOnlyAir();
             if (nowEmpty != wasEmpty) {
                 le.updateSectionStatus(pos, nowEmpty);
             }
-            if (LightEngine.hasDifferentLightProperties(prev, state)) {
+            if (lightChanged) {
                 this.skyLightSources.update(this, lx, y, lz);
                 le.checkBlock(pos);
             }
@@ -265,7 +299,8 @@ public abstract class ProtoChunkMixin extends ChunkAccess {
                     allStandard = false;
                 }
                 count++;
-                if (prev != state && (pred == null || pred.test(prev) != pred.test(state))) {
+                if (prev != state && (pred == null || pred.test(prev) != pred.test(state)
+                        || (pred.test(state) && y + 1 > hm.getFirstAvailable(lx, lz)))) {
                     hm.update(lx, y, lz, state);
                 }
             }

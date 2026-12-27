@@ -24,6 +24,7 @@ import java.util.zip.Inflater;
 // tree dies immediately in young-gen Eden instead of accumulating in IOWorker.pendingWrites.
 public final class EncodedCache {
     public static final String PRE_ENCODED_KEY = "__chunking_frame__";
+    public static final ThreadLocal<Boolean> LRU_EVICTING = new ThreadLocal<>();
     private static final boolean COMPACT_HEAP = Runtime.getRuntime().maxMemory() <= (4608L * 1024L * 1024L);
     private static final int MAX_SCRATCH_BYTES = COMPACT_HEAP ? (128 * 1024) : (256 * 1024);
     private static final int MAX_COMPRESSED_SCRATCH_BYTES = 64 * 1024;
@@ -107,6 +108,29 @@ public final class EncodedCache {
             ensureCapacity(this.count + len);
             System.arraycopy(b, off, this.buf, this.count, len);
             this.count += len;
+        }
+
+        public void writeLongArray(long[] data, int len) {
+            if (len <= 0) {
+                return;
+            }
+            int byteLen = len << 3;
+            ensureCapacity(this.count + byteLen);
+            byte[] b = this.buf;
+            int p = this.count;
+            for (int i = 0; i < len; i++) {
+                long v = data[i];
+                b[p] = (byte) (v >>> 56);
+                b[p + 1] = (byte) (v >>> 48);
+                b[p + 2] = (byte) (v >>> 40);
+                b[p + 3] = (byte) (v >>> 32);
+                b[p + 4] = (byte) (v >>> 24);
+                b[p + 5] = (byte) (v >>> 16);
+                b[p + 6] = (byte) (v >>> 8);
+                b[p + 7] = (byte) v;
+                p += 8;
+            }
+            this.count = p;
         }
     }
 
@@ -255,15 +279,30 @@ public final class EncodedCache {
         }
         EncoderScratch s = acquireEncoderScratch();
         s.rawNbt.resetEmpty(32768);
+        ACTIVE_DIRECT_RAW_OUT.set(s.rawNbt);
         try {
             if (!writer.write(s.rawDos)) {
                 return null;
             }
             s.rawDos.flush();
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             return null;
+        } finally {
+            ACTIVE_DIRECT_RAW_OUT.remove();
         }
         return deflateScratchToFrame(s);
+    }
+
+    private static final ThreadLocal<FastByteOut> ACTIVE_DIRECT_RAW_OUT = new ThreadLocal<>();
+
+    static boolean tryWriteLongArrayDirect(DataOutputStream dos, long[] data, int len) throws IOException {
+        FastByteOut fastOut = ACTIVE_DIRECT_RAW_OUT.get();
+        if (fastOut == null) {
+            return false;
+        }
+        dos.flush();
+        fastOut.writeLongArray(data, len);
+        return true;
     }
 
     public static byte[] encodeDeflateFrame(CompoundTag tag) {
@@ -304,6 +343,8 @@ public final class EncodedCache {
             return s.out.toByteArray();
         } finally {
             s.deflater.reset();
+            s.rawNbt.resetEmpty(32768);
+            s.out.resetEmptyCap(16384, MAX_COMPRESSED_SCRATCH_BYTES);
         }
     }
 
@@ -331,6 +372,7 @@ public final class EncodedCache {
         } finally {
             s.byteIn.clearRef();
             s.inflater.reset();
+            s.rawNbt.resetEmptyCap(65536, MAX_DECODE_SCRATCH_BYTES);
         }
     }
 

@@ -167,11 +167,15 @@ public final class SettingsScreen extends Screen {
         ModConfig.setConfiguredWorkers(this.configuredWorkers);
 
         DebugHud.setVisible(this.liveHudOnLaunch);
-        ChunkEngine.get().workerPool().setParallelism(ModConfig.WORLDGEN_WORKERS);
-        if (this.smoothMode) {
-            FrameGuard.get().start(ChunkEngine.get().workerPool().parallelism(), ChunkingMod.LOGGER::info);
-        } else {
-            FrameGuard.get().stop();
+        if (!MixinPlugin.isC2meLoaded()
+                && !Boolean.getBoolean("chunking.passive")
+                && !Boolean.getBoolean("chunking.bench_only")) {
+            ChunkEngine.get().workerPool().setParallelism(ModConfig.WORLDGEN_WORKERS);
+            if (this.smoothMode) {
+                FrameGuard.get().start(ChunkEngine.get().workerPool().parallelism(), ChunkingMod.LOGGER::info);
+            } else {
+                FrameGuard.get().stop();
+            }
         }
         ModConfig.save();
         ClientRuntime.refreshRenderDistanceSlider();

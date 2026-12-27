@@ -36,6 +36,17 @@ public abstract class ChunkSkyLightSourcesMixin {
         throw new AssertionError();
     }
 
+    @Unique
+    private static final class FillScratch {
+        boolean[] onlyAir = new boolean[32];
+        BlockState[] uniformStates = new BlockState[32];
+        byte[] uniformKind = new byte[32];
+    }
+
+    @Unique
+    private static final ThreadLocal<FillScratch> CHUNKING$FILL_SCRATCH_TL =
+            ThreadLocal.withInitial(FillScratch::new);
+
     /**
      * @author Chunking
      * @reason Fast-path blocks that do not use shape-based light occlusion to skip VoxelShape lookups.
@@ -71,10 +82,19 @@ public abstract class ChunkSkyLightSourcesMixin {
         BlockState air = Blocks.AIR.defaultBlockState();
 
         int len = highest + 1;
-        boolean[] onlyAir = new boolean[len];
-        BlockState[] uniformStates = new BlockState[len];
-        byte[] uniformKind = new byte[len];
+        FillScratch scratch = CHUNKING$FILL_SCRATCH_TL.get();
+        if (scratch.onlyAir.length < len) {
+            scratch.onlyAir = new boolean[len];
+            scratch.uniformStates = new BlockState[len];
+            scratch.uniformKind = new byte[len];
+        }
+        boolean[] onlyAir = scratch.onlyAir;
+        BlockState[] uniformStates = scratch.uniformStates;
+        byte[] uniformKind = scratch.uniformKind;
         for (int s = 0; s < len; s++) {
+            onlyAir[s] = false;
+            uniformStates[s] = null;
+            uniformKind[s] = 0;
             LevelChunkSection sec = sections[s];
             if (sec.hasOnlyAir()) {
                 onlyAir[s] = true;
@@ -102,6 +122,7 @@ public abstract class ChunkSkyLightSourcesMixin {
                 this.set(index(lx, lz), Math.max(foundY, this.minY));
             }
         }
+        java.util.Arrays.fill(uniformStates, 0, len, null);
     }
 
     @Unique
@@ -121,6 +142,9 @@ public abstract class ChunkSkyLightSourcesMixin {
         for (int s = highest; s >= 0; s--) {
             int secBaseY = (minSectionY + s) << 4;
             if (onlyAir[s]) {
+                if (above.useShapeForLightOcclusion() && isEdgeOccluded(above, air)) {
+                    return aboveY;
+                }
                 above = air;
                 aboveY = secBaseY;
                 continue;

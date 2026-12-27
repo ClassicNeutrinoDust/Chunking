@@ -7,6 +7,7 @@ import net.minecraft.world.level.levelgen.SurfaceRules;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -21,6 +22,9 @@ public abstract class SurfaceSequenceRuleSourceMixin implements SequenceSourceAc
     @Shadow
     @Final
     private List<SurfaceRules.RuleSource> sequence;
+
+    @Unique
+    private volatile FastSurface.SequenceBlueprint chunking$blueprint;
 
     @Override
     public List<SurfaceRules.RuleSource> chunking$sequence() {
@@ -37,6 +41,11 @@ public abstract class SurfaceSequenceRuleSourceMixin implements SequenceSourceAc
         if (!ModConfig.FAST_SURFACE_RULES) {
             return;
         }
-        cir.setReturnValue(FastSurface.buildFlattenedSequence(this.sequence, context));
+        FastSurface.SequenceBlueprint bp = this.chunking$blueprint;
+        if (bp == null) {
+            bp = FastSurface.compileSequenceBlueprint(this.sequence);
+            this.chunking$blueprint = bp;
+        }
+        cir.setReturnValue(FastSurface.applySequenceBlueprint(bp, context));
     }
 }

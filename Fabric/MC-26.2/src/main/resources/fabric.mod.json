@@ -21,6 +21,7 @@
       "com.chunking.engine.client.compat.ModMenuEntry"
     ]
   },
+  "accessWidener": "chunking.accesswidener",
   "mixins": [
     "mixins/chunking.base.mixins.json",
     "mixins/chunking.scheduler.mixins.json",

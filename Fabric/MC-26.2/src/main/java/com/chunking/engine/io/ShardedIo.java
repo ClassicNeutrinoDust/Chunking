@@ -37,11 +37,13 @@ import java.util.function.Supplier;
 public final class ShardedIo {
     private static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
     private static final int PRIO_FOREGROUND = 0;
-    private static final int PRIO_BACKGROUND = 1;
-    private static final int PRIO_SHUTDOWN = 2;
-    private static final int BG_DRAIN_BATCH = 8;
-    private static final int BG_DRAIN_BATCH_BACKPRESSURE = 16;
+    private static final int PRIO_SCAN = 1;
+    private static final int PRIO_BACKGROUND = 2;
+    private static final int PRIO_SHUTDOWN = 3;
+    private static final int BG_DRAIN_BATCH = 4;
+    private static final int BG_DRAIN_BATCH_BACKPRESSURE = 8;
     private static final int BG_BACKPRESSURE_THRESHOLD = 64;
+    private static final int EMERGENCY_STORE_WRITE_THRESHOLD = 2048;
 
     private static final AtomicInteger THREAD_IDS = new AtomicInteger(1);
     private static final Object POOL_LOCK = new Object();
@@ -72,6 +74,7 @@ public final class ShardedIo {
 
     private static final class PendingWrite {
         CompoundTag data;
+        int coalescedCount = 1;
         final CompletableFuture<Void> result;
         List<CompletableFuture<Void>> extras;
 
@@ -110,10 +113,12 @@ public final class ShardedIo {
         final RegionFileStorage storage;
         final PriorityConsecutiveExecutor executor;
         final LinkedHashMap<ChunkPos, PendingWrite> pendingWrites = new LinkedHashMap<>();
+        final ConcurrentHashMap<Long, AtomicInteger> inflightWriteCounts = new ConcurrentHashMap<>(64);
         final ConcurrentHashMap<Long, Boolean> knownRegions = new ConcurrentHashMap<>(64);
         final AtomicInteger activeOps = new AtomicInteger();
         final FrameCache frameCache;
         boolean storeScheduled;
+        volatile boolean flushing;
 
         Shard(RegionFileStorage storage, PriorityConsecutiveExecutor executor, int frameCacheCap) {
             this.storage = storage;
@@ -122,10 +127,19 @@ public final class ShardedIo {
         }
     }
 
+    private final Path folder;
     private final Shard[] shards;
     private final int shardMask;
+    private final RegionMask writtenChunks = new RegionMask(64);
     private final AtomicBoolean closeStarted = new AtomicBoolean();
     private volatile boolean closed;
+
+    private static long mix64(long z) {
+        z += 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
+    }
 
     private static int roundDownPow2(int n) {
         int bit = Integer.highestOneBit(n);
@@ -142,8 +156,10 @@ public final class ShardedIo {
         long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
         boolean isClient = ModConfig.isClientEnvironment();
         boolean lowHeap = maxHeapMb <= 2560L;
-        int maxShards = lowHeap ? 4 : 8;
-        int defaultShards = isClient ? 2 : Math.max(2, Math.min(maxShards, cpus / 4));
+        int maxShards = lowHeap ? 4 : (cpus >= 48 ? 32 : (cpus >= 20 ? 16 : 8));
+        int defaultShards = isClient
+                ? roundDownPow2(Math.max(2, Math.min(4, cpus / 4)))
+                : Math.max(2, Math.min(maxShards, cpus / 3));
         int requestedShards = Integer.getInteger("chunking.io_shards", defaultShards);
         int count = roundDownPow2(Math.max(2, Math.min(maxShards, requestedShards)));
         int defaultFrameCap = isClient ? 128 : (lowHeap ? 512 : 2_048);
@@ -151,11 +167,16 @@ public final class ShardedIo {
         int minPerShardCap = (isClient || lowHeap) ? 32 : 128;
         int perShardCap = totalFrameCap > 0 ? Math.max(minPerShardCap, totalFrameCap / count) : 0;
         ExecutorService pool = sharedPool(count);
+        this.folder = folder;
         this.shards = new Shard[count];
         this.shardMask = count - 1;
+        int perShardRegionCache = Math.max(32, 256 / count);
         for (int i = 0; i < count; i++) {
             RegionFileStorage storage = (i == 0) ? primaryStorage : new RegionFileStorage(info, folder, sync);
-            PriorityConsecutiveExecutor exec = new PriorityConsecutiveExecutor(3, pool, info.type() + "-S" + i);
+            if ((Object) storage instanceof RegionStorageAccess access) {
+                access.chunking$setMaxRegionCacheSize(perShardRegionCache);
+            }
+            PriorityConsecutiveExecutor exec = new PriorityConsecutiveExecutor(4, pool, info.type() + "-S" + i);
             this.shards[i] = new Shard(storage, exec, perShardCap);
         }
     }
@@ -168,20 +189,19 @@ public final class ShardedIo {
                 if (exec == null) {
                     boolean isClient = ModConfig.isClientEnvironment();
                     int cpus = Runtime.getRuntime().availableProcessors();
+                    int maxPoolThreads = cpus >= 48 ? 32 : (cpus >= 20 ? 16 : 8);
                     int threads = isClient
-                            ? Math.max(2, Math.min(minThreads, 2))
-                            : Math.max(minThreads, Math.min(8, cpus / 4));
+                            ? Math.max(2, Math.min(minThreads, 4))
+                            : Math.max(minThreads, Math.min(maxPoolThreads, Math.max(4, cpus / 4)));
                     exec = Executors.newFixedThreadPool(threads, r -> {
                         Thread t = new Thread(() -> {
-                            if (isClient) {
-                                ThreadHints.enableClientBackgroundEcoQos();
-                            } else {
+                            if (!isClient) {
                                 ThreadHints.preferBackgroundECoreCurrentThread();
                             }
                             r.run();
                         }, "Chunking-ShardedIO-" + THREAD_IDS.getAndIncrement());
                         t.setDaemon(true);
-                        t.setPriority(isClient ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1) : Thread.NORM_PRIORITY);
+                        t.setPriority(com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(isClient));
                         return t;
                     });
                     sharedIoPool = exec;
@@ -212,33 +232,46 @@ public final class ShardedIo {
         int rx = pos.getRegionX();
         int rz = pos.getRegionZ();
         Shard shard = shardFor(rx, rz);
-        Long regionKey = Long.valueOf(ChunkPos.pack(rx, rz));
+        Long regionKey = Long.valueOf(mix64(ChunkPos.pack(rx, rz)));
         if (shard.knownRegions.get(regionKey) != Boolean.TRUE) {
             shard.knownRegions.put(regionKey, Boolean.TRUE);
         }
+        this.writtenChunks.add(pos.x(), pos.z());
         CompletableFuture<Void> outer = new CompletableFuture<>();
         shard.activeOps.incrementAndGet();
         try {
             if (this.closed || shutdownRequested.get()) {
                 return CompletableFuture.completedFuture(null);
             }
-            shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
-                // Do NOT drop already-accepted writes if shutdownRequested flips before this
-                // PRIO_FOREGROUND task executes; PRIO_SHUTDOWN drains after all PRIO_FOREGROUND tasks.
-                try {
-                    CompoundTag tag = dataSupplier.get();
-                    PendingWrite existing = shard.pendingWrites.get(pos);
-                    if (existing != null) {
-                        existing.data = tag;
-                        existing.addWaiter(outer);
-                    } else {
-                        shard.pendingWrites.put(pos, new PendingWrite(tag, outer));
+            long packedPos = mix64(pos.pack());
+            shard.inflightWriteCounts.computeIfAbsent(packedPos, k -> new AtomicInteger()).incrementAndGet();
+            try {
+                shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
+                    // Do NOT drop already-accepted writes if shutdownRequested flips before this
+                    // PRIO_FOREGROUND task executes; PRIO_SHUTDOWN drains after all PRIO_FOREGROUND tasks.
+                    try {
+                        CompoundTag tag = dataSupplier.get();
+                        PendingWrite existing = shard.pendingWrites.get(pos);
+                        if (existing != null) {
+                            existing.data = tag;
+                            existing.coalescedCount++;
+                            existing.addWaiter(outer);
+                        } else {
+                            shard.pendingWrites.put(pos, new PendingWrite(tag, outer));
+                        }
+                        if (shard.pendingWrites.size() > EMERGENCY_STORE_WRITE_THRESHOLD) {
+                            storeOnePending(shard);
+                        }
+                        tellStorePending(shard, shutdownRequested);
+                    } catch (Throwable t) {
+                        decrementInflightWrite(shard, packedPos, 1);
+                        outer.completeExceptionally(t);
                     }
-                    tellStorePending(shard, shutdownRequested);
-                } catch (Throwable t) {
-                    outer.completeExceptionally(t);
-                }
-            }));
+                }));
+            } catch (Throwable t) {
+                decrementInflightWrite(shard, packedPos, 1);
+                throw t;
+            }
         } finally {
             shard.activeOps.decrementAndGet();
         }
@@ -327,7 +360,7 @@ public final class ShardedIo {
             if (this.closed || shutdownRequested.get()) {
                 return CompletableFuture.completedFuture(null);
             }
-            shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
+            shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SCAN, () -> {
                 if (shutdownRequested.get()) {
                     future.complete(null);
                     return;
@@ -366,7 +399,7 @@ public final class ShardedIo {
                 if (this.closed || shutdownRequested.get()) {
                     shardSync.complete(null);
                 } else {
-                    shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
+                    shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SCAN, () -> {
                         while (!shard.pendingWrites.isEmpty()) {
                             storeOnePending(shard);
                         }
@@ -397,11 +430,53 @@ public final class ShardedIo {
 
     public boolean hasRegionFileOnDisk(int regionX, int regionZ) {
         Shard shard = shardFor(regionX, regionZ);
-        if (shard.knownRegions.get(Long.valueOf(ChunkPos.pack(regionX, regionZ))) == Boolean.TRUE) {
+        if (shard.knownRegions.get(Long.valueOf(mix64(ChunkPos.pack(regionX, regionZ)))) == Boolean.TRUE) {
             return true;
         }
         return (Object) shard.storage instanceof RegionStorageAccess access
                 && access.chunking$hasRegionFileOnDisk(regionX, regionZ);
+    }
+
+    public boolean hasChunkInStorage(int chunkX, int chunkZ) {
+        return this.writtenChunks.contains(chunkX, chunkZ)
+                || hasPreExistingRegionFile(chunkX >> 5, chunkZ >> 5);
+    }
+
+    public boolean hasPendingWrite(ChunkPos pos) {
+        Shard shard = shardFor(pos.getRegionX(), pos.getRegionZ());
+        AtomicInteger count = shard.inflightWriteCounts.get(mix64(pos.pack()));
+        return count != null && count.get() > 0;
+    }
+
+    private static void decrementInflightWrite(Shard shard, long packedPos, int delta) {
+        shard.inflightWriteCounts.computeIfPresent(packedPos, (k, count) ->
+                count.addAndGet(-delta) <= 0 ? null : count);
+    }
+
+    public byte[] readRegionLocationHeader(int regionX, int regionZ) {
+        Path dir = this.folder;
+        if (dir == null) {
+            return null;
+        }
+        Path file = dir.resolve("r." + regionX + "." + regionZ + ".mca");
+        if (!java.nio.file.Files.exists(file)) {
+            return null;
+        }
+        byte[] header = new byte[4096];
+        try (java.nio.channels.SeekableByteChannel ch = java.nio.file.Files.newByteChannel(file)) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(header);
+            int total = 0;
+            while (buf.hasRemaining()) {
+                int n = ch.read(buf);
+                if (n < 0) {
+                    break;
+                }
+                total += n;
+            }
+            return total >= 4096 ? header : null;
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     private static void tellStorePending(Shard shard, AtomicBoolean shutdownRequested) {
@@ -456,6 +531,8 @@ public final class ShardedIo {
         } catch (Throwable t) {
             LOGGER.error("Failed to store chunk {} on sharded I/O", pos, t);
             pw.completeExceptionally(t);
+        } finally {
+            decrementInflightWrite(shard, mix64(pos.pack()), pw.coalescedCount);
         }
     }
 
@@ -464,11 +541,17 @@ public final class ShardedIo {
             return;
         }
         this.closed = true;
-        // Dekker drain: wait for any caller that passed the `closed` check before it flipped
+        // Dekker drain (bounded): wait for any caller that passed the `closed` check before it flipped
         // to finish calling `shard.executor.schedule(...)` before we enqueue PRIO_SHUTDOWN.
+        long spinDeadline = System.nanoTime() + 2_000_000_000L;
         for (Shard shard : this.shards) {
-            while (shard.activeOps.get() > 0) {
-                Thread.onSpinWait();
+            int spins = 0;
+            while (shard.activeOps.get() > 0 && System.nanoTime() < spinDeadline) {
+                if (++spins < 1024) {
+                    Thread.onSpinWait();
+                } else {
+                    Thread.yield();
+                }
             }
         }
         CompletableFuture<?>[] barriers = new CompletableFuture<?>[this.shards.length];
@@ -477,23 +560,79 @@ public final class ShardedIo {
             final int idx = i;
             final Shard shard = this.shards[i];
             CompletableFuture<Void> barrier = new CompletableFuture<>();
-            shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SHUTDOWN, () -> {
-                try {
-                    while (!shard.pendingWrites.isEmpty()) {
-                        storeOnePending(shard);
-                    }
+            try {
+                shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_SHUTDOWN, () -> {
                     try {
-                        shard.storage.flush();
-                    } catch (IOException e) {
-                        flushErrors[idx] = e;
+                        while (!shard.pendingWrites.isEmpty()) {
+                            storeOnePending(shard);
+                        }
+                        try {
+                            shard.flushing = true;
+                            shard.storage.flush();
+                        } catch (IOException e) {
+                            flushErrors[idx] = e;
+                        } finally {
+                            shard.flushing = false;
+                        }
+                    } finally {
+                        barrier.complete(null);
                     }
-                } finally {
-                    barrier.complete(null);
-                }
-            }));
+                }));
+            } catch (Throwable t) {
+                barrier.complete(null);
+            }
             barriers[i] = barrier;
         }
-        CompletableFuture.allOf(barriers).join();
+        CompletableFuture<Void> allBarriers = CompletableFuture.allOf(barriers);
+        long lastProgressNanos = System.nanoTime();
+        int lastTotalPending = -1;
+        boolean allCompleted = false;
+        while (!allCompleted) {
+            try {
+                allBarriers.get(10L, java.util.concurrent.TimeUnit.SECONDS);
+                allCompleted = true;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                LOGGER.warn("Interrupted while waiting for ShardedIo close flush barriers");
+                break;
+            } catch (java.util.concurrent.TimeoutException te) {
+                int remainingShards = 0;
+                int totalPending = 0;
+                boolean anyFlushing = false;
+                for (int i = 0; i < barriers.length; i++) {
+                    if (!barriers[i].isDone()) {
+                        remainingShards++;
+                        totalPending += this.shards[i].inflightWriteCounts.size();
+                        if (this.shards[i].flushing) {
+                            anyFlushing = true;
+                        }
+                    }
+                }
+                if (remainingShards == 0) {
+                    allCompleted = true;
+                    break;
+                }
+                long now = System.nanoTime();
+                if (lastTotalPending < 0 || totalPending < lastTotalPending) {
+                    lastTotalPending = totalPending;
+                    lastProgressNanos = now;
+                }
+                long stalledSeconds = (now - lastProgressNanos) / 1_000_000_000L;
+                long stallLimitSeconds = anyFlushing ? 300L : 60L;
+                LOGGER.warn(
+                        "Waiting for ShardedIo close flush barriers: {} shard(s) remaining, ~{} pending write(s), flushing={}, stalled {}s/{}s",
+                        remainingShards, totalPending, anyFlushing, stalledSeconds, stallLimitSeconds);
+                if (stalledSeconds >= stallLimitSeconds) {
+                    LOGGER.error(
+                            "Aborting ShardedIo close flush wait after {}s with zero progress ({} shard(s) still flushing)",
+                            stallLimitSeconds, remainingShards);
+                    break;
+                }
+            } catch (Throwable err) {
+                LOGGER.warn("Error waiting for ShardedIo close flush barriers", err);
+                break;
+            }
+        }
 
         IOException firstError = null;
         for (IOException fe : flushErrors) {
@@ -505,22 +644,27 @@ public final class ShardedIo {
                 }
             }
         }
-        for (Shard shard : this.shards) {
+        for (int i = 0; i < this.shards.length; i++) {
+            Shard shard = this.shards[i];
             try {
                 shard.executor.close();
             } catch (Throwable ignored) {
             }
-            try {
-                shard.storage.close();
-            } catch (IOException e) {
-                if (firstError == null) {
-                    firstError = e;
-                } else {
-                    firstError.addSuppressed(e);
+            if (barriers[i].isDone()) {
+                try {
+                    shard.storage.close();
+                } catch (IOException e) {
+                    if (firstError == null) {
+                        firstError = e;
+                    } else {
+                        firstError.addSuppressed(e);
+                    }
                 }
-            }
-            if (shard.frameCache != null) {
-                shard.frameCache.clear();
+                if (shard.frameCache != null) {
+                    shard.frameCache.clear();
+                }
+            } else {
+                LOGGER.error("Skipping RegionFileStorage.close() for shard {} because flush barrier did not complete", i);
             }
         }
         if (firstError != null) {
