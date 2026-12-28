@@ -1,13 +1,44 @@
+# Build & Gradle
 build/
 .gradle/
+out/
+bin/
+*.class
+
+# Minecraft / Fabric runtime
 run/
 logs/
+config/
+crash-reports/
+debug/
+world/
+world_*/
+.mixin.out/
+*.log
+*.log.gz
+*.sparkprofile
+*.hprof
+*.jfr
+hs_err_pid*.log
+replay_pid*.log
+
+# IDEs & Editors
 .idea/
 *.iml
-run/saves/
-run/logs/
-run/config/spark/*.sparkprofile
-*.sparkprofile
-.mixin.out/
-run/crash-reports/
-run/debug/
+*.iws
+*.ipr
+.vscode/
+.eclipse/
+.settings/
+.project
+.classpath
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.bak
+*.tmp
+*.swp
+*~
+GEMINI.md
