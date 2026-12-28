@@ -10,3 +10,8 @@
 - Added new config options for chunk send speed, native AVX2/NEON acceleration, terrain compiler, built-in lighting, low-memory chunk encoder, idle autosave, and POI unloading and made the CPU core management adapt to every CPU and better scaling overall.
 - Rewrote config file descriptions, Cloth Config tabs, built-in fallback settings screen, and keybind labels.
 - Updated startup logging to print the actual mod version from Fabric metadata.
+
+## 2.1.1-MC-26.2-BETA
+
+- fix: potential NullPointerException when validating modded density functions in NoiseJit.
+- fix: -Dchunking.p_core_mode=p_then_any JVM Arg being ignored on clients
