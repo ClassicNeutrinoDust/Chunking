@@ -89,6 +89,7 @@ Optional native libraries for x64 are bundled (with ARM64 build support in `.git
 
 ## Downloads
 Curseforge: https://www.curseforge.com/minecraft/mc-mods/chunking
+
 Modrinth: Waiting for review
 
 ## License
