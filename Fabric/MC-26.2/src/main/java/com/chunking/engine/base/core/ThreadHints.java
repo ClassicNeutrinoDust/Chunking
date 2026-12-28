@@ -234,7 +234,7 @@ public final class ThreadHints {
             return fallback;
         }
         String mode = raw.trim().toLowerCase(Locale.ROOT);
-        if (MODE_P_ALL.equals(mode) || MODE_P_THEN_E.equals(mode) || MODE_HINT_ONLY.equals(mode)) {
+        if (MODE_P_ALL.equals(mode) || MODE_P_THEN_E.equals(mode) || MODE_P_THEN_ANY.equals(mode) || MODE_HINT_ONLY.equals(mode)) {
             return mode;
         }
         return fallback;
