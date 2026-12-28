@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      force_curseforge:
+        description: 'Upload to CurseForge even if the GitHub release already exists (use after a failed upload)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: build-and-release-${{ github.ref }}
@@ -69,8 +74,13 @@ jobs:
           fi
 
           PROPS_FILE="${PROJECT_DIR}/gradle.properties"
-          MOD_VERSION="$(grep -E '^mod_version=' "$PROPS_FILE" | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs)"
-          ARCHIVES_NAME="$(grep -E '^archives_base_name=' "$PROPS_FILE" | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs)"
+          prop() {
+            { grep -E "^$1[[:space:]]*=" "$PROPS_FILE" || true; } | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs
+          }
+
+          MOD_VERSION="$(prop mod_version)"
+          ARCHIVES_NAME="$(prop archives_base_name)"
+          MC_VERSION="$(prop minecraft_version)"
           if [ -z "$MOD_VERSION" ]; then
             echo "::error::mod_version is missing in $PROPS_FILE"
             exit 1
@@ -83,13 +93,36 @@ jobs:
           RELEASE_NAME="${ARCHIVES_NAME} ${MOD_VERSION}"
           PRERELEASE="${{ inputs.prerelease || false }}"
 
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "version=$MOD_VERSION" >> "$GITHUB_OUTPUT"
-          echo "archives_name=$ARCHIVES_NAME" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "release_name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | Tag: $TAG | Prerelease: $PRERELEASE"
+          # CurseForge release type: gradle.properties first, else the version name.
+          # The GitHub pre-release flag comes only from the checkbox.
+          CF_RELEASE_TYPE="$(prop curseforge_release_type)"
+          CF_RELEASE_TYPE="${CF_RELEASE_TYPE,,}"
+          if [ -z "$CF_RELEASE_TYPE" ]; then
+            case "${MOD_VERSION,,}" in
+              *alpha*) CF_RELEASE_TYPE="alpha" ;;
+              *beta*|*-rc*|*-pre*) CF_RELEASE_TYPE="beta" ;;
+              *) CF_RELEASE_TYPE="release" ;;
+            esac
+          fi
+          case "$CF_RELEASE_TYPE" in
+            release|beta|alpha) ;;
+            *) echo "::error::curseforge_release_type must be release, beta or alpha."; exit 1 ;;
+          esac
+
+          {
+            echo "dir=$PROJECT_DIR"
+            echo "version=$MOD_VERSION"
+            echo "archives_name=$ARCHIVES_NAME"
+            echo "tag=$TAG"
+            echo "release_name=$RELEASE_NAME"
+            echo "prerelease=$PRERELEASE"
+            echo "mc_version=$MC_VERSION"
+            echo "cf_project_id=$(prop curseforge_project_id)"
+            echo "cf_environments=$(prop curseforge_environments)"
+            echo "cf_dependencies=$(prop curseforge_required_dependencies)"
+            echo "cf_release_type=$CF_RELEASE_TYPE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | MC: $MC_VERSION | Tag: $TAG | CurseForge: $CF_RELEASE_TYPE"
 
       - name: Check existing release
         id: check
@@ -98,6 +131,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           UPDATE_EXISTING: ${{ inputs.update_existing || false }}
+          FORCE_CURSEFORGE: ${{ inputs.force_curseforge || false }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             EXISTS="true"
@@ -112,8 +146,16 @@ jobs:
             echo "Release $TAG already exists. Bump mod_version in gradle.properties to publish a new release (or run manually with update_existing=true)."
           fi
 
+          # CurseForge gets new versions only, so updates never create duplicate files
+          if [ "$EXISTS" = "false" ] || [ "$FORCE_CURSEFORGE" = "true" ]; then
+            CURSEFORGE="true"
+          else
+            CURSEFORGE="false"
+          fi
+
           echo "exists=$EXISTS" >> "$GITHUB_OUTPUT"
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "curseforge=$CURSEFORGE" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 25
         uses: actions/setup-java@v4
@@ -148,7 +190,7 @@ jobs:
           if-no-files-found: error
 
       - name: Extract latest changelog entry
-        if: steps.check.outputs.should_release == 'true'
+        if: steps.check.outputs.should_release == 'true' || steps.check.outputs.curseforge == 'true'
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.meta.outputs.dir }}
@@ -180,39 +222,104 @@ jobs:
 
           notes = ""
           if changelog_path is not None:
-              text = changelog_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-              lines = text.split("\n")
-              header_indices = [i for i, line in enumerate(lines) if re.match(r"^##\s+", line)]
-              if header_indices:
-                  for pos in range(len(header_indices) - 1, -1, -1):
-                      start = header_indices[pos]
-                      end = header_indices[pos + 1] if pos + 1 < len(header_indices) else len(lines)
-                      chunk = trim_edges(lines[start:end])
-                      body = trim_edges(lines[start + 1:end])
-                      if body:
-                          notes = chunk
-                          break
-              if not notes:
-                  sep_indices = [i for i, line in enumerate(lines) if re.fullmatch(r"-{3,}", line.strip())]
-                  if sep_indices:
-                      for pos in range(len(sep_indices) - 1, -1, -1):
-                          start = sep_indices[pos] + 1
-                          end = sep_indices[pos + 1] if pos + 1 < len(sep_indices) else len(lines)
-                          chunk = trim_edges(lines[start:end])
-                          if chunk:
-                              notes = chunk
-                              break
-              if not notes:
-                  notes = trim_edges(lines)
+              lines = changelog_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").split("\n")
+              headers = [i for i, line in enumerate(lines) if re.match(r"^##\s+", line)]
+              wanted = re.compile(r"(?<![\w.+-])v?" + re.escape(mod_version) + r"(?![\w+-]|\.\w)", re.I)
+              for pos, start in enumerate(headers):
+                  if wanted.search(lines[start]):
+                      end = headers[pos + 1] if pos + 1 < len(headers) else len(lines)
+                      if trim_edges(lines[start + 1:end]):
+                          notes = trim_edges(lines[start:end])
+                      break
 
           if not notes:
-              notes = f"Release {mod_version}"
+              print(f"::error::No changelog entry for {mod_version}. Add a '## {mod_version}' heading with text under it. Nothing was released.")
+              raise SystemExit(1)
 
           Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
           print(f"Using changelog source: {changelog_path or 'none (fallback)'}")
           print("--- release_notes.md ---")
           print(notes)
           print("------------------------")
+          PYEOF
+
+      # Runs before the GitHub release, so a bad token or version stops everything early
+      - name: Prepare CurseForge metadata
+        if: steps.check.outputs.curseforge == 'true'
+        shell: bash
+        env:
+          CF_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          CF_PROJECT_ID: ${{ steps.meta.outputs.cf_project_id }}
+          CF_ENVIRONMENTS: ${{ steps.meta.outputs.cf_environments }}
+          CF_DEPENDENCIES: ${{ steps.meta.outputs.cf_dependencies }}
+          CF_RELEASE_TYPE: ${{ steps.meta.outputs.cf_release_type }}
+          MC_VERSION: ${{ steps.meta.outputs.mc_version }}
+          JAVA_VERSION: '25'
+          LOADER: 'Fabric'
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          env = os.environ
+          if not env["CF_TOKEN"]:
+              fail("Repository secret CURSEFORGE_TOKEN is missing.")
+          if not env["CF_PROJECT_ID"].isdigit():
+              fail("curseforge_project_id (a number) is missing in gradle.properties.")
+          if not env["MC_VERSION"]:
+              fail("minecraft_version is missing in gradle.properties.")
+
+          def api(path):
+              request = urllib.request.Request(
+                  f"https://minecraft.curseforge.com/api/{path}",
+                  headers={"X-Api-Token": env["CF_TOKEN"], "User-Agent": "github-actions-release"},
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  return json.load(response)
+
+          types = {t["id"]: t["slug"] for t in api("game/version-types")}
+          versions = api("game/versions")
+
+          def version_id(name, type_prefix):
+              found = [
+                  v["id"] for v in versions
+                  if v["name"].lower() == name.lower()
+                  and types.get(v["gameVersionTypeID"], "").startswith(type_prefix)
+              ]
+              if not found:
+                  fail(f"CurseForge has no '{name}' in version group '{type_prefix}'.")
+              return found[0]
+
+          environments = [e.strip() for e in (env["CF_ENVIRONMENTS"] or "client,server").split(",") if e.strip()]
+          ids = [
+              version_id(env["MC_VERSION"], "minecraft-"),
+              version_id(env["LOADER"], "modloader"),
+              version_id(f"Java {env['JAVA_VERSION']}", "java"),
+          ] + [version_id(e, "environment") for e in environments]
+
+          metadata = {
+              "changelog": Path("release_notes.md").read_text(encoding="utf-8"),
+              "changelogType": "markdown",
+              "displayName": env["RELEASE_NAME"],
+              "gameVersions": ids,
+              "releaseType": env["CF_RELEASE_TYPE"],
+          }
+          dependencies = [d.strip() for d in env["CF_DEPENDENCIES"].split(",") if d.strip()]
+          if dependencies:
+              metadata["relations"] = {
+                  "projects": [{"slug": d, "type": "requiredDependency"} for d in dependencies]
+              }
+
+          Path("cf_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+          print(f"MC {env['MC_VERSION']} | {env['LOADER']} | Java {env['JAVA_VERSION']} | {environments} | {env['CF_RELEASE_TYPE']}")
           PYEOF
 
       - name: Create or update GitHub Release
@@ -244,4 +351,24 @@ jobs:
             fi
             gh "${ARGS[@]}"
             gh release upload "$TAG" "$JAR_PATH" --clobber
+          fi
+
+      - name: Upload to CurseForge
+        if: steps.check.outputs.curseforge == 'true'
+        shell: bash
+        env:
+          CF_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          CF_PROJECT_ID: ${{ steps.meta.outputs.cf_project_id }}
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
+        run: |
+          HTTP_CODE="$(curl -sS -o cf_response.json -w '%{http_code}' \
+            -H "X-Api-Token: $CF_TOKEN" \
+            -F "metadata=<cf_metadata.json" \
+            -F "file=@$JAR_PATH" \
+            "https://minecraft.curseforge.com/api/projects/$CF_PROJECT_ID/upload-file")"
+          cat cf_response.json
+          echo
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::CurseForge upload failed (HTTP $HTTP_CODE). Fix the cause, then run the workflow manually with force_curseforge checked."
+            exit 1
           fi
