@@ -87,6 +87,10 @@ The built jar will be in `build/libs/Chunking-2.1.0-MC-26.2-BETA.jar`.
 
 Optional native libraries for x64 are bundled (with ARM64 build support in `.github/workflows/build-natives.yml`). If your CPU or platform isn't supported, Chunking falls back to pure Java automatically.
 
+## Downloads
+Curseforge: https://www.curseforge.com/minecraft/mc-mods/chunking
+Modrinth: Waiting for review
+
 ## License
 
 MIT
