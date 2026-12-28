@@ -1,0 +1,244 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'Benchmarks/**'
+      - '.gitignore'
+      - '.gitattributes'
+  workflow_dispatch:
+    inputs:
+      update_existing:
+        description: 'Update release notes and JAR if this version tag already exists'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect project directory and version
+        id: meta
+        shell: bash
+        run: |
+          PROJECT_DIR=""
+          shopt -s nullglob
+          FABRIC_PROPS=(Fabric/*/gradle.properties)
+          shopt -u nullglob
+
+          if [ ${#FABRIC_PROPS[@]} -gt 0 ]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              CHANGED_DIRS="$(git diff --name-only HEAD~1 HEAD | grep -E '^Fabric/[^/]+/' | cut -d/ -f1-2 | sort -u || true)"
+              CHANGED_COUNT="$(printf '%s\n' "$CHANGED_DIRS" | sed '/^$/d' | wc -l)"
+              if [ "$CHANGED_COUNT" -eq 1 ] && [ -f "$CHANGED_DIRS/gradle.properties" ]; then
+                PROJECT_DIR="$CHANGED_DIRS"
+              fi
+            fi
+            if [ -z "$PROJECT_DIR" ]; then
+              LATEST_PROP="$(printf '%s\n' "${FABRIC_PROPS[@]}" | sort -V | tail -n 1)"
+              PROJECT_DIR="$(dirname "$LATEST_PROP")"
+            fi
+          elif [ -f "gradle.properties" ] && [ -d "src" ]; then
+            PROJECT_DIR="."
+          else
+            echo "::error::Could not locate a Fabric project directory with gradle.properties."
+            exit 1
+          fi
+
+          PROPS_FILE="${PROJECT_DIR}/gradle.properties"
+          MOD_VERSION="$(grep -E '^mod_version=' "$PROPS_FILE" | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs)"
+          ARCHIVES_NAME="$(grep -E '^archives_base_name=' "$PROPS_FILE" | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs)"
+          if [ -z "$MOD_VERSION" ]; then
+            echo "::error::mod_version is missing in $PROPS_FILE"
+            exit 1
+          fi
+          if [ -z "$ARCHIVES_NAME" ]; then
+            ARCHIVES_NAME="Chunking"
+          fi
+
+          TAG="v${MOD_VERSION}"
+          RELEASE_NAME="${ARCHIVES_NAME} ${MOD_VERSION}"
+          if echo "$MOD_VERSION" | grep -qiE '(BETA|ALPHA|RC|PRE|SNAPSHOT)'; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "version=$MOD_VERSION" >> "$GITHUB_OUTPUT"
+          echo "archives_name=$ARCHIVES_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | Tag: $TAG | Prerelease: $PRERELEASE"
+
+      - name: Check existing release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          UPDATE_EXISTING: ${{ inputs.update_existing || false }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTS="true"
+          else
+            EXISTS="false"
+          fi
+
+          if [ "$EXISTS" = "false" ] || [ "$UPDATE_EXISTING" = "true" ]; then
+            SHOULD_RELEASE="true"
+          else
+            SHOULD_RELEASE="false"
+            echo "Release $TAG already exists. Bump mod_version in gradle.properties to publish a new release (or run manually with update_existing=true)."
+          fi
+
+          echo "exists=$EXISTS" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle 9.9.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.3'
+
+      - name: Build JAR
+        id: build
+        working-directory: ${{ steps.meta.outputs.dir }}
+        shell: bash
+        run: |
+          gradle clean build --no-daemon --console=plain
+          EXPECTED="${{ steps.meta.outputs.archives_name }}-${{ steps.meta.outputs.version }}.jar"
+          if [ ! -f "build/libs/$EXPECTED" ]; then
+            echo "::error::Expected jar build/libs/$EXPECTED was not created."
+            ls -la build/libs || true
+            exit 1
+          fi
+          echo "jar_path=${{ steps.meta.outputs.dir }}/build/libs/$EXPECTED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload built JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.archives_name }}-${{ steps.meta.outputs.version }}
+          path: ${{ steps.build.outputs.jar_path }}
+          if-no-files-found: error
+
+      - name: Extract latest changelog entry
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.meta.outputs.dir }}
+          MOD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          import re
+          from pathlib import Path
+
+          project_dir = Path(os.environ["PROJECT_DIR"])
+          mod_version = os.environ["MOD_VERSION"]
+          candidates = [
+              Path("CHANGELOG.md"),
+              Path("Changelog.md"),
+              Path("changelog.md"),
+              project_dir / "CHANGELOG.md",
+              project_dir / "Changelog.md",
+              project_dir / "changelog.md",
+          ]
+          changelog_path = next((p for p in candidates if p.is_file()), None)
+
+          def trim_edges(lines):
+              while lines and not lines[0].strip():
+                  lines.pop(0)
+              while lines and (not lines[-1].strip() or re.fullmatch(r"-{3,}", lines[-1].strip())):
+                  lines.pop()
+              return "\n".join(lines).strip()
+
+          notes = ""
+          if changelog_path is not None:
+              text = changelog_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+              lines = text.split("\n")
+              header_indices = [i for i, line in enumerate(lines) if re.match(r"^##\s+", line)]
+              if header_indices:
+                  for pos in range(len(header_indices) - 1, -1, -1):
+                      start = header_indices[pos]
+                      end = header_indices[pos + 1] if pos + 1 < len(header_indices) else len(lines)
+                      chunk = trim_edges(lines[start:end])
+                      body = trim_edges(lines[start + 1:end])
+                      if body:
+                          notes = chunk
+                          break
+              if not notes:
+                  sep_indices = [i for i, line in enumerate(lines) if re.fullmatch(r"-{3,}", line.strip())]
+                  if sep_indices:
+                      for pos in range(len(sep_indices) - 1, -1, -1):
+                          start = sep_indices[pos] + 1
+                          end = sep_indices[pos + 1] if pos + 1 < len(sep_indices) else len(lines)
+                          chunk = trim_edges(lines[start:end])
+                          if chunk:
+                              notes = chunk
+                              break
+              if not notes:
+                  notes = trim_edges(lines)
+
+          if not notes:
+              notes = f"Release {mod_version}"
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Using changelog source: {changelog_path or 'none (fallback)'}")
+          print("--- release_notes.md ---")
+          print(notes)
+          print("------------------------")
+          PYEOF
+
+      - name: Create or update GitHub Release
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          EXISTS: ${{ steps.check.outputs.exists }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EXISTS" = "false" ]; then
+            ARGS=(release create "$TAG" "$JAR_PATH" --title "$RELEASE_NAME" --notes-file release_notes.md --target "$TARGET_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          else
+            ARGS=(release edit "$TAG" --title "$RELEASE_NAME" --notes-file release_notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            else
+              ARGS+=(--prerelease=false)
+            fi
+            gh "${ARGS[@]}"
+            gh release upload "$TAG" "$JAR_PATH" --clobber
+          fi
