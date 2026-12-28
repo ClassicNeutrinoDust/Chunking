@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: false
+      prerelease:
+        description: 'Mark this release as a pre-release (hidden from the repo sidebar Latest badge)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: build-and-release-${{ github.ref }}
@@ -76,11 +81,7 @@ jobs:
 
           TAG="v${MOD_VERSION}"
           RELEASE_NAME="${ARCHIVES_NAME} ${MOD_VERSION}"
-          if echo "$MOD_VERSION" | grep -qiE '(BETA|ALPHA|RC|PRE|SNAPSHOT)'; then
-            PRERELEASE="true"
-          else
-            PRERELEASE="false"
-          fi
+          PRERELEASE="${{ inputs.prerelease || false }}"
 
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "version=$MOD_VERSION" >> "$GITHUB_OUTPUT"
@@ -230,6 +231,8 @@ jobs:
             ARGS=(release create "$TAG" "$JAR_PATH" --title "$RELEASE_NAME" --notes-file release_notes.md --target "$TARGET_SHA")
             if [ "$PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
+            else
+              ARGS+=(--latest)
             fi
             gh "${ARGS[@]}"
           else
@@ -237,7 +240,7 @@ jobs:
             if [ "$PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
             else
-              ARGS+=(--prerelease=false)
+              ARGS+=(--prerelease=false --latest)
             fi
             gh "${ARGS[@]}"
             gh release upload "$TAG" "$JAR_PATH" --clobber
