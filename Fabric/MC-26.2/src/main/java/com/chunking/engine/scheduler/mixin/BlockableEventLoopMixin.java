@@ -12,10 +12,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.function.BooleanSupplier;
 
-// Tracks BlockableEventLoop.managedBlock depth on non-server loops (such as
-// ServerChunkCache$MainThreadExecutor) so pollTask() budgeting never starves sync chunk waits, while
-// skipping MinecraftServer.waitUntilNextTick() so between-tick polling and sub-tick streaming remain
-// active.
+// tracks managedBlock depth and skips waitUntilNextTick
 @Mixin(BlockableEventLoop.class)
 public abstract class BlockableEventLoopMixin {
     @Unique

@@ -9,8 +9,6 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Caches Identifier.toString() on each immutable Identifier instance to eliminate repeated namespace +
-// ":" + path string allocations across client and server.
 @Mixin(Identifier.class)
 public abstract class IdentifierMixin {
     @Shadow
@@ -21,7 +19,7 @@ public abstract class IdentifierMixin {
     @Final
     private String path;
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on @Unique (Mixin/JEP 513 quirk)
     @Unique
     private String chunking$cachedString;
 

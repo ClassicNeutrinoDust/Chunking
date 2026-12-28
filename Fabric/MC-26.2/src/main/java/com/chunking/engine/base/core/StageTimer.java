@@ -2,9 +2,6 @@ package com.chunking.engine.base.core;
 
 import java.util.concurrent.atomic.LongAdder;
 
-// Lock-free nanosecond telemetry and backpressure controller across worldgen, lighting, and HLOD
-// stages. Ensures background HLOD work automatically yields when real chunk generation queues are
-// busy.
 public final class StageTimer {
     public enum Stage {
         STRUCTURE_STARTS,
@@ -19,9 +16,7 @@ public final class StageTimer {
         DISK_IO
     }
 
-    // Global gate for stage timing and LiveStats per-stage counters. Defaults to false so
-    // dedicated/headless servers avoid per-stage System.nanoTime() and LongAdder overhead; automatically
-    // enabled when LiveStats.sampleSnapshot() runs.
+    // off until LiveStats enables it (saves nanoTime)
     public static volatile boolean PROFILING_ENABLED = false;
 
     private final LongAdder[] totalNanos = new LongAdder[Stage.values().length];
@@ -55,8 +50,6 @@ public final class StageTimer {
         return Math.max(0L, activeRealWorldgenTasks.sum());
     }
 
-    // Returns true when real worldgen stages are heavily saturated so auxiliary HLOD samplers throttle
-    // their batch size to prevent memory/CPU contention.
     public boolean isWorldgenBackpressured(int workers) {
         return activeRealWorldgenCount() > Math.max(8L, workers * 2L);
     }

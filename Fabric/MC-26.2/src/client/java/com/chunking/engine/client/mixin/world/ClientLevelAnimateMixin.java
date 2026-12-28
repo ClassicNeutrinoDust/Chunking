@@ -15,11 +15,10 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Skips no-op Block.animateTick calls on common terrain blocks and reuses the already-fetched
-// BlockState's fluid state in ClientLevel.doAnimateTick.
+// skip empty animateTick and reuse fluid state
 @Mixin(ClientLevel.class)
 public abstract class ClientLevelAnimateMixin {
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin 0.8.7)
     @Unique
     private BlockState chunking$lastAnimateState;
 

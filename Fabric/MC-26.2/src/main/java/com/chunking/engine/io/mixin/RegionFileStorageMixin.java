@@ -34,7 +34,7 @@ import java.nio.file.Path;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
-// Respects sync-writes flag on RegionFileStorage and adds raw deflate frame read/write fast paths.
+// keeps sync-writes flag + raw frame read/write paths
 @Mixin(RegionFileStorage.class)
 public abstract class RegionFileStorageMixin implements RegionStorageAccess, RawFrameReadAccess {
     @Shadow

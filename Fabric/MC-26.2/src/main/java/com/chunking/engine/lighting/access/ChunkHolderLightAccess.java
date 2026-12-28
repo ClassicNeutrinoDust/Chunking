@@ -2,7 +2,7 @@ package com.chunking.engine.lighting.access;
 
 import net.minecraft.world.level.LightLayer;
 
-// Coalesces off-thread ChunkHolder light section notifications into a per-chunk bitmask.
+// batches off-thread light updates into a bitmask
 public interface ChunkHolderLightAccess {
     void chunking$queueLightSectionDirty(LightLayer type, int sectionY);
 

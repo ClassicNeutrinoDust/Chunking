@@ -37,14 +37,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.function.Consumer;
 
-// Optimizes hot LevelChunkSection.setBlockState calls with direct lock-free SimpleBitStorage access
-// across all bit widths (1..15) using power-of-2 bit shifts for 4/8-bit and exact division-free
-// reciprocal indexing for arbitrary widths (5, 6, 7, ...), C2-inlineable CallbackInfoReturnable
-// elimination, 0-bit no-op short-circuits, 2-entry palette ID/flag caches, and zero-work counter
-// updates when old and new states share air/ticking/fluid flags; reorders
-// LevelChunkSection.fillBiomesFromNoise to iterate x -> z -> y; supports bulk uniform/mixed cell
-// writes; and replaces recalcBlockCounts() with an allocation-free branchless bit-packed histogram
-// scanner.
+// fast setBlockState and x->z->y biome fill
 @Mixin(LevelChunkSection.class)
 public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess, Consumer<BlockState> {
     @Unique
@@ -53,14 +46,13 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
     @Unique
     private static final ThreadLocal<int[]> CHUNKING$RECALC_OUT_TL = ThreadLocal.withInitial(() -> new int[4]);
 
-    // Exact valuesPerLong = 64 / bits for SimpleBitStorage bit widths 1..15.
+    // 64 / bits for bit widths 1..15
     @Unique
     private static final int[] CHUNKING$VALUES_PER_LONG = {
             0, 64, 32, 21, 16, 12, 10, 9, 8, 7, 6, 5, 5, 4, 4, 4
     };
 
-    // Exact reciprocal multipliers ceil(65536 / (64 / bits)) for division-free cellIndex = (index * mul)
-    // >>> 16 across all 0 <= index < 4096 and bits 1..15.
+    // div-free cellIndex = (index * mul) >>> 16
     @Unique
     private static final int[] CHUNKING$DIV_MUL_16 = {
             0, 1024, 2048, 3121, 4096, 5462, 6554, 7282, 8192, 9363, 10923, 13108, 13108, 16384, 16384, 16384
@@ -89,7 +81,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
     @Shadow
     public abstract BlockState setBlockState(int x, int y, int z, BlockState state, boolean check);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on @Unique (Mixin/JEP 513 quirk)
     @Unique
     private Palette<BlockState> chunking$lastPalette;
     @Unique
@@ -160,8 +152,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
         return palette.valueFor(id);
     }
 
-    // Kept intentionally tiny so HotSpot C2 always inlines it into setBlockState and scalar-replaces
-    // CallbackInfoReturnable (eliminating per-call heap allocation).
+    // keep tiny so C2 inlines and drops CIR
     @Inject(
             method = "setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;",
             at = @At("HEAD"),
@@ -206,7 +197,6 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             return chunking$setBlockStateNonSimple(x, y, z, state, storage, palette);
         }
 
-        // Resolve newId and precomputed counter flags using per-section 2-entry cache.
         int newId;
         byte newFlags;
         if (palette == this.chunking$lastPalette && state == this.chunking$lastState) {
@@ -237,7 +227,6 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
                 ? ((y << 8) | (z << 4) | x)
                 : palAcc.chunking$strategy().getIndex(x, y, z);
 
-        // Division-free direct read/write for all SimpleBitStorage bit widths (1..15) with zero-write no-op exit.
         int bits = simple.getBits();
         int oldId;
         if (bits == 4) {
@@ -281,7 +270,6 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             }
         }
 
-        // Resolve oldState and oldFlags from cache before falling back to palette lookup.
         BlockState oldState;
         byte oldFlags;
         if (oldId == this.chunking$lastOldId && this.chunking$lastOldState != null) {
@@ -295,7 +283,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             oldFlags = this.chunking$lastOldFlags;
         }
 
-        // Common solid -> solid replacements (stone -> dirt/deepslate/ore) share flags == 1 and skip all counters.
+        // same flags (both 1), skip count updates
         if (oldFlags != newFlags) {
             chunking$applyFlagDiff(oldFlags, newFlags);
         }
@@ -331,7 +319,6 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             BitStorage storage,
             Palette<BlockState> palette
     ) {
-        // Uniform 0-bit section fast path: skip resize, write, and counters on no-op.
         if (storage instanceof ZeroBitStorage && palette.getSize() == 1) {
             BlockState single = palette instanceof SingleValuePalette<BlockState> sp
                     ? sp.valueFor(0)
@@ -501,7 +488,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
     @Override
     public void accept(BlockState oldState) {
         if (oldState.isAir()) {
-            // Overwriting CAVE_AIR / VOID_AIR (id != Blocks.AIR id) with a non-air state increases nonEmptyBlockCount.
+            // cave/void air != AIR, so solid bumps count
             this.nonEmptyBlockCount++;
         } else {
             if (oldState.isRandomlyTicking()) {
@@ -523,7 +510,7 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
     @Override
     @SuppressWarnings("unchecked")
     public void chunking$fillUniformSolidCell(int localBaseX, int localBaseY, int localBaseZ, int cw, int ch, BlockState state) {
-        // Fast path assumes state is non-air, non-ticking, non-fluid; fall back to exact per-block counters otherwise.
+        // non-air, non-ticking, non-fluid only
         int added = (state.isAir() || state.isRandomlyTicking() || !state.getFluidState().isEmpty())
                 ? -1
                 : ((PalettedContainerAccess<BlockState>) this.states)

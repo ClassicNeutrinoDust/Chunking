@@ -19,9 +19,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 
-// Replaces vanilla NoiseChunk$Cache2D's single-entry cache with a zero-overhead 1-entry fast check
-// plus a lazily borrowed, pooled 64-entry direct-mapped cache using unboxed @Overwrite to eliminate
-// CallbackInfoReturnable<Double> and per-chunk array heap allocations.
+// 1-entry fast path + pooled Cache2D table
 @Mixin(targets = "net.minecraft.world.level.levelgen.NoiseChunk$Cache2D")
 public abstract class NoiseCache2DMixin implements Cache2DAccess {
     @Unique
@@ -127,7 +125,7 @@ public abstract class NoiseCache2DMixin implements Cache2DAccess {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Double> heap boxing on Cache2D.compute.
+     * @reason Avoid CIR boxing on Cache2D.compute.
      */
     @Overwrite
     public double compute(DensityFunction.FunctionContext context) {

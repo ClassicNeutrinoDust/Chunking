@@ -4,21 +4,18 @@ import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.scheduler.FrameGuard;
 import net.minecraft.client.Minecraft;
 
-// Client-side runtime coordinator for framerate-independent 3D movement speed tracking, unified
-// render-thread per-frame streaming budgets with overshoot debt smoothing, fast single-frame spike
-// detection, GUI-transition grace windows, and widened render-distance sliders.
+// render-thread state: camera, budget, spikes, GUI grace
 public final class ClientRuntime {
     private static final ClientRuntime INSTANCE = new ClientRuntime();
     private static final double FAST_MOVEMENT_THRESHOLD_BPS = 12.0D;
     private static final double FAST_TURN_THRESHOLD_DPS = 140.0D;
 
-    // Smooth initial budget active immediately on world reset before the first rendered frame
+    // on right away after reset before first frame
     private static final long INITIAL_WORLD_LOAD_BUDGET_NS = 750_000L;
 
-    // Brief grace window when opening an in-game GUI (Inventory / Chest / Pause)
     private static final long GUI_TRANSITION_GRACE_NS = 140_000_000L;
 
-    // Render-thread-only camera velocity state
+    // render-thread only
     private double prevCamX = Double.NaN;
     private double prevCamY = Double.NaN;
     private double prevCamZ = Double.NaN;
@@ -31,19 +28,18 @@ public final class ClientRuntime {
     private static volatile long streamingBudgetTotalNs = 0L;
     private static volatile long streamingBudgetSpentNs = 0L;
 
-    // Fast single-frame spike detector (written by render thread, read cross-thread by integrated server)
+    // written on render thread, read by integrated server
     private static long lastRenderFrameNs = 0L;
     private static long localFrameEwmaNs = 16_666_667L;
     private static long renderPassEwmaNs = 4_000_000L;
     private static volatile int localSpikeCooldownFrames = 0;
 
-    // Zero-allocation GUI-transition grace window (written by render thread, read cross-thread by integrated server)
     private static volatile long guiTransitionUntilNs = 0L;
 
-    // Instant snap-turn hold window (zero EWMA lag on rapid camera flicks)
+    // skips EWMA lag on rapid camera flicks
     private static volatile long snapTurnUntilNs = 0L;
 
-    // Closed-loop render-pipeline backpressure telemetry (written on render thread, read cross-thread)
+    // written on render thread, read cross-thread
     private static volatile int clientPacketQueueSize = 0;
     private static volatile int clientLightQueueSize = 0;
     private static volatile long recentFastMoveUntilNs = 0L;
@@ -207,29 +203,24 @@ public final class ClientRuntime {
         return INSTANCE;
     }
 
-    // Starts a brief 140 ms grace window when an in-game GUI screen opens so widget/recipe-book
-    // initialization and first-frame rendering do not collide with heavy chunk streaming bursts.
+    // brief pause so GUI open skips streaming bursts
     public static void notifyGuiTransition() {
         long until = System.nanoTime() + GUI_TRANSITION_GRACE_NS;
         guiTransitionUntilNs = until == 0L ? 1L : until;
     }
 
-    // Thread-safe check for whether the client is within the brief GUI-opening grace window.
     public static boolean isInGuiTransition() {
         long until = guiTransitionUntilNs;
         return until != 0L && (until - System.nanoTime()) > 0L;
     }
 
-    // Records render-frame cadence on the render thread to detect single-frame hitches immediately
-    // (including high-refresh 120-240 Hz spikes below FrameGuard's 18 ms hitch floor).
-    // Records active LevelRenderer.render CPU+GL duration (excluding FramerateLimiter sleep) so
-    // Turbo-OFF or Sodium mesh-upload storms immediately register as render-pipeline load.
+    // active render time only, no limiter sleep
     public static void recordRenderPassDurationNs(long durationNs) {
         if (durationNs <= 0L || durationNs > 250_000_000L) {
             return;
         }
         long prev = renderPassEwmaNs;
-        // Fast attack (1/4), smooth decay (1/8)
+        // fast attack, slower decay
         long next = durationNs > prev
                 ? prev + ((durationNs - prev) >> 2)
                 : prev + ((durationNs - prev) >> 3);
@@ -243,12 +234,12 @@ public final class ClientRuntime {
             return;
         }
         long dtNs = nowNs - prevNs;
-        // Ignore non-positive deltas or long pauses (window minimize / loading screen)
+        // ignore minimize / loading pauses
         if (dtNs <= 0L || dtNs > 500_000_000L) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc != null && !mc.isWindowActive() && !com.chunking.engine.client.bench.ClientBenchDriver.ENABLED) {
+        if (mc != null && !mc.isWindowActive()) {
             localSpikeCooldownFrames = 0;
             return;
         }
@@ -259,8 +250,7 @@ public final class ClientRuntime {
 
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             long govBaseNs = (long) (Math.max(4.0D, governorBaselineMs) * 1_000_000.0D);
-            // Floor the ratio reference at 8.33 ms (120 FPS) so high stationary FPS (e.g. 300-500 FPS)
-            // dropping to 140-200 FPS while moving never self-chokes chunk generation.
+            // floor at 120 FPS so fast drops don't self-choke
             long effectiveBaseNs = Math.max(8_333_333L, Math.min(ewma, govBaseNs));
             long spikeThresholdNs = Math.max(18_000_000L, Math.max((long) (effectiveBaseNs * 2.0D), (long) (ewma * 1.60D)));
             if (dtNs > spikeThresholdNs) {
@@ -273,8 +263,7 @@ public final class ClientRuntime {
             }
             double ratio = (double) ewma / (double) effectiveBaseNs;
             float frameLoad = (float) Math.max(0.0D, Math.min(1.0D, (ratio - 1.35D) / 0.85D));
-            // Only apply an absolute emergency floor below 30 FPS so steady 60-75 FPS shader/iGPU
-            // baselines never pin clientRenderLoad at 1.00.
+            // only trigger under 30 FPS, leave steady 60-75 alone
             if (ewma > 33_333_333L) {
                 float absLoad = (float) Math.min(1.0D, (ewma - 33_333_333L) / 16_000_000.0D);
                 if (absLoad > frameLoad) {
@@ -287,8 +276,7 @@ public final class ClientRuntime {
             float lightLoad = clientLightQueueSize > 256
                     ? Math.min(0.65F, (clientLightQueueSize - 256) / 512.0F)
                     : 0.0F;
-            // Active render-pass duty cycle only signals overload when render work alone exceeds
-            // 82% of the frame budget (so normal Sodium/Iris frames at 50-75% duty never self-choke CPS).
+            // treat render pass as busy past 82% duty cycle
             long dutyDenomNs = Math.max(ewma, 16_666_667L);
             double renderDuty = (double) renderPassEwmaNs / (double) dutyDenomNs;
             float dutyLoad = ewma > 20_000_000L
@@ -298,13 +286,12 @@ public final class ClientRuntime {
             if (localSpikeCooldownFrames > 0) {
                 targetLoad = Math.max(targetLoad, 0.75F);
             }
-            // Asymmetric EWMA: quick attack (0.22) on real frame pressure, responsive decay (0.10) so recovery doesn't stall.
             float prevLoad = clientRenderLoad;
             float alpha = targetLoad > prevLoad ? 0.22F : 0.10F;
             float nextLoad = prevLoad + alpha * (targetLoad - prevLoad);
             clientRenderLoad = nextLoad;
 
-            // Schmitt-trigger hysteresis: enter busy >= 0.62, exit <= 0.34.
+            // hysteresis: enter >= 0.62, exit <= 0.34
             boolean wasBusy = renderPipelineBusy;
             boolean busy = wasBusy
                     ? (nextLoad > 0.34F || localSpikeCooldownFrames > 0)
@@ -329,14 +316,11 @@ public final class ClientRuntime {
         }
     }
 
-    // Thread-safe check for whether the client render thread recently experienced a single-frame spike.
     public static boolean isInLocalFrameSpike() {
         return localSpikeCooldownFrames > 0;
     }
 
-    // Computes a baseline-aware unified per-frame streaming budget so 60 FPS clients retain full high-CPS
-    // ingestion (2.5 ms/frame) while 120-240 FPS clients scale smoothly to avoid eating 35%+ of a single
-    // frame (protecting 0.1% low FPS without sacrificing per-second CPS).
+    // scale budget to frame time so high Hz stays smooth
     public static long computeFrameStreamingBudgetNs(FrameGuard gov) {
         FrameGuard.Level lvl = gov.level();
         boolean initialLoad = gov.isInitialWorldLoadWindow();
@@ -463,7 +447,7 @@ public final class ClientRuntime {
                         this.smoothedSpeedBps = Math.sqrt(distSq) / dtSec;
                     } else if (dtSec >= 1.0E-4D) {
                         double speedBps = Math.sqrt(distSq) / dtSec;
-                        // Framerate-independent EWMA (~100 ms time constant across 60-240 FPS)
+                        // ~100ms time constant regardless of FPS
                         double alpha = dtSec / (dtSec + 0.095D);
                         this.smoothedSpeedBps += alpha * (speedBps - this.smoothedSpeedBps);
                     }
@@ -537,9 +521,7 @@ public final class ClientRuntime {
         DebugHud.resetDisplay();
     }
 
-    // Widens Minecraft's render distance net.minecraft.client.OptionInstance range and codec to
-    // ModConfig.maxSliderRenderDistance() so values above 32 chunks can be selected and loaded from
-    // options.txt.
+    // widen option range/codec for >32 render distance
     public static void applyWidenedRenderDistanceRange(net.minecraft.client.OptionInstance<Integer> renderDistance) {
         if (renderDistance == null) {
             return;

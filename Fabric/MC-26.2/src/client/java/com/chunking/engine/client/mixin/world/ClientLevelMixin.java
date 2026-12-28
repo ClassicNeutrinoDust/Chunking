@@ -17,10 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Deque;
 
-// Enforces an independent governor-adaptive nanosecond Render-thread budget on
-// ClientLevel.pollLightUpdates() and accounts LevelLightEngine.runLightUpdates() against the shared
-// streaming budget so light update queues never cause frame spikes during GUI transitions, initial
-// world load, fast turns, or high-speed chunk streaming.
+// frame budget for pollLightUpdates / runLightUpdates
 @Mixin(ClientLevel.class)
 public abstract class ClientLevelMixin {
     @Shadow
@@ -44,8 +41,7 @@ public abstract class ClientLevelMixin {
     ) {
         long t0;
         int result;
-        // Run client light updates atomically without mid-BFS aborts so sections never flicker or
-        // trigger repeated multi-frame Sodium mesh rebuilds.
+        // run whole BFS or sections flicker and rebuild
         t0 = System.nanoTime();
         result = original.call(lightEngine);
         long elapsed = System.nanoTime() - t0;

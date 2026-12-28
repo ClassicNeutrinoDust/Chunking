@@ -6,21 +6,13 @@ import net.minecraft.world.level.chunk.DataLayer;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 
-// Single-writer, optimistic-read primitive-key hash tables for visible lighting snapshots. All
-// mutations occur strictly under StampedLock#writeLock() inside
-// LayerLightSectionStorage.swapSectionMap(), while client meshing threads and the Render thread read
-// lock-free via StampedLock#tryOptimisticRead(). Because each immutable backing State holds final
-// keys, vals, and mask fields, every key publication is preceded by VarHandle.releaseFence(), and
-// every probe loop is strictly bounded by mask + 1 iterations, an optimistic reader can never observe
-// an uninitialized value for a newly published key, suffer array-bounds faults, or fail to terminate
-// under concurrent writes.
+// visible light tables; hold writeLock when mutating
 public final class LightMaps {
     private static final int INITIAL_CAP = 64;
 
     private LightMaps() {}
 
-    // Returns a fresh 2048-byte snapshot without calling getData() on homogenous layers,
-    // which in vanilla allocates an all-zero array before filling it and risks a visibility race.
+    // copy 2048B directly to avoid getData() zero-fill race
     public static byte[] snapshotDataLayerBytes(DataLayer layer) {
         if (layer.isDefinitelyHomogenous()) {
             byte[] bytes = new byte[DataLayer.SIZE];

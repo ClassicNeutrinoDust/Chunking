@@ -9,8 +9,7 @@ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
 
 import java.lang.reflect.Field;
 
-// Direct cell-array evaluator matching net.minecraft.world.level.levelgen.OreVeinifier bit-for-bit
-// without per-voxel virtual DensityFunction.compute or slice coordinate updates.
+// direct port of OreVeinifier; keep exact match
 public final class FastOreVeins {
     private static final float VEININESS_THRESHOLD = 0.4F;
     private static final float VEIN_SOLIDNESS = 0.7F;
@@ -147,7 +146,7 @@ public final class FastOreVeins {
         if (absVt + edgeRoundoff < (double) VEININESS_THRESHOLD) {
             return defaultBlock;
         }
-        // Safe to short-circuit before PRNG since PositionalRandomFactory.at(bx, by, bz) is stateless per block
+        // safe to bail; PRNG is stateless per block
         if (veinRidged >= 0.0D) {
             return defaultBlock;
         }

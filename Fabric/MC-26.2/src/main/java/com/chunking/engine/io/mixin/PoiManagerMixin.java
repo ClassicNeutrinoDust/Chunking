@@ -12,8 +12,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Synchronizes PoiManager's shadowed loadedChunks set and evicts unloaded chunk entries when
-// SectionStorage evicts a chunk on unload.
+// sync loadedChunks and allow unload eviction
 @Mixin(PoiManager.class)
 public abstract class PoiManagerMixin implements PoiLoadedChunksAccess {
     @Shadow

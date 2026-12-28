@@ -2,7 +2,7 @@ package com.chunking.engine.chunk.net;
 
 import net.minecraft.world.level.chunk.LevelChunkSection;
 
-// Per-thread handoff state for zero-copy singleplayer chunk packet transfer.
+// thread-local singleplayer packet handoff
 public final class LocalChunkTransfer {
     public static final byte[] EMPTY_BUFFER = new byte[0];
 

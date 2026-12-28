@@ -57,8 +57,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-// Eliminates per-chunk biome quart scanning, structure-registry stream grouping, and per-biome feature
-// index remapping inside ChunkGenerator.applyBiomeDecoration.
 @Mixin(ChunkGenerator.class)
 public abstract class BiomeDecorationMixin {
     @Unique
@@ -76,8 +74,6 @@ public abstract class BiomeDecorationMixin {
     @Unique
     private record CachedStructures(java.lang.ref.WeakReference<Registry<Structure>> registryRef, int size, Structure[][] byStep) {}
 
-    // Single-allocation reusable crash-context supplier eliminating hundreds of per-chunk lambda allocations
-    // across heavy modded biome/structure packs.
     @Unique
     private static final class ChunkingDescSupplier<T> implements Supplier<String> {
         private final Registry<T> registry;
@@ -119,7 +115,6 @@ public abstract class BiomeDecorationMixin {
         throw new AssertionError();
     }
 
-    // Initialized in <init> (mixin field)
     @Unique
     private volatile List<FeatureSorter.StepFeatureData> chunking$cachedStepsRef;
 
@@ -185,8 +180,7 @@ public abstract class BiomeDecorationMixin {
             out.add(palette.valueFor(0));
             return;
         }
-        // Scan bit-packed storage into a 64-bit mask rather than blindly reading the palette so
-        // stale palette slot-0 entries left behind by vanilla fillBiomesFromNoise are excluded.
+        // read bit storage to skip stale slot-0 entries
         if (palSize <= 64 && storage instanceof SimpleBitStorage) {
             int bits = storage.getBits();
             long[] raw = storage.getRaw();
@@ -395,7 +389,7 @@ public abstract class BiomeDecorationMixin {
                             prevMinZ = guard.minSafeZ;
                             prevMaxZ = guard.maxSafeZ;
                             prevTop = guard.topFeature;
-                            // Margin of 2 blocks keeps Voronoi (px - 2) >> 2 and +1 strictly inside the scanned 3x3 chunks.
+                            // 2-block margin keeps Voronoi reads in 3x3 chunks
                             guard.minSafeX = (centerX - 1) * 16 + 2;
                             guard.maxSafeX = (centerX + 1) * 16 + 13;
                             guard.minSafeZ = (centerZ - 1) * 16 + 2;

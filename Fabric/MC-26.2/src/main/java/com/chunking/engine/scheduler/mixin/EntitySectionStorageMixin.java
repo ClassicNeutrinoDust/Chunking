@@ -10,9 +10,7 @@ import org.spongepowered.asm.mixin.Mixin;
 
 import java.util.stream.Stream;
 
-// Returns a snapshot stream from EntitySectionStorage.getExistingSectionsInChunk while inside
-// PersistentEntitySectionManager.updateChunkStatus so modded entity callbacks that add/remove
-// sections during chunk status transitions never throw ConcurrentModificationException (C2ME #635).
+// snapshot sections on status change (avoid CME)
 @Mixin(EntitySectionStorage.class)
 public abstract class EntitySectionStorageMixin<T extends EntityAccess> {
     @WrapMethod(method = "getExistingSectionsInChunk")

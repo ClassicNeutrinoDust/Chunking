@@ -21,9 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 
-// Classifies pure ore-vein NoiseInterpolator instances at NoiseChunk construction time so slice
-// filling can skip vertical coordinates above the ore vein ceiling (y <= 64) and replaces
-// ArrayList$Itr loops in updateForY/X/Z with indexed traversal.
+// tag ore interpolators; skip above y=64
 @Mixin(NoiseChunk.class)
 public abstract class NoiseChunkOreInitMixin {
     @Shadow
@@ -89,7 +87,7 @@ public abstract class NoiseChunkOreInitMixin {
 
     /**
      * @author Chunking
-     * @reason Indexed traversal avoiding ArrayList Iterator allocations when SIMD_NOISE is disabled.
+     * @reason Indexed loop, no Iterator alloc.
      */
     @Overwrite
     public void updateForY(int by, double ty) {
@@ -104,7 +102,7 @@ public abstract class NoiseChunkOreInitMixin {
 
     /**
      * @author Chunking
-     * @reason Indexed traversal avoiding ArrayList Iterator allocations when SIMD_NOISE is disabled.
+     * @reason Indexed loop, no Iterator alloc.
      */
     @Overwrite
     public void updateForX(int bx, double tx) {
@@ -119,7 +117,7 @@ public abstract class NoiseChunkOreInitMixin {
 
     /**
      * @author Chunking
-     * @reason Indexed traversal avoiding ArrayList Iterator allocations when SIMD_NOISE is disabled.
+     * @reason Indexed loop, no Iterator alloc.
      */
     @Overwrite
     public void updateForZ(int bz, double tz) {

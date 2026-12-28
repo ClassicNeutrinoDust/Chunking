@@ -29,9 +29,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Arrays;
 import java.util.Set;
 
-// Eliminates per-tree 7x HashSet<BlockPos>, Sets.union, Direction.values() array clones, and per-leaf
-// BlockPos.immutable() allocations inside TreeFeature.updateLeaves, and avoids Predicate dispatch in
-// validTreePos/isAirOrLeaves/isVine.
 @Mixin(TreeFeature.class)
 public abstract class TreeFeatureMixin {
     @Unique

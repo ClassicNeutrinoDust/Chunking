@@ -8,10 +8,7 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.Arrays;
 
-// Analytical Chebyshev distance tracker replacing PlayerTicketTracker's 2-pass
-// DynamicGraphMinFixedPoint BFS flood-fill. Single-player boundary crossings update only the
-// entering/leaving perimeter strips and changed overlap cells in O(R^2) arithmetic with zero graph
-// allocations or neighbor probes.
+// ring tracker replacing PlayerTicketTracker BFS
 public final class TicketRing {
     public interface ActiveCheck {
         boolean isActive(long pos);
@@ -78,7 +75,7 @@ public final class TicketRing {
             this.srcZ[i] = ChunkPos.getZ(sources[i]);
         }
 
-        // Remove chunks outside all player squares; defer callbacks until after fastIterator finishes.
+        // defer callbacks until fastIterator finishes
         int removedCount = 0;
         ObjectIterator<Long2ByteMap.Entry> it = Long2ByteMaps.fastIterator(chunks);
         while (it.hasNext()) {
@@ -192,7 +189,7 @@ public final class TicketRing {
             removeStrip(nx + radius + 1, ox + radius, oz - radius, oz + radius,
                     defaultLevel, chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
         }
-        // Leaving Z strip (overlap X range only, so corners are not visited twice)
+        // leaving Z strip (overlap X, skip corners)
         if (nz > oz) {
             removeStrip(oMinX, oMaxX, oz - radius, nz - radius - 1,
                     defaultLevel, chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
@@ -218,7 +215,7 @@ public final class TicketRing {
                     nx, nz, chunks, queueLevels, activeCheck, activeNotify, ticketNotify);
         }
 
-        // Overlap interior: only update cells whose Chebyshev distance actually changed
+        // overlap interior: changed cells only
         for (int cx = oMinX; cx <= oMaxX; cx++) {
             int odx = Math.abs(cx - ox);
             int ndx = Math.abs(cx - nx);

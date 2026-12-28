@@ -26,9 +26,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Replaces DistanceManager$PlayerTicketTracker's 2-pass BFS flood-fill
-// (DynamicGraphMinFixedPoint.runUpdates) with TicketRing, eliminating O(16,641) graph scans on every
-// chunk crossing during fast flight.
+// swaps PlayerTicketTracker BFS for TicketRing
 @Mixin(targets = "net.minecraft.server.level.DistanceManager$PlayerTicketTracker")
 public abstract class PlayerTicketTrackerMixin implements PlayerTicketAccess {
     @Shadow
@@ -45,7 +43,7 @@ public abstract class PlayerTicketTrackerMixin implements PlayerTicketAccess {
     @Shadow
     protected abstract void onLevelChange(long pos, int level, boolean hadTicket, boolean hasTicket);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin)
     @Unique
     private DistanceManager chunking$owner;
 
@@ -104,7 +102,7 @@ public abstract class PlayerTicketTrackerMixin implements PlayerTicketAccess {
             return;
         }
         if (!force && !this.chunking$dirty && playersPerChunk.size() == engine.lastSourceCount() && !playersPerChunk.isEmpty()) {
-            // Fast no-op when no addPlayer/removePlayer touched PlayerTicketTracker since last sync.
+            // unchanged since last sync
             return;
         }
 

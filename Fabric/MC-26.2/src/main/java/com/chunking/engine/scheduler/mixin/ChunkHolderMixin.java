@@ -23,7 +23,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 
-// Coalesces per-section light updates into primitive bitmasks and guards stale promotion callbacks.
+// batches light dirty marks, drops stale callbacks
 @Mixin(ChunkHolder.class)
 public abstract class ChunkHolderMixin implements ChunkHolderLightAccess {
     @Shadow
@@ -163,7 +163,7 @@ public abstract class ChunkHolderMixin implements ChunkHolderLightAccess {
         return changed;
     }
 
-    // Skip onFullChunkStatusChange if the chunk was demoted before promotion completed.
+    // skip if chunk demoted during promotion
     @Dynamic
     @WrapWithCondition(
             method = "lambda$scheduleFullChunkPromotion$0",

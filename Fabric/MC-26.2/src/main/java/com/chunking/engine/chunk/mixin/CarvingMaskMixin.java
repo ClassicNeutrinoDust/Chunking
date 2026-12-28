@@ -13,8 +13,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.util.BitSet;
 
-// Lazily sizes CarvingMask's BitSet backing array so uncarved chunks allocate 0 longs, and on the
-// first carved block allocates the full size once to avoid repeated BitSet.expandTo resizes.
+// lazy BitSet, allocated full-size on first set()
 @Mixin(CarvingMask.class)
 public abstract class CarvingMaskMixin {
     @Shadow
@@ -41,7 +40,7 @@ public abstract class CarvingMaskMixin {
 
     /**
      * @author Chunking
-     * @reason Pre-size lazy CarvingMask BitSet once on first carved block to eliminate Arrays.copyOf growth churn.
+     * @reason Pre-size lazy BitSet once on first carve.
      */
     @Overwrite
     public void set(int x, int y, int z) {

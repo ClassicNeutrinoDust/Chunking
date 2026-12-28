@@ -9,8 +9,7 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
-// Shared non-blocking caches on RandomState for preliminary surface levels, border noise slices, and
-// base heights.
+// lazy shared caches on RandomState
 @Mixin(RandomState.class)
 public abstract class RandomStateMixin implements RandomStateAccess {
     @Unique

@@ -9,8 +9,6 @@ import org.spongepowered.asm.mixin.Overwrite;
 
 import java.util.List;
 
-// Replaces iterator-allocating for (BlockPredicate p : this.predicates) in AllOfPredicate#test with an
-// indexed loop (zero ImmutableCollections$ListItr allocations).
 @Mixin(targets = "net.minecraft.world.level.levelgen.blockpredicates.AllOfPredicate")
 public abstract class AllOfPredicateMixin {
     /**

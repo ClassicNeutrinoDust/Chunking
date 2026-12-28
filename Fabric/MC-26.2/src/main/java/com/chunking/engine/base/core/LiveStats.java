@@ -9,7 +9,6 @@ import com.chunking.engine.scheduler.MoveTracker;
 import java.util.Arrays;
 import java.util.concurrent.atomic.LongAdder;
 
-// Lock-free live telemetry for FPS, rolling CPS, MSPT, and worker utilization.
 public final class LiveStats {
     private static final LiveStats INSTANCE = new LiveStats();
 
@@ -58,7 +57,7 @@ public final class LiveStats {
     private final LongAdder biomesDone = new LongAdder();
     private final LongAdder structureDone = new LongAdder();
 
-    // Frame-time ring buffer (written/read on Render Thread only -> zero locking, zero GC)
+    // render thread only
     private final double[] frameRingMs = new double[FRAME_RING_SIZE];
     private final double[] sortScratchMs = new double[FRAME_RING_SIZE];
     private int frameWriteIdx = 0;
@@ -68,7 +67,6 @@ public final class LiveStats {
     private volatile int resetEpoch = 0;
     private int observedResetEpoch = 0;
 
-    // 4 x 250ms sliding window for CPS
     private final long[] dLoads = new long[CPS_BUCKETS];
     private final long[] dSends = new long[CPS_BUCKETS];
     private final long[] dFeatures = new long[CPS_BUCKETS];
@@ -128,12 +126,12 @@ public final class LiveStats {
         }
     }
 
-    // Render-thread only, O(1), zero allocation.
+    // render thread only
     public void onFrame() {
         onFrame(System.nanoTime());
     }
 
-    // Render-thread only, O(1), zero allocation, reusing a caller-supplied timestamp.
+    // render thread only
     public void onFrame(long now) {
         checkRenderReset();
         long prev = this.lastFrameNs;
@@ -208,7 +206,7 @@ public final class LiveStats {
         this.cachedFps01PctLow = 0.0D;
     }
 
-    // Render-thread snapshot, updates CPS sliding window every 250 ms with zero heap allocation.
+    // render thread only - 250ms CPS window
     public Snapshot sampleSnapshot() {
         if (!StageTimer.PROFILING_ENABLED) {
             StageTimer.PROFILING_ENABLED = true;

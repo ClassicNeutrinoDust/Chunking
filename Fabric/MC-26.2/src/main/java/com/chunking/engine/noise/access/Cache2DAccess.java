@@ -2,8 +2,7 @@ package com.chunking.engine.noise.access;
 
 import net.minecraft.world.level.levelgen.DensityFunction;
 
-// Direct accessor bridge onto NoiseChunk$Cache2D so compiled JIT kernels query or populate the
-// 64-entry L1 2D column cache without allocating FunctionContext objects.
+// unboxed Cache2D lookup for JIT
 public interface Cache2DAccess {
     double chunking$sample2DFast(int bx, int bz);
 

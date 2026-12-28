@@ -10,7 +10,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-// Guards WoodlandMansionPieces$SimpleGrid reads/writes with a ReentrantReadWriteLock.
 @Mixin(targets = "net.minecraft.world.level.levelgen.structure.structures.WoodlandMansionPieces$SimpleGrid")
 public abstract class WoodlandMansionSimpleGridMixin {
     // Initialized in <init> (mixin field)

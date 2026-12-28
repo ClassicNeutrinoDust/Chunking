@@ -5,7 +5,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.chunk.ChunkAccess;
 
-// Column-first zero-allocation biome sampler bridge on Climate$Sampler.
 public interface ClimateSamplerAccess {
     boolean chunking$fillBiomesColumnFast(ChunkAccess chunkAccess, ClimateRTreeAccess<Holder<Biome>> biomeTree);
 

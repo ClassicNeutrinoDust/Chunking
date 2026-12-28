@@ -1,8 +1,6 @@
 package com.chunking.engine.io;
 
-// Per-thread unload save scope marker allowing SerializableChunkData.copyOf to skip defensive
-// LevelChunkSection.copy() allocations while serializing an unloading chunk that is no longer
-// reachable from live world maps.
+// skips section copies during unload save
 public final class UnloadSaveCtx {
     private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 

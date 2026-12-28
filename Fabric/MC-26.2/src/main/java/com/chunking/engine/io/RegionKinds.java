@@ -5,8 +5,7 @@ import net.minecraft.world.level.ChunkPos;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 
-// Non-evicting 2-bit-per-chunk status table (unknown / proto / full) backed by 256 bytes per 32x32
-// region.
+// 2-bit status table per chunk (256B/region)
 public final class RegionKinds {
     public static final int STATE_UNKNOWN = 0;
     public static final int STATE_PROTO = 1;

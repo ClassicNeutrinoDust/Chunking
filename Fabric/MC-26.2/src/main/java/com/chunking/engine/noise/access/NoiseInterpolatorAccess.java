@@ -1,7 +1,6 @@
 package com.chunking.engine.noise.access;
 
-// Direct accessor bridge onto NoiseChunk$NoiseInterpolator so compiled JIT kernels hoist cell corner
-// values into JVM double locals outside the inner cell voxel loop.
+// corner getters for JIT hoisting
 public interface NoiseInterpolatorAccess {
     double chunking$getNoise000();
 

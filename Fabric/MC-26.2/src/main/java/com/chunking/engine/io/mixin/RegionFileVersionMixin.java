@@ -12,9 +12,7 @@ import java.io.OutputStream;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 
-// Speeds up standard RFC-1950 zlib (RegionFileVersion.VERSION_DEFLATE) region writes by using
-// Deflater.BEST_SPEED (100% vanilla java.util.zip.InflaterInputStream-compatible) and releasing the
-// native z_stream immediately on stream close instead of queuing it for GC finalization.
+// BEST_SPEED + call end() on close instead of finalizer
 @Mixin(RegionFileVersion.class)
 public abstract class RegionFileVersionMixin {
     @Inject(method = "wrap(Ljava/io/OutputStream;)Ljava/io/OutputStream;", at = @At("HEAD"), cancellable = true)

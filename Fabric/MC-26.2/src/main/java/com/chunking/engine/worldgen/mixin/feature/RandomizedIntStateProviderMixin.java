@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Captures this.property locally so concurrent lazy initialization cannot race.
+// snapshot property so lazy init can't race
 @Mixin(RandomizedIntStateProvider.class)
 public abstract class RandomizedIntStateProviderMixin {
     @Shadow

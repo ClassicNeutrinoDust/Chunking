@@ -18,9 +18,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Performs C2ME-style idle-slack eager chunk autosaving between server ticks, strictly bounded to at
-// most one chunk per tick and only while worldgen is idle, players are stationary, and at least 10 ms
-// of headroom remains before nextTickTimeNanos so the server thread sleeps cleanly.
+// saves 1 chunk when idle with >12ms spare
 @Mixin(MinecraftServer.class)
 public abstract class MinecraftServerAutosaveMixin {
     @Shadow
@@ -47,6 +45,7 @@ public abstract class MinecraftServerAutosaveMixin {
     @Inject(method = "pollTaskInternal", at = @At("RETURN"), cancellable = true)
     private void chunking$idleSlackAutosave(CallbackInfoReturnable<Boolean> cir) {
         if (cir.getReturnValueZ()
+                || !ModConfig.IDLE_AUTOSAVE
                 || !ModConfig.CLIENT_FPS_OPTIMIZATIONS
                 || !LoadPacer.isLiveGameplay()) {
             return;

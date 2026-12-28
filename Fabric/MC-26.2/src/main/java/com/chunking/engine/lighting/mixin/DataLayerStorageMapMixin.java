@@ -15,9 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Replaces vanilla's 2-slot linear scan cache inside DataLayerStorageMap with a 64-slot direct-mapped
-// hash cache on updatingSectionData (cacheEnabled == true), cutting Long2ObjectOpenHashMap.get(long)
-// hash probes with zero wrapper/lambda allocations.
+// 64-slot cache for updatingSectionData
 @Mixin(DataLayerStorageMap.class)
 public abstract class DataLayerStorageMapMixin {
     @Unique
@@ -59,7 +57,7 @@ public abstract class DataLayerStorageMapMixin {
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunking$presizeMap(CallbackInfo ci) {
-        // Keep lazy initial sizing on clients to avoid unnecessary Old-Gen pre-allocation across dimensions.
+        // skip pre-sizing on clients to save memory
         if (this.map != null && this.map.isEmpty() && !com.chunking.engine.base.config.ModConfig.isClientEnvironment()) {
             this.map.ensureCapacity(1024);
         }
@@ -75,7 +73,7 @@ public abstract class DataLayerStorageMapMixin {
 
     /**
      * @author Chunking
-     * @reason 64-slot direct-mapped layer cache without @WrapMethod lambda overhead.
+     * @reason 64-slot layer cache without lambda overhead.
      */
     @Overwrite
     public DataLayer getLayer(long sectionPos) {
@@ -106,7 +104,7 @@ public abstract class DataLayerStorageMapMixin {
 
     /**
      * @author Chunking
-     * @reason Zero-alloc removeLayer with direct-mapped cache invalidation.
+     * @reason Zero-alloc removeLayer with cache invalidation.
      */
     @Overwrite
     public DataLayer removeLayer(long sectionPos) {
@@ -123,7 +121,7 @@ public abstract class DataLayerStorageMapMixin {
 
     /**
      * @author Chunking
-     * @reason Zero-alloc copyDataLayer replicating vanilla map.get().copy() while updating only the modified 64-slot cache entry.
+     * @reason Zero-alloc copyDataLayer updating one cache slot.
      */
     @Overwrite
     public DataLayer copyDataLayer(long sectionPos) {

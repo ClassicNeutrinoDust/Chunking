@@ -14,8 +14,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Caches packed light coordinates per particle for up to 4 ticks at the same block position and reuses
-// a thread-local BlockPos.MutableBlockPos to avoid per-frame allocations.
+// cache particle light 4 ticks (off with dyn-lights)
 @Mixin(Particle.class)
 public abstract class ParticleMixin {
     @Shadow
@@ -64,7 +63,7 @@ public abstract class ParticleMixin {
     private static final ThreadLocal<BlockPos.MutableBlockPos> CHUNKING$LIGHT_POS_TL =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin 0.8.7)
     @Unique
     private boolean chunking$hasCachedLight;
     @Unique

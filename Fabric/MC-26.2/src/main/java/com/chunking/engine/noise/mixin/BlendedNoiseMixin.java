@@ -21,9 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.lang.foreign.MemorySegment;
 
-// Eliminates virtual octave lookups, null-octave checks, CallbackInfoReturnable<Double> boxing,
-// redundant volatile barriers, and repeated PerlinNoise.wrap calls in BlendedNoise.compute with exact
-// IEEE-754 parity.
+// unboxed eval + cached octave tables
 @Mixin(BlendedNoise.class)
 public abstract class BlendedNoiseMixin implements BlendedNoiseAccess {
     @Unique
@@ -38,7 +36,7 @@ public abstract class BlendedNoiseMixin implements BlendedNoiseAccess {
     @Shadow @Final private double yFactor;
     @Shadow @Final private double smearScaleMultiplier;
 
-    // Immutable after <init> (initialized in <init>)
+    // immutable after <init>
     @Unique private volatile ImprovedNoise[] chunking$mainOcts;
     @Unique private double[] chunking$mainScales;
     @Unique private double[] chunking$mainInvScales;
@@ -243,7 +241,7 @@ public abstract class BlendedNoiseMixin implements BlendedNoiseAccess {
                         minPerms, minXo, minYo, minZo, minScales, minInv, minYMult, minSmear,
                         maxPerms, maxXo, maxYo, maxZo, maxScales, maxInv, maxYMult, maxSmear)
                 : null;
-        // Publish chunking$mainOcts last
+        // publish last (release fence)
         this.chunking$mainOcts = mOcts;
     }
 
@@ -254,7 +252,7 @@ public abstract class BlendedNoiseMixin implements BlendedNoiseAccess {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Double> heap boxing on BlendedNoise.compute.
+     * @reason Avoid CIR boxing on BlendedNoise.compute.
      */
     @Overwrite
     public double compute(DensityFunction.FunctionContext ctx) {
@@ -419,7 +417,7 @@ public abstract class BlendedNoiseMixin implements BlendedNoiseAccess {
         double fz = dz / this.xzFactor;
 
         MemorySegment nativeOcts = this.chunking$nativeOcts;
-        if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && (totalCount - sIdx) >= 4
+        if (ModConfig.NATIVE_ACCELERATION && CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && (totalCount - sIdx) >= 4
                 && NativeAvx2.hasBlendedKernel()) {
             NativeAvx2.evalBlendedColumn(
                     nativeOcts,

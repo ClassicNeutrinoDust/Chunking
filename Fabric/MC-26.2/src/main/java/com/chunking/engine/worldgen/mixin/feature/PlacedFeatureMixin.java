@@ -55,10 +55,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.stream.Stream;
 
-// Eliminates Stream.of(pos).flatMap(...) + IntStream.range + MutableBoolean + Spliterators allocations
-// (~700+ MB/5s) in PlacedFeature.placeWithContext across PlacementFilter, InSquarePlacement,
-// HeightRangePlacement, HeightmapPlacement, and RepeatingPlacement while preserving exact vanilla
-// traversal order.
 @Mixin(PlacedFeature.class)
 public abstract class PlacedFeatureMixin {
     @Shadow
@@ -273,7 +269,7 @@ public abstract class PlacedFeatureMixin {
         PlacementModifier mod = mods.get(idx);
         int nextIdx = idx + 1;
         boolean isVanilla = ModCompat.isVanillaClass(mod.getClass());
-        // PlacementFilter.getPositions is final, so modded filters can bypass Stream allocation safely.
+        // getPositions is final; modded filters skip Stream
         if (mod instanceof PlacementFilter filter) {
             if (mod.getClass() == BiomeFilter.class) {
                 FastPlacement.SingleBiomeGuard g = FastPlacement.SINGLE_BIOME_GUARD.get();
@@ -395,7 +391,7 @@ public abstract class PlacedFeatureMixin {
                                 && chunking$isUniformSection(sections[secIdx]);
                     }
                     if (cachedUniform) {
-                        // Uniform section with allowed(curY)==true && target(curY)==false: skip to section edge or maxSteps.
+                        // uniform section matched allowed only: skip it
                         int rem = maxSteps - i - 1;
                         if (goingUp) {
                             int secMaxY = ((secIdx + minSectionY) << 4) + 15;

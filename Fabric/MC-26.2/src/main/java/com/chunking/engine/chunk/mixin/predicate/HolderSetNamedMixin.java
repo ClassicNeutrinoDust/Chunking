@@ -16,9 +16,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 
-// Replaces HolderSet$Named.contains -> Holder.is(TagKey) -> SetN.probe hash lookups on block tags
-// (e.g. MatchingBlocksPredicate, WorldCarver.canReplaceBlock) with a cached O(1) long[] block-ID
-// bitset, invalidated on bind(...).
+// caches tag bitset, cleared on bind()
 @Mixin(HolderSet.Named.class)
 public abstract class HolderSetNamedMixin<T> {
     @Unique
@@ -41,7 +39,7 @@ public abstract class HolderSetNamedMixin<T> {
 
     /**
      * @author Chunking
-     * @reason O(1) block-ID bitset check for bound block tags with a single volatile read.
+     * @reason Fast tag bitset check for bound block tags.
      */
     @Overwrite
     public boolean contains(Holder<T> holder) {

@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
-// ForkJoinPool for parallel worldgen workers, prioritized below the server and render threads.
+// gen pool, lower priority than server/render
 public final class WorkerPool implements AutoCloseable {
     private static final long[] EMPTY_THREAD_IDS = new long[0];
 
@@ -61,7 +61,7 @@ public final class WorkerPool implements AutoCloseable {
         }
     }
 
-    // Lock-free per-worker TLAB allocation delta sampler (zero Threads_lock contention).
+    // lock-free per-worker TLAB alloc delta
     public static void recordCurrentWorkerAllocation() {
         if (!(Thread.currentThread() instanceof ChunkingForkJoinWorkerThread cwt)) {
             return;
@@ -87,8 +87,7 @@ public final class WorkerPool implements AutoCloseable {
         }
     }
 
-    // Gates submittedTasks/completedTasks LongAdder accounting and task wrapping. Defaults to false so hot
-    // dispatches submit raw Runnables with zero wrapper allocation.
+    // off by default to avoid wrapping Runnables
     public static volatile boolean TRACK_STATS = false;
 
     private static final class TrackedTask implements Runnable {
@@ -177,8 +176,7 @@ public final class WorkerPool implements AutoCloseable {
             return new ChunkingForkJoinWorkerThread(
                     fjp, this, this.threadIds.getAndIncrement(), slotIndex, threads);
         };
-        // Allow bounded compensation threads (up to +2..+8) so blocking modded worldgen/jigsaw
-        // tasks can never starve and deadlock the pool, while still preventing runaway thread explosions.
+        // extra threads stop blocking worldgen deadlocks
         int maxPoolSize = Math.min(256, threads + Math.max(2, Math.min(8, threads / 2)));
         return new ForkJoinPool(
                 threads,
@@ -214,9 +212,7 @@ public final class WorkerPool implements AutoCloseable {
         return this.cachedExecutor;
     }
 
-    // When already inside a stage task dispatched onto a ChunkingForkJoinWorkerThread, executes
-    // createBiomes / fillFromNoise directly on that worker thread without allocating a second async task
-    // or holding extra NoiseChunks in flight.
+    // run inline if already on a worker
     public Executor inlineIfWorkerExecutor() {
         return this.cachedInlineExecutor;
     }
@@ -227,7 +223,7 @@ public final class WorkerPool implements AutoCloseable {
     public long completed() { return completedTasks.sum(); }
     public long queueDepth() { return pool.getQueuedSubmissionCount() + pool.getQueuedTaskCount(); }
 
-    // Cached snapshot of currently live worker thread IDs (rebuilt only on thread start/exit).
+    // rebuilt only on worker start/exit
     public long[] activeWorkerThreadIds() {
         return this.activeWorkerThreadIdsSnapshot;
     }

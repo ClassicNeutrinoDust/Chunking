@@ -35,11 +35,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.concurrent.locks.StampedLock;
 
-// Eliminates full-map Long2ObjectOpenHashMap.clone() and Long2IntOpenHashMap.clone() copies in
-// LayerLightSectionStorage.swapSectionMap(), uses StampedLock optimistic reads over visible light
-// tables so client meshing + Render threads never contend on atomic CAS locks, maintains O(|changed|)
-// queued section tracking in markNewInconsistencies, and caches the active write DataLayer without
-// LongConsumer lambda allocations in setStoredLevel.
+// incremental swapSectionMap + StampedLock reads
 @Mixin(LayerLightSectionStorage.class)
 public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMap<M>>
         implements LightVisibleLockAccess, LightUpdatingAccess {
@@ -91,7 +87,6 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Unique
     private volatile int chunking$queuedSize;
 
-    // Initialized in <init> (mixin field)
     @Unique
     private StampedLock chunking$visibleLock;
 
@@ -226,7 +221,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Direct lock-free updatingSectionData lookup in storingLightForSection without getDataLayer(long, boolean) dispatch.
+     * @reason Direct lock-free updatingSectionData lookup.
      */
     @Overwrite
     protected boolean storingLightForSection(long sectionPos) {
@@ -348,7 +343,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Lock-free reads on updatingSectionData and StampedLock optimistic reads over visible light snapshots.
+     * @reason Lock-free updating reads and optimistic visible reads.
      */
     @Overwrite
     protected DataLayer getDataLayer(long sectionPos, boolean cached) {
@@ -371,7 +366,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Last-written section DataLayer cache plus inline border-section notification without LongConsumer lambda allocation.
+     * @reason Last-written layer cache and inline border notify.
      */
     @Overwrite
     protected void setStoredLevel(long blockPos, int level) {
@@ -411,7 +406,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Track dirty queued section keys incrementally so markNewInconsistencies is O(|changed|) instead of O(|queuedSections|).
+     * @reason Track dirty queued sections instead of full map scans.
      */
     @Overwrite
     protected void queueSectionData(long sectionPos, DataLayer data) {
@@ -468,7 +463,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Iterate only newly queued or newly initialized section keys in O(|changed|) instead of rescanning retained unloaded sections every light update.
+     * @reason Scan only changed sections instead of all queued ones.
      */
     @Overwrite
     protected void markNewInconsistencies(LightEngine<M, ?> lightEngine) {
@@ -549,7 +544,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     /**
      * @author Chunking
-     * @reason Incrementally patch changed sections and dirty sky columns onto visibleSectionData and StampedLock optimistic tables without full-map clones.
+     * @reason Patch only changed sections onto visible maps instead of cloning.
      */
     @Overwrite
     protected void swapSectionMap() {

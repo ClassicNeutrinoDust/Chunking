@@ -32,9 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-// Striped concurrent tables for StructureCheck replacing the coarse global loadedChunks lock and
-// per-structure featureChecks locks while preserving bounded eviction and lock-free reads on published
-// per-chunk structure count maps.
+// striped maps + copy-on-write reads for StructureCheck
 @Mixin(StructureCheck.class)
 public abstract class StructureCheckMixin {
     @Shadow
@@ -151,7 +149,7 @@ public abstract class StructureCheckMixin {
 
     /**
      * @author Chunking
-     * @reason Stripe-locked copy-on-write reference increment so concurrent checkStart readers never lock.
+     * @reason stripe-locked COW increment for lock-free reads
      */
     @Overwrite
     public void incrementReference(ChunkPos pos, Structure structure) {

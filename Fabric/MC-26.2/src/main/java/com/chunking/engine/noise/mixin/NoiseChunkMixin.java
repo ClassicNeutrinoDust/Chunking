@@ -29,9 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.List;
 import java.util.Map;
 
-// Replaces per-voxel virtual DensityFunction.compute() dispatch inside NoiseChunk.fillAllDirectly and
-// vertical slice fills with SteelMC-style compiled Java 25 native-JIT DAG kernels, and fast-skips
-// inactive ore-vein / pure-sky-air cells.
+// route fills/slices to JIT, skip dead cells
 @Mixin(NoiseChunk.class)
 public abstract class NoiseChunkMixin implements NoiseSliceEval {
     @Shadow
@@ -337,7 +335,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     @Unique
     private NoiseJit.BoundKernel chunking$resolveJitKernel(DensityFunction function) {
-        if (function == null || function == this.chunking$lastSkippedFn) {
+        if (!ModConfig.FAST_DENSITY_COMPILER || function == null || function == this.chunking$lastSkippedFn) {
             return null;
         }
         if (function == this.chunking$jitFn0) {
@@ -395,6 +393,9 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     @Override
     public NoiseJit.BoundKernel chunking$onFlatCacheInit(Object flatCache, DensityFunction filler) {
+        if (!ModConfig.FAST_DENSITY_COMPILER) {
+            return null;
+        }
         if (this.chunking$plan != null) {
             List<Object> flats = this.chunking$flatCaches;
             if (flats == null) {
@@ -426,8 +427,10 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             NoiseChunk.NoiseInterpolator interp,
             DensityFunction fn
     ) {
-        // Avoid caching column-probe (cellCountXZ == 1) NoiseChunks into the shared plan where
-        // FlatCache fill is skipped and could poison full-chunk slots with UNCACHEABLE.
+        if (!ModConfig.FAST_DENSITY_COMPILER) {
+            return null;
+        }
+        // column probes skip FlatCache; don't cache plan
         if (this.chunking$plan != null && this.cellCountXZ > 1) {
             List<NoiseChunk.NoiseInterpolator> interps = this.interpolators;
             for (int i = 0, n = interps.size(); i < n; i++) {
@@ -657,7 +660,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     /**
      * @author Chunking
-     * @reason Eliminate per-call CallbackInfo allocation when dispatching compiled NoiseJit cell fills.
+     * @reason Avoid CallbackInfo alloc dispatching JIT fills.
      */
     @Overwrite
     public void fillAllDirectly(double[] out, DensityFunction function) {
@@ -828,7 +831,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
         boolean scope = ModConfig.SIMD_NOISE && (this.blender == null || this.blender.isEmpty());
         this.chunking$initRouter = router;
         if (scope) {
-            this.chunking$plan = NoiseJit.getOrCreatePlan(router);
+            this.chunking$plan = ModConfig.FAST_DENSITY_COMPILER ? NoiseJit.getOrCreatePlan(router) : null;
             if (this.chunking$flatCaches == null) {
                 this.chunking$flatCaches = new java.util.ArrayList<>(20);
             }
@@ -895,7 +898,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     /**
      * @author Chunking
-     * @reason Identity-bypass DensityFunction.wrap and avoid Map.computeIfAbsent / @WrapMethod lambda allocations.
+     * @reason Bypass wrap, avoid lambda allocs.
      */
     @Overwrite
     protected DensityFunction wrap(DensityFunction df) {
@@ -960,7 +963,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     /**
      * @author Chunking
-     * @reason Eliminate @WrapMethod and vanilla Long2IntFunction lambda allocations on preliminarySurfaceLevel.
+     * @reason Avoid lambda allocs on preliminarySurfaceLevel.
      */
     @Overwrite
     public int preliminarySurfaceLevel(int bx, int bz) {
@@ -1178,8 +1181,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
             this.chunking$lastCellOreInactive = true;
             return true;
         }
-        // Only probe a new 16-block coarse band at column top or after a uniform cell; avoids wasting
-        // classifyRange + classifyCell double-evals throughout mixed surface/cave bands.
+        // probe new 16-block band at top/after uniform
         if (cellY < 1 || (cellY != this.cellCountY - 1
                 && !this.chunking$lastCellAllNonPositive
                 && !this.chunking$lastCellAllPositive)) {
@@ -1249,7 +1251,7 @@ public abstract class NoiseChunkMixin implements NoiseSliceEval {
 
     /**
      * @author Chunking
-     * @reason Fast array-backed cell selection and fused cache evaluation without @Inject CallbackInfo allocation.
+     * @reason Fast cell select without CallbackInfo alloc.
      */
     @Overwrite
     public void selectCellYZ(int cellY, int cellZ) {

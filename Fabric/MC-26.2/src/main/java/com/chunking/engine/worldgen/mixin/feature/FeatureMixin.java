@@ -11,8 +11,6 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-// Eliminates per-call Direction.values() array cloning and BlockPos.MutableBlockPos heap allocations
-// inside Feature.checkNeighbors and Feature.isAdjacentToAir.
 @Mixin(Feature.class)
 public abstract class FeatureMixin {
     @Unique

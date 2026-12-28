@@ -1,7 +1,6 @@
 package com.chunking.engine.worldgen.biome.access;
 
-// Zero-allocation primitive R-tree search and column-batch bridge for quantized 6D climate
-// coordinates.
+// primitive 6D climate search + column batch bridge
 public interface ClimateRTreeAccess<T> {
     T chunking$searchRaw(long tQ, long hQ, long cQ, long eQ, long dQ, long wQ);
 

@@ -8,8 +8,7 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import net.minecraft.world.level.entity.Visibility;
 import org.spongepowered.asm.mixin.Mixin;
 
-// Guards PersistentEntitySectionManager.updateChunkStatus(ChunkPos, Visibility) so entity section
-// streams are snapshotted while stopTicking/stopTracking/startTicking/startTracking callbacks run.
+// flags updateChunkStatus so EntitySection snapshots
 @Mixin(PersistentEntitySectionManager.class)
 public abstract class PersistentEntitySectionManagerMixin {
     @WrapMethod(method = "updateChunkStatus(Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/entity/Visibility;)V")

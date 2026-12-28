@@ -15,8 +15,6 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.ArrayList;
 import java.util.List;
 
-// Eliminates BlockState.is(HolderSet) -> getBlockHolder() -> Set.contains overhead inside
-// MatchingBlocksPredicate.test(BlockState) for direct block lists.
 @Mixin(MatchingBlocksPredicate.class)
 public abstract class MatchingBlocksPredicateMixin {
     @Shadow
@@ -24,7 +22,7 @@ public abstract class MatchingBlocksPredicateMixin {
     private HolderSet<Block> blocks;
 
     @Unique
-    private volatile byte chunking$mode; // 0=uninit, 1=empty, 2=1 block, 3=2 blocks, 4=bitset, 5=fallback
+    private volatile byte chunking$mode; // 0=unset 1=empty 2=1blk 3=2blk 4=bits 5=fallback
 
     @Unique
     private Block chunking$b0;

@@ -16,8 +16,6 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.Optional;
 
-// Replaces nested Direction.stream() pipelines in MultifaceSpreader (~1.65 GB/12s of ReferencePipeline
-// + Long boxing during sculk/lichen feature generation) with direct loops.
 @Mixin(MultifaceSpreader.class)
 public abstract class MultifaceSpreaderMixin {
     @Unique
@@ -39,7 +37,7 @@ public abstract class MultifaceSpreaderMixin {
 
     /**
      * @author Chunking
-     * @reason Direct loop eliminating nested Direction.stream() ReferencePipeline and Long boxing allocations.
+     * @reason Direct loop instead of Direction.stream() and Long boxing.
      */
     @Overwrite
     public long spreadAll(BlockState state, LevelAccessor level, BlockPos pos, boolean postProcess) {
@@ -55,7 +53,7 @@ public abstract class MultifaceSpreaderMixin {
 
     /**
      * @author Chunking
-     * @reason Direct loop eliminating Direction.stream() ReferencePipeline and Long boxing allocations.
+     * @reason Direct loop instead of Direction.stream() and Long boxing.
      */
     @Overwrite
     private long spreadFromFaceTowardAllDirections(

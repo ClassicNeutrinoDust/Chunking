@@ -31,8 +31,7 @@ import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Direct zero-DFU-Codec NBT encoder for SerializableChunkData.write() section "block_states" and
-// "biomes" PalettedContainers, including GlobalPalette sections with >256 unique entries.
+// direct section NBT encoder, skips DFU Codec
 public final class SectionWriter {
     private static final class Scratch {
         int[] packBuf = new int[4096];
@@ -457,7 +456,7 @@ public final class SectionWriter {
         return out;
     }
 
-    // Packs non-spanning bits-wide values into a raw long[] matching SimpleBitStorage.
+    // non-spanning bit pack matching SimpleBitStorage
     private static long[] packBitsDirect(int bits, int entryCount, int[] values) {
         int valuesPerLong = 64 / bits;
         int len = (entryCount + valuesPerLong - 1) / valuesPerLong;

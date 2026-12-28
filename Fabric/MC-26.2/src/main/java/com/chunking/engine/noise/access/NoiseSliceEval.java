@@ -5,9 +5,7 @@ import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseChunk;
 import com.chunking.engine.noise.NoiseJit;
 
-// Bridge implemented by NoiseChunk to run Java 25 compiled JIT kernels on vertical slice arrays, share
-// chunk-border vertical slices across adjacent chunks, and expose fast cell classification and lazy
-// ore-vein evaluation for NoiseBasedChunkGenerator.doFill.
+// slice eval, border sharing, lazy ores
 public interface NoiseSliceEval {
     NoiseJit.BoundKernel chunking$onFlatCacheInit(Object flatCache, DensityFunction filler);
 

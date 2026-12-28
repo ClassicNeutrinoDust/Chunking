@@ -18,7 +18,6 @@
     "render.SectionCompilerMixin",
     "render.SingleQuadParticleMixin",
     "render.WeatherEffectRendererMixin",
-    "ui.MinecraftBenchWindowMixin",
     "ui.OptionsMixin",
     "ui.ScreenMixin",
     "ui.SodiumConfigBuilderMixin",

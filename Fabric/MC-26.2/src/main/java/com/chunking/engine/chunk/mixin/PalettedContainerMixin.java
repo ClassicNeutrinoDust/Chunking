@@ -44,10 +44,7 @@ import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
 
-// Eliminates repeated linear/hashmap Palette.idFor and Palette.valueFor interface lookups across
-// consecutive runs of identical block states (stone/deepslate/air/water) in worldgen, provides O(1)
-// 0-bit SingleValuePalette writes for uniform biome sections, and exposes direct cell box filling into
-// underlying BitStorage.
+// caches last palette hit; adds bulk cell fills
 @Mixin(PalettedContainer.class)
 public abstract class PalettedContainerMixin<T> implements PalettedContainerAccess<T> {
     @Shadow
@@ -121,7 +118,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     /**
      * @author Chunking
-     * @reason Bypass Strategy.getIndex virtual/indirect dispatch for standard 16x16x16 block and 4x4x4 biome layouts.
+     * @reason Direct index math for 16x16x16 and 4x4x4 layouts.
      */
     @Overwrite
     public T get(int x, int y, int z) {
@@ -142,7 +139,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
 
     /**
      * @author Chunking
-     * @reason Lock-free single-read PalettedContainer.get fast path with ZeroBitStorage shortcut, division-free power-of-2 SimpleBitStorage bit extraction, and monomorphic palette dispatch.
+     * @reason Fast lock-free PalettedContainer.get path.
      */
     @Overwrite
     public T get(int index) {

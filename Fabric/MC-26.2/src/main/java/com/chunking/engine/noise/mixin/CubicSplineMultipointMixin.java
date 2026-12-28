@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import java.util.List;
 import java.util.function.UnaryOperator;
 
-// Replaces CubicSpline$Multipoint#mapCoordinates Java Stream pipelines and CallbackInfoReturnable
-// allocations with zero-stream array mapping.
+// avoid Stream/CIR allocs in mapCoordinates
 @Mixin(targets = "net.minecraft.util.CubicSpline$Multipoint")
 public abstract class CubicSplineMultipointMixin<I extends BoundedFloatFunction<?>> {
     @Shadow @Final private I coordinate;
@@ -24,7 +23,7 @@ public abstract class CubicSplineMultipointMixin<I extends BoundedFloatFunction<
 
     /**
      * @author Chunking
-     * @reason Eliminate per-node Stream pipeline and CallbackInfoReturnable allocations during spline coordinate wrapping.
+     * @reason Avoid Stream/CIR allocs in mapCoordinates.
      */
     @Overwrite
     @SuppressWarnings("unchecked")

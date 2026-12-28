@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Unlocks the client render distance slider up to ModConfig.FULL_CHUNK_RADIUS (up to 64 chunks) before
-// Options.load() parses options.txt.
+// widen render distance before options.txt loads
 @Mixin(Options.class)
 public abstract class OptionsMixin {
     @Shadow

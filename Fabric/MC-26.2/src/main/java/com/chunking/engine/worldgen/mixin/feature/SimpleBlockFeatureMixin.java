@@ -14,8 +14,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Unique;
 
-// Fast path for SimpleBlockFeature.place (which drives all MC 26.2 grass, flower, and vegetation
-// patches) avoiding CallbackInfoReturnable<Boolean> boxing and per-call origin.above() allocations.
 @Mixin(SimpleBlockFeature.class)
 public abstract class SimpleBlockFeatureMixin {
     @Unique
@@ -24,14 +22,14 @@ public abstract class SimpleBlockFeatureMixin {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Boolean> boxing and origin.above() allocations in SimpleBlockFeature.place.
+     * @reason Skip CIR<Boolean> and origin.above() allocs.
      */
     @Overwrite
     public boolean place(FeaturePlaceContext<SimpleBlockConfiguration> context) {
         SimpleBlockConfiguration config = context.config();
         WorldGenLevel level = context.level();
         BlockPos origin = context.origin();
-        // Always evaluate toPlace() first so stateful/weighted providers consume identical RNG.
+        // call toPlace() first to preserve RNG order
         BlockState state = config.toPlace().getOptionalState(level, context.random(), origin);
         if (state == null || !state.canSurvive(level, origin)) {
             return false;

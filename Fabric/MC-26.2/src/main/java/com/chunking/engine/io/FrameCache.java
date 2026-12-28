@@ -4,12 +4,7 @@ import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.scheduler.FrameGuard;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 
-// Bounded LRU cache of pre-encoded deflate region frames ([4B len][1B version=2][zlib]). Each entry is
-// a compact ~4-6 KB byte[] with zero GC reference graph traversal cost, enabling 16,384 cached
-// perimeter chunk frames in ~75 MB on dedicated servers while dynamically capping retention on active
-// 4 GB client heaps to prevent Old Gen pressure. Supports both thread-safe (default) and
-// unsynchronized shard-local modes so single-thread shard-owned instances skip redundant monitor
-// acquisition.
+// LRU of deflate frames ([len][ver=2][zlib])
 public final class FrameCache {
     private static final int CLIENT_MAX_ENTRIES_CAP = 2048;
 

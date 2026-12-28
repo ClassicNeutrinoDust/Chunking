@@ -25,9 +25,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
-// Replaces the per-tick queuedTickableSounds.stream().filter(...).forEach(...) pipeline in
-// SoundEngine.tickInGameSound with a zero-allocation indexed loop, and deduplicates distant (>16m)
-// non-player sounds when play() bursts exceed 12 sounds in a single tick.
+// drop stream alloc; dedup >16m sounds past 12/tick
 @Mixin(SoundEngine.class)
 public abstract class SoundEngineMixin {
     @Shadow
@@ -194,7 +192,7 @@ public abstract class SoundEngineMixin {
             Operation<Void> original
     ) {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && list == this.queuedTickableSounds) {
-            // Already drained prior to play() so any sounds queued re-entrantly during play() are preserved.
+            // drained before play() so re-entrant sounds stay
             return;
         }
         original.call(list);

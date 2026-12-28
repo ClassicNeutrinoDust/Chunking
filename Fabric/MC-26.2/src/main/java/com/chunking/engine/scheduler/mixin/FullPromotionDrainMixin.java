@@ -8,8 +8,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.concurrent.Executor;
 
-// Drains paced ChunkStatusTasks.full promotions on ServerChunkCache$MainThreadExecutor during idle
-// pollTask(), managedBlock() sync chunk waits, and shutdown runAllTasks().
+// drains paced full promotions when executor idles
 @Mixin(targets = "net.minecraft.server.level.ServerChunkCache$MainThreadExecutor")
 public abstract class FullPromotionDrainMixin {
     @Inject(method = "pollTask", at = @At("RETURN"), cancellable = true)

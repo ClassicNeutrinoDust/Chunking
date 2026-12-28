@@ -1,7 +1,6 @@
 package com.chunking.engine.scheduler.access;
 
-// Bridge allowing ServerChunkCacheGetChunkMixin to track synchronous managedBlock waits on
-// ServerChunkCacheMixin without mixing into Lithium's @Overwrite ServerChunkCache.getChunk.
+// tracks managedBlock waits without touching Lithium
 public interface SyncWaitDepthAccess {
     void chunking$enterSyncWait();
 

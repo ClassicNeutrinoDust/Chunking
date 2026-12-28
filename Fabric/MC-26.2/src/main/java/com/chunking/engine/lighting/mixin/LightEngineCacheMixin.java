@@ -34,7 +34,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Direct-mapped chunk/section caches and fast opacity/occlusion checks for LightEngine.
+// chunk/section caches and fast opacity checks
 @Mixin(LightEngine.class)
 public abstract class LightEngineCacheMixin implements LightEngineAccess {
     @Unique
@@ -152,7 +152,7 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
 
     /**
      * @author Chunking
-     * @reason 16-slot direct-mapped neighborhood chunk lookup without wrapper allocations.
+     * @reason 16-slot neighbor chunk cache without allocations.
      */
     @Overwrite
     protected LightChunk getChunk(int cx, int cz) {
@@ -171,7 +171,7 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
 
     /**
      * @author Chunking
-     * @reason Last-section LevelChunkSection fast path cutting PalettedContainer.get dispatch overhead during light propagation.
+     * @reason Last-section cache to cut PalettedContainer.get overhead.
      */
     @Overwrite
     protected BlockState getState(BlockPos pos) {
@@ -245,7 +245,7 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
 
     /**
      * @author Chunking
-     * @reason Branchless direct field read of BlockStateBase.lightDampening across all dimensions and modded blocks.
+     * @reason Direct read of BlockStateBase.lightDampening.
      */
     @Overwrite
     protected int getOpacity(BlockState state) {
@@ -255,7 +255,7 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
 
     /**
      * @author Chunking
-     * @reason Bypass LayerLightSectionStorage.getStoredLevel (and any mod @Inject boxing) via cached updating DataLayer lookup.
+     * @reason Cached updating DataLayer lookup bypassing getStoredLevel.
      */
     @Overwrite
     private int propagateIncreases() {
@@ -280,7 +280,7 @@ public abstract class LightEngineCacheMixin implements LightEngineAccess {
 
     /**
      * @author Chunking
-     * @reason Short-circuit shapeOccludes when neither block uses shape-based light occlusion.
+     * @reason Skip shapeOccludes when neither block uses shape occlusion.
      */
     @Overwrite
     protected boolean shapeOccludes(BlockState fromState, BlockState toState, Direction dir) {

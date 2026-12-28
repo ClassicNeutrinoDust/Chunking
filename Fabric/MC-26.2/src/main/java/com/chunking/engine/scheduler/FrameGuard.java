@@ -21,13 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 
-// Closed-loop frame-time, server-tick, and GC-headroom governor. On both dedicated servers and live
-// clients (minWorkers == maxWorkers), all configured worldgen worker threads stay active while
-// in-flight task caps, chunk-send rates, and client packet budgets adapt smoothly under frame,
-// server-tick, or GC pressure so 1% and 0.1% low FPS stay smooth. Server MSPT tracking combines an
-// asymmetric EWMA (fast attack, smooth decay) with per-interval peak-hold and Schmitt-trigger
-// hysteresis, reacting immediately inside onServerTick(double) to any single >35 ms tick spike while
-// preventing full-throttle / hard-brake oscillation.
+// tunes in-flight caps from frame, MSPT, and GC
 public final class FrameGuard {
     public enum Level { CALM, MILD, SEVERE }
 
@@ -53,8 +47,6 @@ public final class FrameGuard {
         });
     }
 
-        // Tuning constants & thresholds
-    
     static final long INTERVAL_MS = 100L;
     static final float MIN_SEND_RATE = 6.0F;
     static final float LIVE_MIN_SEND_RATE = 24.0F;
@@ -67,7 +59,7 @@ public final class FrameGuard {
     static final double TICK_SEVERE_EXIT_MS = 37.0D;
     static final double SPIKE_MILD = 0.04D;
     static final double SPIKE_SEVERE = 0.12D;
-    static final double GC_MILD = 0.06D;   // >6% of wall time in GC pauses
+    static final double GC_MILD = 0.06D;
     static final double GC_SEVERE = 0.20D;
     static final double ALLOC_MILD_MB_S =
             computeAllocMildThresholdMbPerSec(Runtime.getRuntime().maxMemory() / (1024L * 1024L));
@@ -77,8 +69,7 @@ public final class FrameGuard {
     private static final double WINDOW_MS = 10_000.0D;
     static final double HEAP_HEADROOM_MILD = 0.28D;
     static final double HEAP_HEADROOM_SEVERE = 0.18D;
-    // Generational ZGC and Shenandoah routinely cruise at 72-85% Old-Gen occupancy with sub-millisecond
-    // pauses; use tighter headroom floors and higher allocation ceilings so workers aren't false-throttled.
+    // ZGC/Shenandoah sit near 80% old-gen normally
     static final double CONCURRENT_GC_HEAP_HEADROOM_MILD = 0.16D;
     static final double CONCURRENT_GC_HEAP_HEADROOM_SEVERE = 0.10D;
     static final double CONCURRENT_GC_ALLOC_MULTIPLIER = 1.30D;
@@ -170,8 +161,6 @@ public final class FrameGuard {
         return Math.max(256.0D, Math.min(1024.0D, heapMb * 0.09D));
     }
 
-        // Client frame-timing state
-    
     private volatile long lastFrameNs;
     private volatile long renderedFrameCount;
     private volatile double lastFrameDtMs = 16.7D;
@@ -193,8 +182,6 @@ public final class FrameGuard {
     private double prevWindowMinMs = Double.POSITIVE_INFINITY;
     private int warmupFrames;
 
-        // Server tick-time state
-    
     private volatile double serverTickMs;
     private volatile double serverTickEwmaMs;
     private volatile double serverTickPeakMs;
@@ -206,8 +193,6 @@ public final class FrameGuard {
     private volatile int clientPacketQueueSize;
     private volatile int clientLightQueueSize;
 
-        // Control outputs
-    
     private volatile float sendRate = MAX_LOCAL_SEND_RATE;
     private volatile Level effective = Level.CALM;
     private volatile int targetWorkers;
@@ -216,8 +201,7 @@ public final class FrameGuard {
     private final LongAdder workerAllocBytesAdder = new LongAdder();
     private long lastClientAllocWallNs;
 
-        // Governor internals (guarded by controlLock unless volatile)
-    
+    // guarded by controlLock unless volatile
     private int maxWorkers;
     private float minSendRateFloor = MIN_SEND_RATE;
     private volatile int calmIntervals;
@@ -242,14 +226,12 @@ public final class FrameGuard {
 
     private FrameGuard() {}
 
-        // Frame & server-tick inputs
-    
-    // Render thread, once per rendered frame. O(1), allocation-free.
+
     public void onFrame() {
         onFrame(System.nanoTime());
     }
 
-    // Render thread overload reusing a caller-captured timestamp to avoid extra nanoTime() calls.
+    // reuse timestamp to skip nanoTime()
     public void onFrame(long nowNs) {
         long prev = this.lastFrameNs;
         this.lastFrameNs = nowNs;
@@ -264,7 +246,7 @@ public final class FrameGuard {
         recordFrameMs(dtMs, nowNs);
     }
 
-    // Visible for tests: feed a frame duration directly.
+    // test hook
     void recordFrameMs(double dtMs) {
         recordFrameMs(dtMs, System.nanoTime());
     }
@@ -356,7 +338,7 @@ public final class FrameGuard {
         this.spikeRate += 0.03D * (hit - this.spikeRate);
     }
 
-    // Server thread, once per level tick. Reacts immediately to any single >35 ms spike.
+    // reacts right away to any >35ms spike
     public void onServerTick(double effectiveTickMs) {
         onServerTick(-1, effectiveTickMs);
     }
@@ -403,8 +385,7 @@ public final class FrameGuard {
         }
     }
 
-    // Mid-tick fast spike check from ServerChunkCache.tick so a sudden chunk-tick spike escalates pressure
-    // before the full server tick completes.
+    // catch chunk-tick spikes before tick ends
     public void onServerTickSpikeCheck(double tickMs) {
         onServerTickSpikeCheck(-1, tickMs);
     }
@@ -534,7 +515,7 @@ public final class FrameGuard {
 
     public int targetWorkers() { return targetWorkers; }
 
-    // Signals the start of a new client world load to smooth initial spawn mesh/light/packet pressure.
+    // smooths initial burst on world load
     public void notifyWorldLoadStart() {
         this.initialLoadPending = true;
         this.initialLoadFirstFrameNs = 0L;
@@ -612,9 +593,7 @@ public final class FrameGuard {
                 || this.frameEwmaMs > Math.max(24.0D, this.baselineMs * 1.35D));
     }
 
-    // Bounds concurrently dispatched tasks across TaskQueue and AreaLock. In headless/dedicated-server
-    // mode, keeps full saturation across 1-16+ workers; in live singleplayer client mode, backs off
-    // concurrency smoothly on frame hitches and initial world load to protect 1% and 0.1% low FPS.
+    // shared task cap, uncapped when headless
     public int inFlightCap(int configuredWorkers) {
         if (this.testCapOverride) {
             return Math.max(3, this.targetWorkers + 2);
@@ -683,7 +662,7 @@ public final class FrameGuard {
                     || isAllocationPressured()) {
                 return Math.max(2, w + 1);
             }
-            // Keep configured workers 100% saturated with zero handoff bubbles (eliminates ForkJoinPool.deactivate)
+            // slight extra tasks keep workers busy
             return w + Math.max(2, w / 2);
         }
         if (TickBudget.hasOnlinePlayers()) {
@@ -808,8 +787,7 @@ public final class FrameGuard {
         }
     }
 
-    // Records an allocation-rate observation (MB/s); ignored when headless so Chunky pregen is never
-    // affected.
+    // ignored when headless
     public void recordAllocationRateMbPerSec(double mbPerSec) {
         if (!hasActiveClientFrames() && !TickBudget.hasOnlinePlayers()) {
             return;
@@ -987,7 +965,7 @@ public final class FrameGuard {
             peakTick = Math.max(curTick, this.serverTickPeakMs);
             this.serverTickPeakMs = curTick;
 
-            // Smooth decay when ticks are calm (also supports synthetic step() loops in unit tests)
+            // decay when ticks are calm
             if (curTick <= TICK_CALM_EXIT_MS) {
                 this.serverTickEwmaMs += 0.25D * (curTick - this.serverTickEwmaMs);
                 if (this.serverHitchTicks > 0) {
@@ -1044,21 +1022,20 @@ public final class FrameGuard {
         }
 
         if (!liveGameplay) {
-            // Stay 100% inactive during headless pregeneration to avoid ThreadMXBean overhead and throttling.
+            // off when headless to skip ThreadMXBean
             this.allocRateMbPerSec = 0.0D;
             this.allocEwmaMbPerSec = 0.0D;
             this.lastAllocThreadIds = null;
             this.lastAllocTotalBytes = -1L;
             this.lastAllocWallNs = 0L;
         } else if (framesValid || ModConfig.isClientEnvironment()) {
-            // Sample Old-Gen headroom and lock-free per-worker TLAB deltas (zero Threads_lock).
+            // old-gen headroom and lock-free TLAB deltas
             this.lastAllocThreadIds = null;
             this.lastAllocTotalBytes = -1L;
             this.lastAllocWallNs = 0L;
             sampleClientHeapHeadroom();
             sampleClientWorkerAllocAdder(nowNs);
-            // Only escalate on Old-Gen occupancy when GC pauses are actually elevated (or <5% true OOM
-            // margin), so healthy high-occupancy modded heaps (85-90% live set with <2% GC) stay full CPS.
+            // ignore high old-gen unless GC pauses rise
             boolean heapSevere = this.heapFreeHeadroom < 0.05D
                     || (this.heapFreeHeadroom < effectiveHeapHeadroomSevere() && this.lastGcFraction > 0.08D);
             boolean heapMild = this.heapFreeHeadroom < 0.08D
@@ -1195,7 +1172,7 @@ public final class FrameGuard {
                 total += b;
             }
         }
-        // Reset baseline when the worker thread set changes so new/exited threads never skew the delta.
+        // reset baseline when worker thread set changes
         if (ids == this.lastAllocThreadIds && this.lastAllocTotalBytes >= 0L && this.lastAllocWallNs != 0L) {
             long delta = total - this.lastAllocTotalBytes;
             double wallSec = (nowNs - this.lastAllocWallNs) / 1_000_000_000.0D;

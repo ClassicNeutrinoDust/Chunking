@@ -20,9 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.function.BooleanSupplier;
 
-// Off-thread lock-free fast-path and exception-safe synchronous managedBlock depth tracking on int,
-// ChunkStatus, boolean). Disabled automatically by MixinPlugin when Lithium is installed (Lithium
-// provides its own @Overwrite on ServerChunkCache.getChunk).
+// off-thread getChunk + wait depth (off w/ Lithium)
 @Mixin(ServerChunkCache.class)
 public abstract class ServerChunkCacheGetChunkMixin {
     @Shadow

@@ -31,7 +31,7 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Fast block-light propagation and palette-based section source scanning.
+// fast block light spread and palette source scan
 @Mixin(BlockLightEngine.class)
 @SuppressWarnings({"rawtypes", "unchecked"})
 public abstract class BlockLightEngineMixin extends LightEngine implements LightEngineAccess {
@@ -55,7 +55,7 @@ public abstract class BlockLightEngineMixin extends LightEngine implements Light
 
     /**
      * @author Chunking
-     * @reason Single-lookup interior block-light propagation avoiding 6x MutableBlockPos, hash table, and BlockState dispatches.
+     * @reason Single-lookup interior increase spread without BlockPos churn.
      */
     @Overwrite
     protected void propagateIncrease(long blockPos, long queueEntry, int fromLevel) {
@@ -72,7 +72,7 @@ public abstract class BlockLightEngineMixin extends LightEngine implements Light
 
     /**
      * @author Chunking
-     * @reason Single-lookup interior block-light decrease propagation avoiding 6x hash probes per node.
+     * @reason Single-lookup interior decrease spread.
      */
     @Overwrite
     protected void propagateDecrease(long blockPos, long queueEntry) {
@@ -274,7 +274,7 @@ public abstract class BlockLightEngineMixin extends LightEngine implements Light
 
     /**
      * @author Chunking
-     * @reason Palette bitmask / emissive-flag array + 64-bit SimpleBitStorage word-skipping block light source scan without lambda or BlockPos allocations.
+     * @reason Palette/word-skipping source scan without allocations.
      */
     @Overwrite
     public void propagateLightSources(ChunkPos chunkPos) {
@@ -310,7 +310,7 @@ public abstract class BlockLightEngineMixin extends LightEngine implements Light
                 if (!CHUNKING$ANY_EMISSIVE_AIR) {
                     continue;
                 }
-                // Even if a mod registers a glowing AirBlock subclass, uniform vanilla-air sky sections still skip in O(1).
+                // skip vanilla air even if a mod adds glowing AirBlock
                 if (CHUNKING$VANILLA_AIR_NON_EMISSIVE) {
                     PalettedDataAccess<BlockState> airData =
                             ((PalettedContainerAccess<BlockState>) (Object) sec.getStates()).chunking$dataAccess();

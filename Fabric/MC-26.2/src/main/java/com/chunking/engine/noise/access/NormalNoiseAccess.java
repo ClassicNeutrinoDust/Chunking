@@ -2,7 +2,6 @@ package com.chunking.engine.noise.access;
 
 import net.minecraft.world.level.levelgen.synth.ImprovedNoise;
 
-// Direct unboxed evaluation bridge onto NormalNoise.
 public interface NormalNoiseAccess {
     double chunking$sampleNormalFast(double x, double y, double z);
 

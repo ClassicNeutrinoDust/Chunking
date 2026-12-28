@@ -5,8 +5,7 @@ import net.minecraft.world.level.ChunkPos;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 
-// Lock-free, region-paged bitset tracking saved or written chunk coordinates using 128 bytes per 32x32
-// region (~128 KB per 1,000,000 chunks) with zero per-chunk boxed Long keys.
+// lock-free saved-chunk bitset (128B/region)
 public final class RegionMask {
     private static final int LONGS_PER_REGION = 16;
 

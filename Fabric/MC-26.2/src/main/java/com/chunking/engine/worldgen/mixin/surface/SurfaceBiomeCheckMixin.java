@@ -9,9 +9,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Unique;
 
-// Eliminates repeated HolderSet.contains() hash/set probes inside
-// SurfaceRules$BiomeConditionSource$1BiomeCondition.compute() using a single-slot last-biome identity
-// cache per chunk.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource$1BiomeCondition")
 public abstract class SurfaceBiomeCheckMixin {
     @Unique

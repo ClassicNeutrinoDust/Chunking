@@ -5,8 +5,7 @@ import net.minecraft.world.phys.AABB;
 
 import java.util.Arrays;
 
-// Primitive 3D AABB octree for O(log N) jigsaw piece collision checks without VoxelShape BitSet
-// merges.
+// octree for jigsaw checks, avoids VoxelShape merges
 public final class BoxTree {
     private static final int SPLIT_THRESHOLD = 16;
     private static final int MAX_DEPTH = 6;
@@ -193,7 +192,7 @@ public final class BoxTree {
             boolean loZ = bMinZ < this.midZ;
             boolean hiZ = bMaxZ > this.midZ;
 
-            // Keep boxes straddling all 3 midplanes at this node to avoid 8x fan-out duplication.
+            // keep boxes hitting all 3 midplanes here
             if (loX && hiX && loY && hiY && loZ && hiZ) {
                 appendLocal(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
                 return;

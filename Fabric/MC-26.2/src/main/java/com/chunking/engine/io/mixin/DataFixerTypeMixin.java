@@ -10,8 +10,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
-// Replaces CompletableFuture.join() in DFU Type.rewrite with get() so worker threads don't steal
-// ForkJoin tasks.
+// use get() not join() so workers don't steal FJ tasks
 @Mixin(value = Type.class, remap = false)
 public abstract class DataFixerTypeMixin {
     @WrapOperation(

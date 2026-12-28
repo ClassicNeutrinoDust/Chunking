@@ -30,10 +30,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.function.Function;
 
-// Exits WorldCarver.carveEllipsoid before per-call allocations when an ellipsoid misses the chunk
-// bounds, reuses thread-local MutableBoolean and DensityFunction.FunctionContext instances during
-// carving, while leaving intersecting ellipsoids on the vanilla carveBlock path so mod carver hooks
-// (e.g. StreamsReflowing river corridor guards) always run.
+// skip carveEllipsoid outside chunk; keep hooks inside
 @Mixin(WorldCarver.class)
 public abstract class WorldCarverMixin<C extends CarverConfiguration> {
     @Shadow
@@ -96,7 +93,7 @@ public abstract class WorldCarverMixin<C extends CarverConfiguration> {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable and SinglePointContext allocations in WorldCarver.getCarveState.
+     * @reason Skip CIR and SinglePointContext allocs in getCarveState.
      */
     @Overwrite
     private BlockState getCarveState(

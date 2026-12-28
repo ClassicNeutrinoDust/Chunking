@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Exposes AquiferAccess on FluidPicker) (Aquifer$1) used in The Nether and The End, enabling fast
-// uniform air/void/lava cell skipping and bulk solid/mixed fills across all dimensions.
+// AquiferAccess for Nether/End Aquifer$1
 @Mixin(targets = "net.minecraft.world.level.levelgen.Aquifer$1")
 public abstract class DisabledAquiferMixin implements AquiferAccess {
     @Shadow

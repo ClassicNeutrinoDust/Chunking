@@ -25,9 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.BitSet;
 import java.util.List;
 
-// Avoids redundant DataLayer wrapper allocations, skips unset light sections via
-// BitSet.nextSetBit(int), and preserves homogenous DataLayer immutability without mutating shared
-// visible light layers when constructing light update packets.
+// skips empty light sections via nextSetBit
 @Mixin(ClientboundLightUpdatePacketData.class)
 public abstract class ClientboundLightUpdatePacketDataMixin {
     @Shadow

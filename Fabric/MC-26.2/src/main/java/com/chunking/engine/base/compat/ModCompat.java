@@ -23,9 +23,7 @@ import com.chunking.engine.worldgen.biome.access.ClimateParameterListAccess;
 import com.chunking.engine.worldgen.biome.access.ClimateRTreeAccess;
 import com.chunking.engine.worldgen.biome.access.MultiNoiseBiomeSourceAccess;
 
-// Zero-allocation runtime compatibility detection for external worldgen mods (TerraBlender, Fabric
-// Biome API End overrides, Moog's Structure Lib, custom
-// net.minecraft.world.level.levelgen.DensityFunctions, and custom BiomeSources).
+// runtime compat checks for worldgen mods
 public final class ModCompat {
     private static final ClassValue<Boolean> VANILLA_CLASS = new ClassValue<>() {
         @Override
@@ -155,8 +153,7 @@ public final class ModCompat {
         return true;
     }
 
-    // Conservatively proves a modded DensityFunction.compute(FunctionContext) is 2D Y-invariant
-    // using Java 25 ClassFile bytecode inspection.
+    // bytecode check: compute() doesn't read blockY
     private static boolean analyzeYInvariantByBytecode(Class<?> type, Set<Class<?>> visiting) {
         if (type == null || type.isInterface() || type.isPrimitive() || type.isArray()
                 || type == Object.class || !DensityFunction.class.isAssignableFrom(type)
@@ -210,17 +207,15 @@ public final class ModCompat {
                                 return false;
                             }
                         } else if ("java/lang/Math".equals(owner) || "net/minecraft/util/Mth".equals(owner)) {
-                            // Pure math functions are Y-invariant if their inputs are.
                         } else if ("compute".equals(mName)
                                 && "(Lnet/minecraft/world/level/levelgen/DensityFunction$FunctionContext;)D".equals(desc)) {
-                            // Only allow delegating to a concrete non-vanilla/known Y-invariant DF class.
                             Class<?> target = resolveClassOrNull(owner.replace('/', '.'));
                             if (target == null || target == DensityFunction.class || target.isInterface()
                                     || !analyzeYInvariantByBytecode(target, visiting)) {
                                 return false;
                             }
                         } else {
-                            // Any other call could escape FunctionContext or read Y/mutable state.
+                            // bail on anything that might touch Y or state
                             return false;
                         }
                     }
@@ -236,8 +231,7 @@ public final class ModCompat {
         }
     }
 
-    // Conservatively proves a modded DensityFunction is chunk-independent (final fields only,
-    // no writes, no NoiseChunk/Beardifier/Blender references).
+    // check: final fields, no writes, no chunk refs
     private static boolean analyzeChunkIndependentByBytecode(Class<?> type) {
         if (type == null || type.isInterface() || type.isPrimitive() || type.isArray()
                 || type == Object.class || !DensityFunction.class.isAssignableFrom(type)
@@ -697,8 +691,7 @@ public final class ModCompat {
         }
     };
 
-    // Unwraps wrapper BiomeSources (e.g. Lithostitched InjectorBiomeSource) to locate an underlying
-    // vanilla MultiNoiseBiomeSource delegate so its chunk biome grid can be batch-filled with AVX2.
+    // unwrap BiomeSource wrappers to reach vanilla
     public static MultiNoiseBiomeSource unwrapDelegateMultiNoiseSource(BiomeSource source) {
         BiomeSource cur = source;
         for (int depth = 0; depth < 3 && cur != null; depth++) {
@@ -808,8 +801,7 @@ public final class ModCompat {
         return false;
     }
 
-    // Returns a per-thread TerraBlender MultiNoiseBiomeSource clone so worker threads never contend on
-    // Area's internal StampedLock or allocate a clone per chunk.
+    // per-thread clone to avoid Area's StampedLock
     public static BiomeSource threadLocalBiomeSource(BiomeSource original) {
         if (TB_EXTENDED_PARAM_LIST == null
                 || TB_SOURCE_CLONE == null
@@ -917,8 +909,7 @@ public final class ModCompat {
         return holder != null && TB_DEFERRED_KEY != null && holder.is(TB_DEFERRED_KEY);
     }
 
-    // Zero-allocation raw TerraBlender biome lookup using thread-local ParameterList (no Area lock
-    // contention) and flat iterative RTree search without TargetPoint.
+    // thread-local TerraBlender lookup via RTree
     @SuppressWarnings("unchecked")
     public static Holder<Biome> searchTerraBlenderRaw(
             Climate.ParameterList<?> tlParams,

@@ -45,17 +45,16 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 
-// Coalesces off-thread light updates, budgets between-tick pollTask draining under load, and pulses
-// sub-tick chunk streaming when tick headroom is healthy.
+// batches light updates, caps pollTask, sub-tick sends
 @Mixin(value = ServerChunkCache.class, priority = 1100)
 public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, DistanceCoalesceAccess {
-    private static final long HOLDER_MAP_UPDATE_INTERVAL_NS = 50_000_000L;  // 50 ms
-    private static final long BG_DISTANCE_UPDATE_INTERVAL_NS = 12_000_000L; // 12 ms coalescing in pollTask()
-    private static final long SUB_TICK_STREAM_INTERVAL_NS = 12_500_000L;    // 12.5 ms (80 Hz sub-tick streaming)
-    private static final long SUB_TICK_STREAM_BUDGET_NS = 3_000_000L;       // 3 ms cap per sub-tick send burst
-    private static final long CLIENT_SUB_TICK_STREAM_INTERVAL_NS = 16_000_000L; // 62.5 Hz bounded client micro-batching
-    private static final long CLIENT_SUB_TICK_STREAM_BUDGET_NS = 1_500_000L;    // 1.5 ms cap per client sub-tick burst
-    private static final long TICK_WALL_YIELD_NS = 35_000_000L;             // yield between-tick drain past 35 ms
+    private static final long HOLDER_MAP_UPDATE_INTERVAL_NS = 50_000_000L;
+    private static final long BG_DISTANCE_UPDATE_INTERVAL_NS = 12_000_000L;
+    private static final long SUB_TICK_STREAM_INTERVAL_NS = 12_500_000L;
+    private static final long SUB_TICK_STREAM_BUDGET_NS = 3_000_000L;
+    private static final long CLIENT_SUB_TICK_STREAM_INTERVAL_NS = 16_000_000L;
+    private static final long CLIENT_SUB_TICK_STREAM_BUDGET_NS = 1_500_000L;
+    private static final long TICK_WALL_YIELD_NS = 35_000_000L;
 
     @Shadow
     @Final
@@ -257,7 +256,6 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
         this.chunking$lastHolderUpdateNs = 0L;
     }
 
-    // Track pollTask() depth, budget between-tick drains under player load, and pulse sub-tick sends.
     @WrapMethod(method = "pollTask")
     private boolean chunking$wrapPollTask(Operation<Boolean> original) {
         boolean topLevelBetweenTicks = this.chunking$inPollTaskDepth == 0
@@ -360,7 +358,7 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
         }
     }
 
-    // Coalesce repeated distance-manager updates inside pollTask() outside managed blocks.
+    // batch distance updates in pollTask
     @WrapMethod(method = "runDistanceManagerUpdates")
     private boolean chunking$coalesceBackgroundDistanceUpdates(Operation<Boolean> original) {
         if (this.chunking$inPollTaskDepth > 0
@@ -461,7 +459,7 @@ public abstract class ServerChunkCacheMixin implements SyncWaitDepthAccess, Dist
         }
     }
 
-    // Promote visibleChunkMap once per tick right after runDistanceManagerUpdates().
+    // promote visibleChunkMap once per tick
     @Inject(
             method = "tick(Ljava/util/function/BooleanSupplier;Z)V",
             at = @At(

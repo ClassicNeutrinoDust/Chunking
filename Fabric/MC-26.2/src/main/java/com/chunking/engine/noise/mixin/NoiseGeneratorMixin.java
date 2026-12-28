@@ -45,8 +45,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
-// Routes NoiseBasedChunkGenerator.createBiomes and NoiseBasedChunkGenerator.fillFromNoise onto
-// ChunkEngine.workerPool(), and fast-skips guaranteed sky-air cells in doFill.
+// offload biomes/noise, skip sky-air
 @Mixin(NoiseBasedChunkGenerator.class)
 public abstract class NoiseGeneratorMixin {
     @org.spongepowered.asm.mixin.Unique
@@ -68,7 +67,7 @@ public abstract class NoiseGeneratorMixin {
             if (type == null || com.chunking.engine.base.compat.ModCompat.isVanillaClass(type)) {
                 return Boolean.FALSE;
             }
-            // Reject wrapper classes touched by foreign mixins.
+            // skip wrappers touched by other mixins
             try {
                 for (java.lang.reflect.Method m : type.getDeclaredMethods()) {
                     org.spongepowered.asm.mixin.transformer.meta.MixinMerged merged =
@@ -83,8 +82,7 @@ public abstract class NoiseGeneratorMixin {
             } catch (Throwable ignored) {
                 return Boolean.FALSE;
             }
-            // Conservatively allow skipping repeated Y calls only when DensityFunction fields are proven Y-invariant
-            // and getNoiseBiome never uses int y (slot 2) except as an argument forwarded verbatim to a delegate BiomeSource.
+            // skip Y repeats only if Y-invariant + fwd y
             try {
                 int biomeSourceFields = 0;
                 for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
@@ -136,7 +134,7 @@ public abstract class NoiseGeneratorMixin {
                             if (elems.get(i) instanceof java.lang.classfile.instruction.LoadInstruction li
                                     && li.typeKind() == java.lang.classfile.TypeKind.INT
                                     && li.slot() == 2) {
-                                // Require exact contiguous sequence: iload 1, iload 2, iload 3, aload 4, invoke* getNoiseBiome
+                                // match iload 1..3, aload 4, invoke getNoiseBiome
                                 boolean exactForward = i >= 1 && i + 3 < elems.size()
                                         && elems.get(i - 1) instanceof java.lang.classfile.instruction.LoadInstruction l1
                                         && l1.typeKind() == java.lang.classfile.TypeKind.INT && l1.slot() == 1
@@ -281,8 +279,7 @@ public abstract class NoiseGeneratorMixin {
             }
         }
 
-        // Fast Path 3: Column-major generic modded BiomeSource fast-path
-        // (TerraBlender/BoP, custom BiomeSource subclasses, Fabric/TB-modified TheEndBiomeSource)
+        // fallback for modded BiomeSource
         LevelChunkSection[] sections = chunkAccess.getSections();
         int secCount = sections.length;
         if (secCount == 0) {

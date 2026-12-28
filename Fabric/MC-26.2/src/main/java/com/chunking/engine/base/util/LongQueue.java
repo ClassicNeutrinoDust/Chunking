@@ -4,9 +4,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 
 import java.util.NoSuchElementException;
 
-// Non-shrinking LongArrayFIFOQueue for LightEngine's decreaseQueue and increaseQueue, eliminating
-// repeated expand() / reduce() long[] reallocations across lighting updates while bounding runaway
-// growth when empty (> 65,536).
+// reuses array; shrinks when empty past 64k
 public final class LongQueue extends LongArrayFIFOQueue {
     private static final int MAX_RETAINED_CAPACITY = 65_536;
     private final int minCapacity;

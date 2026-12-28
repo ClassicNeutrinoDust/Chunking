@@ -19,7 +19,6 @@ import net.minecraft.server.permissions.Permissions;
 
 import java.util.Locale;
 
-// Admin command (/chunking status|workers|reload) for live inspection and tuning.
 public final class ChunkingCommand {
     private ChunkingCommand() {}
 

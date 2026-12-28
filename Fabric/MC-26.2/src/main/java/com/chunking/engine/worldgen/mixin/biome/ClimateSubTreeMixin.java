@@ -10,8 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 
-// Captures Climate$RTree$SubTree children directly at construction time, eliminating reflection
-// Field.get -> AccessibleObject.verifyAccess checks during biome searches.
+// cache children array at init
 @Mixin(targets = "net.minecraft.world.level.biome.Climate$RTree$SubTree")
 public abstract class ClimateSubTreeMixin implements ClimateNodeAccess {
     @Unique

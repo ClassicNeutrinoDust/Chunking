@@ -6,12 +6,9 @@ import net.minecraft.world.level.block.Block;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
-// Lazily caches BuiltInRegistries.BLOCK numeric ID on each Block instance for lock-free O(1)
-// TagMatchTest bitset checks during OreFeature placement.
 @Mixin(Block.class)
 public abstract class BlockIdMixin implements BlockIdAccess {
-    // Initialized in <init> (mixin field)
-    // Stores (blockId + 1) so default 0 means uninitialized.
+    // stores blockId + 1 so 0 means unset
     @Unique
     private int chunking$blockIdPlusOne;
 

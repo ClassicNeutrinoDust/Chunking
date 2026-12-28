@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.concurrent.atomic.AtomicLong;
 
-// Eliminates AtomicLong.compareAndSet spin-loop bus locks in LegacyRandomSource by maintaining a
-// direct non-atomic 48-bit LCG seed.
+// non-atomic LCG seed to skip AtomicLong CAS
 @Mixin(LegacyRandomSource.class)
 public abstract class LegacyRandomMixin {
     @Unique

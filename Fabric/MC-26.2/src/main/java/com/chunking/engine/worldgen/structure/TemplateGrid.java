@@ -11,9 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-// Immutable thread-safe 8x8 XZ spatial CSR index over a StructureTemplate.Palette's block list.
-// Inverse-transforms the target chunk BoundingBox once into local template coordinates so overlapping
-// chunks iterate only intersecting cells while preserving exact original block order.
+// 8x8 XZ block index, keeps original block order
 public final class TemplateGrid {
     public static final int MIN_INDEX_BLOCKS = 64;
     private static final int CELL_SHIFT = 3;
@@ -124,8 +122,7 @@ public final class TemplateGrid {
         );
     }
 
-    // Exact inverse of StructureTemplate.calculateRelativePosition(settings, localPos).offset(origin).
-    // Writes [lMinX, lMinY, lMinZ, lMaxX, lMaxY, lMaxZ] into out6.
+    // inverse of calculateRelativePosition; writes out6
     public static void inverseTransformBounds(
             BoundingBox worldBox,
             BlockPos origin,
@@ -264,7 +261,7 @@ public final class TemplateGrid {
         StructureTemplate.StructureBlockInfo[] arr = this.blocksArr;
         int[] idxArr = this.indices;
 
-        // A single overlapping cell is already in strictly ascending original block order.
+        // one cell is already in original block order
         if (nonEmptyCells == 1) {
             int s = starts[singleCellId];
             int e = starts[singleCellId + 1];
@@ -301,7 +298,7 @@ public final class TemplateGrid {
         if (count == 0) {
             return List.of();
         }
-        // Restore exact palette block order (full blocks -> NBT blocks -> attachments) and loot RNG order.
+        // restore block order to keep loot RNG exact
         Arrays.sort(matched, 0, count);
         ArrayList<StructureTemplate.StructureBlockInfo> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {

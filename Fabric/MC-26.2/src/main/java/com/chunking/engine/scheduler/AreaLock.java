@@ -15,14 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
-// Striped primitive-keyed async area coordinator for blockStateWriteRadius >= 1 chunk stages with
-// dynamic mod (2*r + 1) chromatic wave draining. Cell ownership is tracked in 256 cache-line-padded
-// stripes backed by open-addressed primitive long tables with backward-shift deletion. Each
-// acquire/release step holds at most one stripe monitor at a time (eliminating multi-lock convoying at
-// high thread counts) with zero Long boxing, zero per-call compute() lambdas, and zero key-array
-// allocations on the hot radius-1 path. Radius-1 tasks use a dedicated 9-color ring tracked by a 9-bit
-// non-empty bitmask; modded stages with writeRadius >= 2 lazily allocate their own (2*r + 1)^2-color
-// band so tasks drained from the same wave never collide on shared cells.
+// striped cell lock, one monitor held at a time
 public final class AreaLock {
     private static final int R1_COLOR_COUNT = 9;
     private static final int R1_ALL_BITS_MASK = (1 << R1_COLOR_COUNT) - 1;
@@ -36,12 +29,12 @@ public final class AreaLock {
     private static int computeStripeShift() {
         int cpus = Runtime.getRuntime().availableProcessors();
         if (cpus > 32) {
-            return 10; // 1024 stripes for 33-96T+ servers
+            return 10; // 1024 stripes (>32T)
         }
         if (cpus > 16) {
-            return 9; // 512 stripes for 17-32T systems
+            return 9; // 512 stripes (>16T)
         }
-        return 8; // 256 stripes for <=16T systems
+        return 8; // 256 stripes
     }
 
     private static final CompletableFuture<Void> COMPLETED = CompletableFuture.completedFuture(null);
@@ -351,7 +344,7 @@ public final class AreaLock {
                     }
                     return;
                 }
-                // Release worker thread immediately while keeping AreaLock cell ownership until inner completes.
+                // free worker now, hold cells until inner ends
                 inner.whenComplete((res, err) -> {
                     lock.completedTasks.increment();
                     lock.releaseCellsAndPump(this);
@@ -476,8 +469,7 @@ public final class AreaLock {
         int limit = workers;
         if (TaskQueue.hasQueuedWork()) {
             int reserved = TaskQueue.reservedUpstreamWorkers(workers);
-            // Soften upstream reservation on wide pools (e.g. 16T) so features aren't
-            // needlessly capped to 12/16 workers when upstream queues are shallow.
+            // ease upstream reserve when queues are shallow
             int softReserved = (workers >= 6)
                     ? Math.min(reserved, Math.max(1, (TaskQueue.inFlightCount() >= reserved) ? reserved - 1 : reserved / 2))
                     : reserved;
@@ -847,7 +839,7 @@ public final class AreaLock {
             }
         }
 
-        // Acquire one stripe monitor at a time to eliminate multi-lock convoying at 8-16T.
+        // one stripe lock at a time
         for (int attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
             int acquiredCount = 0;
             long blockerKey = 0L;
@@ -909,8 +901,7 @@ public final class AreaLock {
         }
     }
 
-    // Non-blocking stage-boundary fence so INITIALIZE_LIGHT never scans a chunk while a neighbor's
-    // FEATURES task still holds write ownership of that cell.
+    // keep light init off chunks owned by neighbor FEATURES
     public CompletableFuture<Void> whenCellFree(int chunkX, int chunkZ) {
         long key = (((long) chunkX) << 32) | (chunkZ & 0xFFFFFFFFL);
         CellStripe stripe = this.stripes[stripeIndex(key)];
@@ -928,8 +919,7 @@ public final class AreaLock {
         }
     }
 
-    // Exclusive radius-0 single-cell lock for INITIALIZE_LIGHT so no neighbor FEATURES task can
-    // write into (chunkX, chunkZ) concurrently without consuming a FEATURES permit.
+    // light init cell lock without FEATURES permit
     public <T> CompletableFuture<T> executeSingleCellAsyncFuture(
             int chunkX,
             int chunkZ,
@@ -1076,7 +1066,7 @@ public final class AreaLock {
             ArrayDeque<AreaRequest<?>> firstDrained,
             ArrayDeque<CompletableFuture<Void>> firstFences
     ) {
-        // Re-enqueue woken waiters and complete stage fences only after every cell of req is released.
+        // wake waiters once all cells are freed
         if (firstDrained != null) {
             while (!firstDrained.isEmpty()) {
                 enqueueReady(firstDrained.pollFirst());
@@ -1106,8 +1096,7 @@ public final class AreaLock {
     }
 
     private void triggerPump() {
-        // Race-free fast exit: releaseCellsAndPump decrements activeDispatched before reading
-        // hasAnyReady(), and enqueueReady publishes the ready bit before calling triggerPump().
+        // bit set before pump check so no lost wakeups
         if (this.activeDispatched.get() >= maxConcurrentFeatures() || !hasAnyReady()) {
             return;
         }

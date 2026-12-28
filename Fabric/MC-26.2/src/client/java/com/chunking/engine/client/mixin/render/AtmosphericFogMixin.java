@@ -13,10 +13,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Scales atmospheric fog distances in The Nether (96-block vanilla cap), The End (96-block Ender
-// Dragon boss-fog cap), and >32/>64-chunk Overworld views so loaded chunks and Sodium's fog occlusion
-// are not clipped to 6 chunks. Underwater, lava, powder-snow, blindness, and darkness fog remain
-// vanilla.
+// push Nether/End fog out to render distance
 @Mixin(AtmosphericFogEnvironment.class)
 public abstract class AtmosphericFogMixin {
     @Inject(method = "setupFog", at = @At("RETURN"))

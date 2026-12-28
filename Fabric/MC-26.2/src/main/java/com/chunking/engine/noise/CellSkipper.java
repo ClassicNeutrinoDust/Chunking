@@ -24,13 +24,7 @@ import com.chunking.engine.noise.access.FlatCacheAccess;
 import com.chunking.engine.base.compat.ModCompat;
 import com.chunking.engine.noise.access.NoiseInterpolatorAccess;
 
-// Sound per-cell interval arithmetic evaluator for NoiseChunk density DAGs. Proves entire 4x8x4 cells
-// strictly <= 0.0D (all-air/water) or strictly > 0.0D (all-solid) in a single flat monomorphic
-// topological switch loop with zero virtual node dispatch and zero per-node stamp overhead. Partitions
-// nodes into [const | yInvariant | yDependent] topological ranges so constant nodes never execute and
-// 2D yInvariant subtrees run once per (cellX, cellZ) column. Evaluates DensityFunctions.Spline over
-// FlatCache coordinates as exact singleton intervals [v, v] (eliminating Moore interval blowup on
-// Overworld offset, factor, and jaggedness).
+// interval cell skipper: proves 4x8x4 cells <=0 or >0
 public final class CellSkipper {
     private static final byte OP_CONST = 0;
     private static final byte OP_BEARDIFIER = 1;
@@ -123,7 +117,7 @@ public final class CellSkipper {
                 }
             }
         } catch (Throwable ignored) {
-            // Chunk-context-dependent mod DFs are verified live during first-chunk cell evaluation.
+            // check chunk-dependent mod DFs on first chunk
         }
     }
 
@@ -251,10 +245,7 @@ public final class CellSkipper {
         }
     }
 
-    // Flat topological arrays:
-    //   [0 .. constCount - 1]        : OP_CONST (pre-populated in lo/hi, never evaluated)
-    //   [constCount .. yInvEnd - 1]  : y-invariant 2D nodes (evaluated once per (baseX, baseZ) column)
-    //   [yInvEnd .. op.length - 1]   : y-dependent 3D nodes (evaluated per cell)
+    // [0..constCount) const, [..yInvEnd) 2D, rest 3D
     private final byte[] op;
     private final byte[] subOp;
     private final int[] left;
@@ -342,8 +333,7 @@ public final class CellSkipper {
         return false;
     }
 
-    // Verifies actual evaluated cell values against a non-zero interval classification. Auto-quarantines
-    // unverified mod DF classes on any sign violation so buggy mods cannot cause terrain holes.
+    // double-check interval; drop bad mod DFs
     public boolean verifyCellValues(int predictedCls, double[] actualValues) {
         if (predictedCls == 0 || actualValues == null || this.modBoundStates.length == 0) {
             return true;
@@ -384,13 +374,11 @@ public final class CellSkipper {
         return true;
     }
 
-    // Coarse vertical range classification over [startY, endY] inclusive.
     public int classifyRange(int baseX, int startY, int endY, int baseZ) {
         return classifyRange(baseX, startY, endY, baseZ, -1, -1, -1);
     }
 
-    // Coarse vertical range classification spanning cells [cellYLo, cellYHi] inclusive. Precomputes exact
-    // multi-cell OP_INTERP slice enclosures before evaluating the flat DAG.
+    // check cells [cellYLo..cellYHi] inclusive
     public int classifyRange(int baseX, int startY, int endY, int baseZ, int cellZ, int cellYLo, int cellYHi) {
         if (startY > endY) {
             return 0;
@@ -421,7 +409,7 @@ public final class CellSkipper {
         }
         int n = this.op.length;
         if (this.yInvEnd < n) {
-            // Negative tMax signals evalRange to preserve precomputed multi-cell OP_INTERP bounds.
+            // tMax < 0 keeps precomputed OP_INTERP bounds
             evalRange(this.yInvEnd, n, baseX, startY, endY, baseZ, -1.0D);
         }
         int r = this.rootIdx;
@@ -437,7 +425,7 @@ public final class CellSkipper {
         return 0;
     }
 
-    // +1 if all voxels are guaranteed > 0.0D, or 0 if mixed/unknown.
+    // +1 if guaranteed > 0.0D, else 0
     public int classifyCell(int baseX, int startY, int baseZ, int cellHeight) {
         int endY = startY + cellHeight - 1;
         double tMax = cellHeight > 1 ? ((double) (cellHeight - 1) / (double) cellHeight) : 1.0D;
@@ -527,7 +515,7 @@ public final class CellSkipper {
                     double top01 = c001 + tMax * (c011 - c001);
                     double top10 = c100 + tMax * (c110 - c100);
                     double top11 = c101 + tMax * (c111 - c101);
-                    // Tighten X/Z corners to [0, (cw-1)/cw] matching Y tightening.
+                    // tighten X/Z to [0, (cw-1)/cw] like Y
                     double txMax = cwM1 > 0 ? ((double) cwM1 / (double) (cwM1 + 1)) : 1.0D;
                     double b10 = c000 + txMax * (c100 - c000);
                     double b11 = c001 + txMax * (c101 - c001);
@@ -682,7 +670,7 @@ public final class CellSkipper {
                         los[i] = lo;
                         his[i] = hi;
                     } else {
-                        // Branch b is reachable iff selLo < thr[b] (for b < thr.length) and selHi >= thr[b - 1] (for b > 0).
+                        // reachable if selLo < thr[b] && selHi >= thr[b-1]
                         double lo = Double.POSITIVE_INFINITY;
                         double hi = Double.NEGATIVE_INFINITY;
                         for (int b = 0; b < br.length; b++) {
@@ -870,7 +858,7 @@ public final class CellSkipper {
                 bb[off + 4] = ba.chunking$uMaxY();
                 bb[off + 5] = ba.chunking$uMaxZ();
                 if (moogEnhanced) {
-                    // Moog's enhanced terrain adaptation can exceed vanilla beardifier min/max inside the structure box.
+                    // Moog can exceed vanilla beardifier box
                     this.paramA[idx] = Double.NEGATIVE_INFINITY;
                     this.paramB[idx] = Double.POSITIVE_INFINITY;
                 } else {
@@ -966,8 +954,7 @@ public final class CellSkipper {
     private static final java.util.concurrent.ConcurrentMap<Object, EstimatorPlan> PLAN_CACHE =
             new com.google.common.collect.MapMaker().weakKeys().makeMap();
 
-    // Compiles using a per-NoiseRouter structural plan cached across chunks, eliminating AST reflection
-    // and traversal after the first chunk.
+    // reuses router plan across chunks
     public static CellSkipper compile(
             Object routerKey,
             List<?> interpolators,
@@ -982,8 +969,7 @@ public final class CellSkipper {
         return compile(routerKey, interpolators, flatCaches, root, blenderEmpty, (Object) null, cellWidth);
     }
 
-    // Compiles using a per-NoiseRouter structural plan cached across chunks (including structure chunks),
-    // binding the chunk's beardifier dynamically at resolve time without rebuilding the AST.
+    // reuses router plan with live beardifier
     public static CellSkipper compile(
             Object routerKey,
             List<?> interpolators,
@@ -1676,7 +1662,7 @@ public final class CellSkipper {
                             new IntervalSelectAux(ii, thr, br), yInv), memo, rawNodes);
                 }
             }
-            // Do not trust unverified modded DensityFunction minValue()/maxValue() bounds (C2ME #236/#566/#616).
+            // don't trust unverified mod min/max bounds
             if (ModCompat.isStatelessModDensityFunction(df)) {
                 double mn = df.minValue();
                 double mx = df.maxValue();

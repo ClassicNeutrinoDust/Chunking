@@ -21,8 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.locks.StampedLock;
 
-// Coordinates sky column top-section tracking and lock-free StampedLock optimistic reads over visible
-// sky light snapshots with LayerLightSectionStorageMixin.
+// dirty sky column tracking + optimistic visible reads
 @Mixin(SkyLightSectionStorage.class)
 @SuppressWarnings({"rawtypes", "unchecked"})
 public abstract class SkyLightSectionStorageMixin extends LayerLightSectionStorage {
@@ -46,7 +45,7 @@ public abstract class SkyLightSectionStorageMixin extends LayerLightSectionStora
 
     /**
      * @author Chunking
-     * @reason Lock-free optimistic StampedLock read over visible sky light tables without @WrapMethod lambda overhead or CAS contention.
+     * @reason Optimistic StampedLock read over visible sky light tables.
      */
     @Overwrite
     protected int getLightValue(long blockPos, boolean cached) {

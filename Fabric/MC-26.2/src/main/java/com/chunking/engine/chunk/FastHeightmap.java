@@ -22,10 +22,7 @@ import java.util.function.Predicate;
 import com.chunking.engine.chunk.access.PalettedContainerAccess;
 import com.chunking.engine.chunk.access.PalettedDataAccess;
 
-// Section-major top-down implementation of Set) that scans secIdx -> ly -> z -> x with a 256-bit
-// remaining-columns bitset, pre-evaluates heightmap predicates once per palette entry (with O(1)
-// uniform-section and non-matching-section skips), and reads 4-bit palette IDs directly from
-// BitStorage.getRaw() when available.
+// top-down heightmap prime via raw palette reads
 public final class FastHeightmap {
     private static final class Scratch {
         final int[] colMask = new int[256];
@@ -263,7 +260,7 @@ public final class FastHeightmap {
                         }
 
                         if (stdLayout && bits >= 5 && bits <= 7) {
-                            // Exact valuesPerLong and reciprocal multipliers matching LevelChunkSectionMixin.
+                            // matches LevelChunkSectionMixin
                             final int vpl = bits == 5 ? 12 : (bits == 6 ? 10 : 9);
                             final int mul = bits == 5 ? 5462 : (bits == 6 ? 6554 : 7282);
                             final long mask = (1L << bits) - 1L;
@@ -344,7 +341,7 @@ public final class FastHeightmap {
                 }
             }
 
-            // Section-major top-down fallback when palette internals are unavailable (e.g. GlobalPalette or unit tests)
+            // fallback for GlobalPalette etc.
             for (int ly = topLy; ly >= botLy && remainingCols > 0 && unionMask != 0; ly--) {
                 int hitY = secBaseY + ly + 1;
                 for (int w = 0; w < 4; w++) {

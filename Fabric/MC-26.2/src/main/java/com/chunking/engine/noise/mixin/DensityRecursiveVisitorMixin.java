@@ -8,8 +8,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Memoizes DensityFunction$1RecursiveVisitor#apply by input reference identity during NoiseChunk
-// initialization without MixinExtras Operation lambda or CallbackInfoReturnable allocations.
+// memoize RecursiveVisitor in NoiseChunk.<init>
 @Mixin(targets = "net.minecraft.world.level.levelgen.DensityFunction$1RecursiveVisitor")
 public abstract class DensityRecursiveVisitorMixin {
     @Shadow
@@ -18,7 +17,7 @@ public abstract class DensityRecursiveVisitorMixin {
 
     /**
      * @author Chunking
-     * @reason Eliminate MixinExtras Operation lambda and CallbackInfoReturnable allocations in RecursiveVisitor.apply.
+     * @reason Avoid lambda/CIR allocs in RecursiveVisitor.apply.
      */
     @Overwrite
     public DensityFunction apply(DensityFunction df) {

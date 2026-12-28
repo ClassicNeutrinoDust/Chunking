@@ -2,7 +2,7 @@ package com.chunking.engine.worldgen.biome.access;
 
 import net.minecraft.world.level.biome.Climate;
 
-// Accessor bridge for Climate$RTree$Node and Climate$RTree$Leaf.
+// bridge for Climate$RTree$Node and Leaf
 public interface ClimateNodeAccess {
     Climate.Parameter[] chunking$parameterSpace();
 

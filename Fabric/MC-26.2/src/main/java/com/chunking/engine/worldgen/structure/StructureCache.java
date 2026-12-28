@@ -13,8 +13,7 @@ import it.unimi.dsi.fastutil.objects.ObjectSet;
 import it.unimi.dsi.fastutil.objects.ObjectSets;
 import net.minecraft.world.level.levelgen.structure.Structure;
 
-// Striped concurrent tables backing StructureCheck.loadedChunks and StructureCheck.featureChecks (kept
-// outside @Mixin classes for SpongeMixin).
+// striped maps for StructureCheck (outside @Mixin)
 public final class StructureCache {
     private StructureCache() {
     }
@@ -94,7 +93,7 @@ public final class StructureCache {
             Stripe s = stripeFor(packed);
             synchronized (s) {
                 Object2IntMap<Structure> prev = s.map.get(packed);
-                // Copy-on-write keeps published Object2IntMap instances effectively immutable for lock-free readers.
+                // copy-on-write so readers don't need locks
                 Object2IntOpenHashMap<Structure> next = (prev == null || prev.isEmpty())
                         ? new Object2IntOpenHashMap<>(2)
                         : new Object2IntOpenHashMap<>(prev);
@@ -197,7 +196,7 @@ public final class StructureCache {
         @Override
         public boolean remove(long key) {
             Stripe s = stripeFor(key);
-            // Lock-free skip during storeFullResults when this stripe has no pending feature checks.
+            // skip lock when stripe has no pending checks
             if (s.size == 0) {
                 return this.defRetValue;
             }

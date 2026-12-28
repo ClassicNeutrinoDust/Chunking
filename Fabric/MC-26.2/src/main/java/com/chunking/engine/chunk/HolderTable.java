@@ -8,11 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.locks.StampedLock;
 
-// Single-writer, optimistic lock-free multi-reader hash table mirroring ChunkMap.visibleChunkMap.
-// Updated in place under a single StampedLock.writeLock() per delta batch inside
-// ChunkMap.promoteChunkMap(), eliminating the ~15 GB/min full-map clone() allocation churn on
-// sustained worldgen sweeps while keeping off-thread getVisibleChunkIfPresent lookups lock-free via
-// StampedLock.tryOptimisticRead().
+// mirror of visibleChunkMap to skip clone()
 public final class HolderTable<T> {
     private static final int INITIAL_CAPACITY = 256;
 

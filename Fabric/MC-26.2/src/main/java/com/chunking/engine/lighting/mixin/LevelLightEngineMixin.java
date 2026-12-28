@@ -17,9 +17,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Runs BlockLightEngine.runLightUpdates() and SkyLightEngine.runLightUpdates() simultaneously when
-// both queues have pending work on a server ThreadedLevelLightEngine, doubling server lighting
-// throughput on multi-core CPUs across multiple active dimensions.
+// runs block and sky light side by side on servers
 @Mixin(LevelLightEngine.class)
 public abstract class LevelLightEngineMixin {
     @Shadow

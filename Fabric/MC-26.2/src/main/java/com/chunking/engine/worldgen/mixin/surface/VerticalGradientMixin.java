@@ -8,9 +8,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Eliminates ~340 MB/12s of XoroshiroRandomSource + Xoroshiro128PlusPlus allocations inside
-// SurfaceRules.VerticalGradientConditionSource$1VerticalGradientCondition.compute() with zero wrapper
-// lambda allocations.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$VerticalGradientConditionSource$1VerticalGradientCondition")
 public abstract class VerticalGradientMixin {
     @Shadow
@@ -27,7 +24,7 @@ public abstract class VerticalGradientMixin {
 
     /**
      * @author Chunking
-     * @reason Inline Xoroshiro128++ positional vertical gradient check without allocating XoroshiroRandomSource or lambdas.
+     * @reason Inline Xoroshiro128++ check without RNG/lambda allocs.
      */
     @Overwrite
     protected boolean compute() {

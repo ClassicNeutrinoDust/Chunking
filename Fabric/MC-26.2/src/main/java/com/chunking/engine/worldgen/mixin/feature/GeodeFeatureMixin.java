@@ -34,13 +34,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
 
-// Eliminates LinkedList.listIterator(), Pair/Integer, BlockPos, and per-geode NormalNoise allocations
-// inside GeodeFeature.place, clamps the scan volume around distribution points, and skips noise/crack
-// evaluation whenever a voxel is guaranteed outside the geode surface.
 @Mixin(GeodeFeature.class)
 public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
-    // Exact upper bound on |NormalNoise.create(rng, -4, 1.0D).getValue(x, y, z)|: each ImprovedNoise
-    // octave is bounded in [-1, 1] and valueFactor = 5/6, so |value| <= 2 * 5/6 = 1.6666... < 1.67.
+    // |NormalNoise(-4, 1.0)| <= 2 * 5/6 < 1.67
     @Unique
     private static final double CHUNKING$MAX_NORMAL_NOISE_ABS = 1.67D;
 
@@ -203,7 +199,7 @@ public abstract class GeodeFeatureMixin extends Feature<GeodeConfiguration> {
             maxZ = Math.min(maxZ, maxDpZ + maxReach);
         }
 
-        // Preserve exact BlockPos.betweenClosed Z -> Y -> X traversal order for RNG & placement parity.
+        // keep Z-Y-X order to match vanilla RNG
         for (int bz = minZ; bz <= maxZ; bz++) {
             for (int by = minY; by <= maxY; by++) {
                 for (int bx = minX; bx <= maxX; bx++) {

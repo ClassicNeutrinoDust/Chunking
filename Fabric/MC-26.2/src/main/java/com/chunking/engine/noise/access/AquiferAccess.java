@@ -2,7 +2,7 @@ package com.chunking.engine.noise.access;
 
 import net.minecraft.world.level.block.state.BlockState;
 
-// Exposes safe sky-air fast-skip bounds and uniform-fluid box checks on Aquifer$NoiseBasedAquifer.
+// sky-air and fluid box skip hooks
 public interface AquiferAccess {
     int chunking$skipSamplingAboveY();
 

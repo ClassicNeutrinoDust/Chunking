@@ -32,9 +32,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.stream.LongStream;
 
-// Lock-elision (acquire/release/ThreadingDetector) and zero-alloc pack/count optimizations on
-// PalettedContainer. Disabled automatically by MixinPlugin when Lithium is installed (Lithium provides
-// its own acquire/ release, pack, and count mixins).
+// skips lock barriers; off if Lithium loaded
 @Mixin(PalettedContainer.class)
 public abstract class PalettedContainerLockMixin<T> {
     @Shadow
@@ -67,7 +65,7 @@ public abstract class PalettedContainerLockMixin<T> {
 
     /**
      * @author Chunking
-     * @reason Bypass ThreadingDetector Semaphore/ReentrantLock barriers on parallel worker chunk writes.
+     * @reason Skip ThreadingDetector lock on parallel writes.
      */
     @Overwrite
     public void acquire() {
@@ -78,7 +76,7 @@ public abstract class PalettedContainerLockMixin<T> {
 
     /**
      * @author Chunking
-     * @reason Bypass ThreadingDetector Semaphore/ReentrantLock barriers on parallel worker chunk writes.
+     * @reason Skip ThreadingDetector lock on parallel writes.
      */
     @Overwrite
     public void release() {
@@ -192,7 +190,7 @@ public abstract class PalettedContainerLockMixin<T> {
 
     /**
      * @author Chunking
-     * @reason Zero-alloc array-histogram count without MixinExtras @WrapMethod wrapper overhead.
+     * @reason Zero-alloc histogram count.
      */
     @Overwrite
     public void count(PalettedContainer.CountConsumer<T> consumer) {
@@ -228,7 +226,7 @@ public abstract class PalettedContainerLockMixin<T> {
                 counts[id]++;
             }
             if (!outOfBounds) {
-                // Snapshot non-zero counts before invoking consumer so re-entrant count()/pack() calls cannot clobber scratch.
+                // snapshot first in case consumer re-enters
                 int nonZero = 0;
                 for (int id = 0; id < palSize; id++) {
                     if (counts[id] != 0) {

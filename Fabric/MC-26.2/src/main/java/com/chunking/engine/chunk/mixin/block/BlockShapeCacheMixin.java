@@ -8,14 +8,12 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 
-// Replaces vanilla's global Guava LRU Block.SHAPE_FULL_BLOCK_CACHE lookup in
-// Block.isShapeFullBlock(VoxelShape) with identity fast-paths and an O(1) inline cached flag directly
-// on VoxelShape (unbounded capacity, zero map contention, zero CallbackInfoReturnable boxing).
+// skips Guava cache using VoxelShape byte flag
 @Mixin(Block.class)
 public abstract class BlockShapeCacheMixin {
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Boolean> boxing and global Guava cache lookup in Block.isShapeFullBlock.
+     * @reason Skip Guava cache lookup in isShapeFullBlock.
      */
     @Overwrite
     public static boolean isShapeFullBlock(VoxelShape shape) {

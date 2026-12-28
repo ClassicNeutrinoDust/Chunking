@@ -15,8 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 
-// Flattens nested SurfaceRules.SequenceRuleSource trees per chunk, drops constant non-matching rules,
-// and truncates unreachable rules after any unconditional StateRule.
+// flatten sequences and drop dead/unreachable rules
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$SequenceRuleSource")
 public abstract class SurfaceSequenceRuleSourceMixin implements SequenceSourceAccess {
     @Shadow

@@ -27,10 +27,7 @@ import java.nio.file.Path;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
-// Eliminates thousands of per-chunk Files.deleteIfExists(chunk.mcc) -> WindowsException filesystem
-// syscalls inside RegionFile when the region folder has never stored any oversized external .mcc
-// chunks, and exposes chunking$readRawDeflateFrame(ChunkPos) to bypass stream wrapping during
-// offloaded chunk loads using a reusable thread-local scratch buffer.
+// skip missing .mcc deletes + raw deflate read path
 @Mixin(RegionFile.class)
 public abstract class RegionFileMixin implements RawFrameReadAccess {
     @Unique

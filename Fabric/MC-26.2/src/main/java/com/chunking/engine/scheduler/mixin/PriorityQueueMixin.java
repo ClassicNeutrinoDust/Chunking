@@ -21,7 +21,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 import java.util.List;
 
-// Clamps priority indices for >32 view distances and pops the best velocity-cone chunk across buckets.
+// clamps >32 dist indices, pops best cone chunk
 @Mixin(ChunkTaskPriorityQueue.class)
 public abstract class PriorityQueueMixin {
     private static final int MAX_BUCKET_LOOKAHEAD = 24;
@@ -273,8 +273,7 @@ public abstract class PriorityQueueMixin {
                 break;
             }
             int remainingBudget = MAX_TOTAL_SCAN - totalScanned;
-            // Reserve a minimum share per remaining non-empty bucket so outer dependency buckets
-            // are not starved behind a single large bucket (e.g., bucket 33).
+            // keep per-bucket quota so deps don't starve
             int bucketQuota = Math.min(MAX_PER_BUCKET_SCAN, Math.max(16, remainingBudget / Math.max(1, remainingNonEmpty)));
             remainingNonEmpty--;
             int bucketScanned = 0;

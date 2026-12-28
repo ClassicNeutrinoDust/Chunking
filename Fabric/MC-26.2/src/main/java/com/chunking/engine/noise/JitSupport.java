@@ -31,7 +31,7 @@ import com.chunking.engine.noise.access.NoiseInterpolatorAccess;
 import com.chunking.engine.noise.access.NormalNoiseAccess;
 import com.chunking.engine.noise.access.RandomStateAccess;
 
-// Runtime support helpers invoked directly by Java 25 ClassFile-generated hidden density kernels.
+// runtime helpers for generated kernels
 public final class JitSupport {
     private static final int MAX_SLICE_POOL_SIZE =
             (com.chunking.engine.base.config.ModConfig.isClientEnvironment()
@@ -221,7 +221,7 @@ public final class JitSupport {
         ((NormalNoiseAccess) noise).chunking$sampleColumnRange(xFixed, by, startIdx, yScale, zFixed, out, totalCount);
     }
 
-    // Combined scratch-borrow + SIMD column-range fill helpers to keep evalColumn bytecode compact under HugeMethodLimit.
+    // keeps evalColumn under HugeMethodLimit
     public static double[] fillLazyNormalCol(
             int slot, NormalNoise noise, double xFixed, int[] by, int startIdx, double yScale, double zFixed, int totalCount
     ) {
@@ -317,7 +317,6 @@ public final class JitSupport {
         }
     }
 
-    // Compiled native-JIT batch evaluator interface.
     @FunctionalInterface
     public interface Kernel {
         void evalBatch(
@@ -522,8 +521,7 @@ public final class JitSupport {
         return z0 + tz * (z1 - z0);
     }
 
-    // Separable Y -> X -> Z trilinear cell pre-evaluator producing bit-exact IEEE-754 output identical to
-    // sampleCornerLerp with 4x fewer floating-point lerps.
+    // Y->X->Z fill, matches sampleCornerLerp
     public static double[] fillCellInterpolator(
             Object accessObj,
             NoiseChunk nc,

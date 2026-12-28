@@ -9,13 +9,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-// With -Dchunking.passive=true every non-accessor Chunking mixin is skipped (for A/B benchmarking).
-// Also gates overlapping mixins when Lithium, Sodium, VulkanMod, ScalableLux/Starlight, Moonrise,
-// FasterRandom, or Noisium is installed so optimization mods interoperate cleanly.
+// skips mixins when passive or conflicting mods load
 public final class MixinPlugin implements IMixinConfigPlugin {
     private static final AtomicBoolean ON_LOAD_DONE = new AtomicBoolean();
     private static final boolean PASSIVE = Boolean.getBoolean("chunking.passive");
-    private static final boolean BENCH_ONLY = Boolean.getBoolean("chunking.bench_only");
     private static final boolean LITHIUM_LOADED = isModLoadedSafe("lithium");
     private static final boolean SODIUM_LOADED = isModLoadedSafe("sodium");
     private static final boolean VULKANMOD_LOADED = isModLoadedSafe("vulkanmod");
@@ -153,7 +150,6 @@ public final class MixinPlugin implements IMixinConfigPlugin {
             return;
         }
         if (!PASSIVE
-                && !BENCH_ONLY
                 && isModLoadedSafe("chunky")
                 && !MOONRISE_LOADED
                 && !com.chunking.engine.base.config.ModConfig.isClientEnvironment()
@@ -175,13 +171,8 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (PASSIVE || BENCH_ONLY) {
-            return mixinClassName.contains(".accessor.")
-                    || mixinClassName.endsWith(".MinecraftBenchWindowMixin");
-        }
-        if (C2ME_LOADED) {
-            return mixinClassName.contains(".accessor.")
-                    || mixinClassName.endsWith(".MinecraftBenchWindowMixin");
+        if (PASSIVE || C2ME_LOADED) {
+            return mixinClassName.contains(".accessor.");
         }
         String name = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
         if (LITHIUM_LOADED && LITHIUM_CONFLICTS.contains(name)) {
@@ -190,7 +181,8 @@ public final class MixinPlugin implements IMixinConfigPlugin {
         if (FASTER_RANDOM_LOADED && FASTER_RANDOM_CONFLICTS.contains(name)) {
             return false;
         }
-        if ((SCALABLELUX_LOADED || MOONRISE_LOADED) && LIGHTING_CONFLICTS.contains(name)) {
+        if ((SCALABLELUX_LOADED || MOONRISE_LOADED || !com.chunking.engine.base.config.ModConfig.FAST_LIGHTING)
+                && LIGHTING_CONFLICTS.contains(name)) {
             return false;
         }
         if (MOONRISE_LOADED && MOONRISE_CONFLICTS.contains(name)) {

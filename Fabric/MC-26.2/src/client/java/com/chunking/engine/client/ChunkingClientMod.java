@@ -1,7 +1,6 @@
 package com.chunking.engine.client;
 
 import com.chunking.engine.ChunkingMod;
-import com.chunking.engine.client.bench.ClientBenchDriver;
 import com.chunking.engine.client.config.SettingsScreen;
 import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.base.core.LiveStats;
@@ -19,16 +18,13 @@ import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
-// Client entrypoint for settings UI, rebindable keybinds, and the live debug HUD.
 public final class ChunkingClientMod implements ClientModInitializer {
     private static final KeyMapping.Category KEY_CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath("chunking", "general"));
 
     @Override
     public void onInitializeClient() {
-        ClientBenchDriver.register();
         if (Boolean.getBoolean("chunking.passive")
-                || Boolean.getBoolean("chunking.bench_only")
                 || com.chunking.engine.base.MixinPlugin.isC2meLoaded()) {
             return;
         }

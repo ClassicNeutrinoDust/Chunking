@@ -17,10 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-// Bounded-budget main-thread pacer for ChunkStatusTasks.full chunk promotions. Bypassed completely
-// during headless pregeneration (0 players and no active client frames), synchronous managedBlock
-// waits, and chunks within Chebyshev distance 2 of any player so raw Chunky throughput stays uncapped
-// and players never stall or fall through unloaded terrain.
+// paces full chunk promotions on main thread
 public final class LoadPacer {
     public static final int PLAYER_BYPASS_RADIUS = 2;
     private static final int MAX_BYPASS_PER_TICK = 6;
@@ -65,7 +62,7 @@ public final class LoadPacer {
 
     private static final class PacerQueue {
         final ConcurrentLinkedQueue<PendingPromotion<?>> ingress = new ConcurrentLinkedQueue<>();
-        // Accessed exclusively on the owning server main thread.
+        // main thread only
         final ArrayList<PendingPromotion<?>> ready = new ArrayList<>(32);
         long tickStamp = Long.MIN_VALUE;
         long spentNsThisTick = 0L;
@@ -205,8 +202,7 @@ public final class LoadPacer {
         return future;
     }
 
-    // Executes at most one highest-priority queued promotion for mainThreadExecutor if budget remains or
-    // an immediate bypass condition holds. Must be called on the server main thread.
+    // main thread only: run top queued promotion
     public static boolean pollOne(Executor mainThreadExecutor) {
         if (mainThreadExecutor == null || GLOBAL_PENDING.get() <= 0) {
             return false;
@@ -235,8 +231,6 @@ public final class LoadPacer {
         return runBestIfAllowed(queue, budgetNs, forceBypass);
     }
 
-    // Drains queued promotions for mainThreadExecutor up to budgetNs (or completely when forceBypass is
-    // true). Intended for deterministic testing and tick-start safety drains.
     public static int drainBudgeted(Executor mainThreadExecutor, long budgetNs, boolean forceBypass) {
         if (mainThreadExecutor == null) {
             return 0;
@@ -286,8 +280,7 @@ public final class LoadPacer {
                 }
             }
         } while (drained);
-        // Leave QUEUES registered until resetSession() (SERVER_STOPPED/SERVER_STARTING) so any
-        // late promotion racing with SERVER_STOPPING is still drained during saveAllChunks(true).
+        // keep queues until reset so shutdown still drains
     }
 
     public static void resetSession() {
@@ -323,7 +316,7 @@ public final class LoadPacer {
                 }
                 continue;
             }
-            // Guarantee forward progress even if sustained >50ms modded ticks skipped between-tick pollTask().
+            // avoid starving during slow >50ms ticks
             if (queue.drainedLastTick == 0) {
                 long sliceStart = System.nanoTime();
                 while (!queue.ready.isEmpty()) {
@@ -335,7 +328,7 @@ public final class LoadPacer {
                     }
                 }
             } else {
-                // Promote any chunk a fast-moving player just entered/approached without waiting for pollTask().
+                // promote nearby chunks right away for fast players
                 drainAdjacentOnly(queue);
             }
         }
@@ -598,7 +591,7 @@ public final class LoadPacer {
             ServerTickEvents.START_SERVER_TICK.register(LoadPacer::onServerTickStart);
             ServerLifecycleEvents.SERVER_STOPPING.register(server -> flushAll());
         } catch (Throwable ignored) {
-            // Fabric API lifecycle events are absent in headless unit tests.
+            // no Fabric API in headless unit tests
         }
     }
 }

@@ -10,8 +10,7 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementContext;
 
-// Direct section/palette column scanner for CountOnEveryLayerPlacement, avoiding per-Y
-// WorldGenRegion.getChunk + BlockPos overhead.
+// section scanner for CountOnEveryLayerPlacement
 public final class FastPlacement {
     public static final class SingleBiomeGuard {
         public boolean active;

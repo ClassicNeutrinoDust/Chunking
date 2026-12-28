@@ -68,8 +68,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
-// ChunkMap fast paths: dedicated light thread, cached region chunk-type and recent-data lookups for
-// unload/load, and bounded unload budgets when players are online.
+// ChunkMap light pool, lookup caches, unload cap
 @Mixin(ChunkMap.class)
 public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     @Unique
@@ -96,7 +95,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     @Unique
     private static volatile ExecutorService chunking$sharedLightPool;
 
-    // Single-thread save() state fields (no per-save ThreadLocalMap churn on Server thread).
+    // single-thread save state, skips ThreadLocal
     @Unique
     private boolean chunking$hasSavingChunkPos;
 
@@ -556,7 +555,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                     break;
                 }
             } catch (Throwable ignored) {
-                // One future failed; continue draining any remaining healthy in-flight saves while progress continues.
+                // keep draining after a failed save
                 for (CompletableFuture<?> f : pending) {
                     if (f != null && !f.isDone()) {
                         try {
@@ -778,9 +777,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         return ModConfig.effectiveFullChunkRadius(viewDistance);
     }
 
-    // Bounds processUnloads tightly during live play (integrated client or dedicated server with players
-    // online under MSPT pressure) while preserving full 8-20 ms throughput when unloads back up during
-    // headless Chunky pregeneration sweeps (no players online).
+    // lower unload cap live, higher when headless
     @ModifyVariable(method = "processUnloads", at = @At("HEAD"), argsOnly = true)
     private BooleanSupplier chunking$budgetProcessUnloadsTime(BooleanSupplier hasTimeLeft) {
         if (this.chunking$inSaveAllFlush
@@ -966,7 +963,8 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         final SerializableChunkData savingData = this.chunking$savingChunkData;
         final boolean hasAttachments = this.chunking$savingChunkHasAttachments;
         CompletableFuture<T> future = CompletableFuture.supplyAsync(() -> {
-            if (savingData != null && !hasAttachments && packedPos != Long.MIN_VALUE && ModConfig.FAST_ASYNC_SAVING) {
+            if (savingData != null && !hasAttachments && packedPos != Long.MIN_VALUE
+                    && ModConfig.FAST_ASYNC_SAVING && ModConfig.FAST_CHUNK_ENCODER) {
                 try {
                     byte[] directFrame = DirectChunkEncoder.tryEncodeDeflateFrame(savingData);
                     if (directFrame != null) {
@@ -1138,7 +1136,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                 .exceptionallyAsync(ex -> this.handleChunkLoadFailure(ex, pos), this.mainThreadExecutor);
     }
 
-    // Use pendingUnloads.size() in O(1) instead of ConcurrentLinkedQueue.size(), skipping overflow drain on live MSPT spikes.
+    // O(1) size instead of scanning queue
     @Redirect(
             method = "processUnloads",
             at = @At(

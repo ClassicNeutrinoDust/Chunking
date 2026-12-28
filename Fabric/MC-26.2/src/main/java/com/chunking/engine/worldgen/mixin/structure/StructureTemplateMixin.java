@@ -31,9 +31,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.RandomAccess;
 
-// Publishes lock-free immutable snapshots of palettes and entityInfoList after load/fill, culls
-// placeInWorld block scans via TemplateGrid, and trims intermediate BlockPos/iterator/list allocations
-// inside processBlockInfos.
+// freeze snapshots on load, cull blocks on place
 @Mixin(StructureTemplate.class)
 public abstract class StructureTemplateMixin {
     @Unique
@@ -70,7 +68,7 @@ public abstract class StructureTemplateMixin {
     @Mutable
     private List<StructureTemplate.StructureEntityInfo> entityInfoList;
 
-    // Fresh mutable lists at HEAD allow re-loading/re-filling templates that previously froze snapshots.
+    // fresh mutable lists so reloads don't hit frozen ones
     @Inject(method = {"load", "fillFromWorld"}, at = @At("HEAD"))
     private void chunking$prepareMutableLists(CallbackInfo ci) {
         this.palettes = new ArrayList<>();
@@ -102,8 +100,7 @@ public abstract class StructureTemplateMixin {
         return chosen;
     }
 
-    // Runs after the empty-template guard so placeInWorld's return value and entity/finalize paths stay exact,
-    // and before the three ArrayList(blocks.size()) allocations and processBlockInfos().
+    // after empty-template guard so returns stay exact
     @ModifyVariable(
             method = "placeInWorld",
             at = @At(

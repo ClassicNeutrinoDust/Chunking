@@ -15,7 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
-// Runtime settings for Chunking. System properties (-Dchunking.*) override config/chunking.properties.
+// -Dchunking.* overrides config/chunking.properties
 public final class ModConfig {
     private static final Path CONFIG_PATH = resolveConfigPath();
     private static volatile Properties FILE = loadFile();
@@ -25,15 +25,22 @@ public final class ModConfig {
     public static volatile int FULL_CHUNK_RADIUS;
     public static volatile boolean PARALLEL_STATUS_TASKS;
     public static volatile boolean SIMD_NOISE;
+    public static volatile boolean NATIVE_ACCELERATION;
+    public static volatile boolean FAST_DENSITY_COMPILER;
     public static volatile boolean FAST_SURFACE_RULES;
+    public static volatile boolean FAST_LIGHTING;
     public static volatile boolean VELOCITY_CONE_SCHEDULER;
     public static volatile boolean ADAPTIVE_GOVERNOR;
     public static volatile boolean FAST_ASYNC_SAVING;
+    public static volatile boolean FAST_CHUNK_ENCODER;
+    public static volatile boolean IDLE_AUTOSAVE;
+    public static volatile boolean UNLOAD_UNUSED_POI;
     public static volatile boolean LIVE_BENCHMARK_HUD;
     public static volatile boolean SCALE_DIMENSION_FOG;
     public static volatile boolean REDUCE_SCREEN_BLUR;
     public static volatile boolean PREFER_P_CORES;
     public static volatile boolean CLIENT_FPS_OPTIMIZATIONS = true;
+    public static volatile int CHUNK_SEND_SPEED;
     public static volatile int CONFIGURED_WORLDGEN_WORKERS;
     public static volatile int WORLDGEN_WORKERS;
     public static final int MAX_CONCURRENT_DISPATCHES;
@@ -61,19 +68,30 @@ public final class ModConfig {
         setConfiguredFullChunkRadius(rawRadius);
         PARALLEL_STATUS_TASKS = bool("chunking.parallel_status_tasks", "parallel_status_tasks", true);
         SIMD_NOISE = bool("chunking.simd_noise", "simd_noise", true);
+        NATIVE_ACCELERATION = bool("chunking.native_acceleration", "native_acceleration", true);
+        FAST_DENSITY_COMPILER = bool("chunking.fast_density_compiler", "fast_density_compiler", true);
         FAST_SURFACE_RULES = bool("chunking.fast_surface_rules", "fast_surface_rules", true);
+        FAST_LIGHTING = bool("chunking.fast_lighting", "fast_lighting", true);
         VELOCITY_CONE_SCHEDULER = bool("chunking.velocity_cone_scheduler", "velocity_cone_scheduler", true);
         ADAPTIVE_GOVERNOR = bool("chunking.adaptive_governor", "adaptive_governor", true);
         FAST_ASYNC_SAVING = bool("chunking.fast_async_saving", "fast_async_saving", true);
+        FAST_CHUNK_ENCODER = bool("chunking.fast_chunk_encoder", "fast_chunk_encoder", true);
+        IDLE_AUTOSAVE = bool("chunking.idle_autosave", "idle_autosave", true);
+        UNLOAD_UNUSED_POI = bool("chunking.unload_unused_poi", "unload_unused_poi", true);
         LIVE_BENCHMARK_HUD = bool("chunking.live_benchmark_hud", "live_benchmark_hud", false);
         SCALE_DIMENSION_FOG = bool("chunking.scale_dimension_fog", "scale_dimension_fog", true);
         REDUCE_SCREEN_BLUR = bool("chunking.reduce_screen_blur", "reduce_screen_blur", false);
         PREFER_P_CORES = bool("chunking.prefer_p_cores", "prefer_p_cores", true);
         CLIENT_FPS_OPTIMIZATIONS = bool("chunking.client_fps_optimizations", "client_fps_optimizations", true);
+        CHUNK_SEND_SPEED = integer("chunking.chunk_send_speed", "chunk_send_speed", 100, 50, 200);
 
         int rawWorkers = integer("chunking.worldgen_workers", "worldgen_workers", 0, 0, 256);
         CONFIGURED_WORLDGEN_WORKERS = rawWorkers;
         WORLDGEN_WORKERS = rawWorkers == 0 ? defaultWorldgenWorkers() : rawWorkers;
+    }
+
+    public static void setChunkSendSpeed(int pct) {
+        CHUNK_SEND_SPEED = Math.max(50, Math.min(200, pct));
     }
 
     public static void setConfiguredFullChunkRadius(int configured) {
@@ -144,7 +162,7 @@ public final class ModConfig {
             int reserved = cpus <= 24 ? 4 : Math.max(4, Math.min(12, cpus / 10));
             byCpu = Math.min(256, Math.max(8, cpus - reserved));
         }
-        // Keep a ~1 GB reserve on small heaps so low-RAM clients do not OOM.
+        // leave ~1 GB headroom on small heaps
         long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
         int byHeap = maxHeapMb <= 2560L
                 ? (int) Math.max(1L, Math.min(3L, Math.max(0L, maxHeapMb - 1024L) / 350L))
@@ -197,43 +215,63 @@ public final class ModConfig {
     public static synchronized void save() {
         String text = ""
                 + "# ===================================================================\n"
-                + "# Chunking Engine Configuration\n"
-                + "# Most changes apply immediately, or on restart if noted.\n"
+                + "# Chunking Settings\n"
+                + "# Most changes apply right away. Ones marked (restart) need a relaunch.\n"
                 + "# ===================================================================\n\n"
-                + "# --- Performance ---\n\n"
-                + "# Number of world generation threads (0 = Auto, 1-256 = manual).\n"
-                + "# Auto picks a safe count for your CPU and RAM. Restart recommended after changing.\n"
+                + "# --- Speed & Smoothness ---\n\n"
+                + "# How many CPU threads build new chunks at the same time (0 = Auto, 1-256 = manual).\n"
+                + "# Auto picks a safe number for your CPU and RAM. (restart recommended)\n"
                 + "worldgen_workers=" + CONFIGURED_WORLDGEN_WORKERS + "\n\n"
-                + "# Smooth Gameplay Mode: paces background chunk loading so FPS and TPS stay smooth\n"
-                + "# while flying or exploring. Automatically bypassed during Chunky pregeneration.\n"
+                + "# Keeps FPS and server ticks smooth while flying or exploring.\n"
+                + "# Automatically steps aside when Chunky is pre-generating a world.\n"
                 + "adaptive_governor=" + ADAPTIVE_GOVERNOR + "\n\n"
-                + "# Fast Chunk Saving: writes chunk data asynchronously in the background for faster\n"
-                + "# saving. Turn off only if you want strict per-write disk flushes.\n"
-                + "fast_async_saving=" + FAST_ASYNC_SAVING + "\n\n"
-                + "# Parallel Status Tasks: runs eligible chunk status stages concurrently across workers.\n"
-                + "parallel_status_tasks=" + PARALLEL_STATUS_TASKS + "\n\n"
-                + "# SIMD Noise: enables vectorized noise acceleration (falls back cleanly to pure Java).\n"
-                + "simd_noise=" + SIMD_NOISE + "\n\n"
-                + "# Fast Surface Rules: enables optimized surface rule evaluation.\n"
-                + "fast_surface_rules=" + FAST_SURFACE_RULES + "\n\n"
-                + "# Velocity Cone Scheduler: prioritizes chunks ahead of fast-moving players.\n"
+                + "# How fast chunks are sent to players, as a percentage (50 to 200).\n"
+                + "# 100 is balanced. Lower feels gentler on weaker PCs; higher loads chunks faster.\n"
+                + "chunk_send_speed=" + CHUNK_SEND_SPEED + "\n\n"
+                + "# Loads chunks in front of where you're flying or running first.\n"
                 + "velocity_cone_scheduler=" + VELOCITY_CONE_SCHEDULER + "\n\n"
-                + "# Prefer P-Cores: pins primary worldgen/render threads to P-cores first on hybrid CPUs.\n"
-                + "prefer_p_cores=" + PREFER_P_CORES + "\n\n"
-                + "# Client FPS Optimizations: enables proportional high-FPS pacing and zero-alloc client paths.\n"
+                + "# Extra client-side pacing to keep frame times steadier during fast travel.\n"
                 + "client_fps_optimizations=" + CLIENT_FPS_OPTIMIZATIONS + "\n\n"
+                + "# On newer Intel/AMD hybrid CPUs, keeps the heaviest work on fast cores first.\n"
+                + "prefer_p_cores=" + PREFER_P_CORES + "\n\n"
+                + "# --- World Generation ---\n\n"
+                + "# Lets Chunking run safe worldgen steps at the same time across your threads.\n"
+                + "parallel_status_tasks=" + PARALLEL_STATUS_TASKS + "\n\n"
+                + "# Speeds up terrain math while keeping generated worlds identical to vanilla.\n"
+                + "simd_noise=" + SIMD_NOISE + "\n\n"
+                + "# Uses built-in native CPU speedups (AVX2) when your PC supports them.\n"
+                + "# Falls back to normal Java automatically if unavailable.\n"
+                + "native_acceleration=" + NATIVE_ACCELERATION + "\n\n"
+                + "# Speeds up custom and vanilla terrain formulas by compiling them once in memory.\n"
+                + "fast_density_compiler=" + FAST_DENSITY_COMPILER + "\n\n"
+                + "# Faster biome surface painting (grass, sand, stone layers).\n"
+                + "fast_surface_rules=" + FAST_SURFACE_RULES + "\n\n"
+                + "# Turns on Chunking's built-in lighting speedups. (restart)\n"
+                + "# Automatically turns itself off if ScalableLux or Starlight is installed.\n"
+                + "fast_lighting=" + FAST_LIGHTING + "\n\n"
+                + "# --- Saving & Memory ---\n\n"
+                + "# Saves chunks in the background so saving doesn't cause hitches.\n"
+                + "# Turn off only if you want every single write flushed immediately.\n"
+                + "fast_async_saving=" + FAST_ASYNC_SAVING + "\n\n"
+                + "# Uses a lighter way of packing chunk data when saving to cut RAM spikes.\n"
+                + "# Automatically falls back to vanilla saving for special or modded chunk data.\n"
+                + "fast_chunk_encoder=" + FAST_CHUNK_ENCODER + "\n\n"
+                + "# Quietly saves a chunk during calm idle moments so big autosaves hurt less.\n"
+                + "idle_autosave=" + IDLE_AUTOSAVE + "\n\n"
+                + "# Frees up village/POI memory when faraway chunks unload.\n"
+                + "unload_unused_poi=" + UNLOAD_UNUSED_POI + "\n\n"
                 + "# --- Visuals & HUD ---\n\n"
-                + "# Maximum Render Distance allowed on the Video Settings slider (0 = Auto by RAM, 32-64 = manual).\n"
-                + "# Recommended RAM for singleplayer: 32 ch ~= 4 GB, 48 ch ~= 8 GB, 64 ch ~= 14-16 GB.\n"
-                + "# Note: If Sodium is installed, restart the game after changing this.\n"
+                + "# Highest Render Distance allowed on the Video Settings slider (0 = Auto by RAM, 32-64).\n"
+                + "# Rough RAM guide for singleplayer: 32 ~= 4 GB, 48 ~= 8 GB, 64 ~= 14-16 GB.\n"
+                + "# If Sodium is installed, restart after changing this.\n"
                 + "full_chunk_radius=" + CONFIGURED_FULL_CHUNK_RADIUS + "\n\n"
-                + "# Better Nether & End Fog: extends Nether and End fog to match your Render Distance.\n"
-                + "# Automatically yields if Voxy or Distant Horizons is installed.\n"
+                + "# Pushes Nether and End fog farther out to match your Render Distance.\n"
+                + "# Automatically yields to Voxy and Distant Horizons.\n"
                 + "scale_dimension_fog=" + SCALE_DIMENSION_FOG + "\n\n"
-                + "# Reduce Screen Blur: disables menu background blur for sharper visuals.\n"
+                + "# Removes the blur behind in-game menus for a crisper look.\n"
                 + "reduce_screen_blur=" + REDUCE_SCREEN_BLUR + "\n\n"
-                + "# Show Performance HUD on Launch: displays live FPS, MSPT, and chunk speed on startup.\n"
-                + "# Press F7 in-game anytime to temporarily show or hide the HUD.\n"
+                + "# Shows the live FPS/MSPT/chunk speed overlay as soon as the game launches.\n"
+                + "# You can also tap F7 in-game anytime to hide or show it.\n"
                 + "live_benchmark_hud=" + LIVE_BENCHMARK_HUD + "\n";
 
         try {

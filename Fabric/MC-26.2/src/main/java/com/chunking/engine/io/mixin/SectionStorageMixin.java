@@ -29,9 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
-// Fast-paths SectionStorage.tryRead(ChunkPos) in O(1) time via a compact region bitset (~128
-// bytes/region, zero boxed Long keys) when no POI data has been saved, and evicts unloaded section
-// caches on ChunkMap unload to keep memory O(loaded) over 1M+ chunks.
+// skip reads on new regions + evict on unload
 @Mixin(SectionStorage.class)
 public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
     @Unique
@@ -75,7 +73,6 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
     @Unique
     private volatile RegionMask chunking$writtenChunks;
 
-    // Initialized in <init> (mixin field)
     @Unique
     private LongOpenHashSet chunking$pendingEvictAfterFlush;
 
@@ -230,7 +227,8 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
                 this.chunking$reloadedSinceEvict.trim(256);
             }
         }
-        if (evicted && (Object) this instanceof PoiLoadedChunksAccess poi) {
+        if (evicted && com.chunking.engine.base.config.ModConfig.UNLOAD_UNUSED_POI
+                && (Object) this instanceof PoiLoadedChunksAccess poi) {
             poi.chunking$removeLoadedChunk(expired);
         }
     }
@@ -361,7 +359,8 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
                 evicted = true;
             }
         }
-        if (evicted && (Object) this instanceof PoiLoadedChunksAccess poi) {
+        if (evicted && com.chunking.engine.base.config.ModConfig.UNLOAD_UNUSED_POI
+                && (Object) this instanceof PoiLoadedChunksAccess poi) {
             poi.chunking$removeLoadedChunk(packedChunkPos);
         }
     }
@@ -371,7 +370,8 @@ public abstract class SectionStorageMixin implements SectionStorageEvictAccess {
         if (CHUNKING$LITHIUM_LOADED) {
             return;
         }
-        PoiLoadedChunksAccess poi = (Object) this instanceof PoiLoadedChunksAccess p ? p : null;
+        PoiLoadedChunksAccess poi = com.chunking.engine.base.config.ModConfig.UNLOAD_UNUSED_POI
+                && (Object) this instanceof PoiLoadedChunksAccess p ? p : null;
         it.unimi.dsi.fastutil.longs.LongArrayList evictedKeys = null;
         synchronized (this.loadLock) {
             LongOpenHashSet pendingEvict = this.chunking$pendingEvictAfterFlush;

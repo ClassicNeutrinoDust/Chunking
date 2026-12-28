@@ -7,8 +7,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Zero-overhead guard for re-entrant Level.getChunk(cx, cz) calls during LevelChunk.runPostLoad().
-// Uses an AtomicInteger fast-path so normal gameplay incurs zero ThreadLocal lookups.
+// guards re-entrant getChunk during runPostLoad
 public final class PostLoadGuard {
     private static final AtomicInteger ACTIVE_COUNT = new AtomicInteger();
     private static final ThreadLocal<Stack> THREAD_STACK = ThreadLocal.withInitial(Stack::new);

@@ -59,13 +59,9 @@ import com.chunking.engine.worldgen.surface.access.SequenceRuleAccess;
 import com.chunking.engine.worldgen.surface.access.SequenceSourceAccess;
 import com.chunking.engine.worldgen.surface.access.SurfaceConditionAccess;
 
-// Bridge into SurfaceRules protected types enabling algebraic dead-branch pruning, nested sequence
-// flattening, monomorphic compiled condition evaluation, per-column XZ dead-rule bitmask pruning,
-// cached biome checks, and zero-allocation VerticalGradientCondition evaluation.
+// bridge into protected SurfaceRules types
 public final class FastSurface extends SurfaceRules {
-    // Monomorphic fast-path bridge implemented solely by SurfaceRules$LazyCondition via
-    // SurfaceLazyConditionMixin, allowing HotSpot C2 to devirtualize and inline split XZ/Y cache checks
-    // with pre-loaded context timestamps.
+    // only on LazyCondition so C2 keeps it single-target
     public interface LazyFastAccess {
         int chunking$getLazyKind();
 
@@ -103,7 +99,7 @@ public final class FastSurface extends SurfaceRules {
     private static final MethodHandle VERT_GRAD_FALSE_GETTER = resolveVertGradIntGetter("val$falseAtAndAbove");
     private static final MethodHandle VERT_GRAD_RNG_GETTER = resolveVertGradRngGetter();
 
-    // Optional Lithostitched condition-source fast folding (null when mod is absent -> C2 DCEs checks).
+    // optional Lithostitched folding (null when absent)
     private static final Class<?> LITHO_BIOME_SRC_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.BiomeCondition");
     private static final MethodHandle LITHO_BIOME_GETTER = resolveZeroArgGetter(LITHO_BIOME_SRC_CLASS, "biomes", HolderSet.class);
     private static final Class<?> LITHO_BIOME_COND_CLASS = resolveClass("dev.worldgen.lithostitched.impl.worldgen.surface.condition.BiomeCondition$Condition");
@@ -115,7 +111,7 @@ public final class FastSurface extends SurfaceRules {
     private static final MethodHandle LITHO_ANY_OF_GETTER = resolveZeroArgGetter(LITHO_ANY_OF_SRC_CLASS, "conditions", List.class);
     private static final MethodHandle LITHO_ANY_OF_COND_CTOR = resolveListCtor("dev.worldgen.lithostitched.impl.worldgen.surface.condition.AnyOfCondition$Condition");
 
-    // Optional TerraBlender NamespacedSurfaceRuleSource$NamespacedRule unwrapping (null when absent).
+    // optional TerraBlender unwrap (null if absent)
     private static final Class<?> TB_NS_RULE_CLASS = resolveClass("terrablender.worldgen.surface.NamespacedSurfaceRuleSource$NamespacedRule");
     private static final MethodHandle TB_NS_BASE_GETTER = resolveFieldByType(TB_NS_RULE_CLASS, SurfaceRule.class);
     private static final MethodHandle TB_NS_SOURCES_GETTER = resolveFieldByType(TB_NS_RULE_CLASS, java.util.Map.class);
@@ -157,10 +153,7 @@ public final class FastSurface extends SurfaceRules {
         return isStateRule(rule) ? rule.tryApply(0, 0, 0) : null;
     }
 
-    // Monomorphic, final condition evaluator that eliminates megamorphic
-    // SurfaceConditionAccess.chunking$test() interface dispatch, unwraps NotCondition, specializes
-    // VerticalGradientCondition and BiomeCondition without LazyCondition.test() or compute() calls, and
-    // routes remaining LazyXZCondition/LazyYCondition instances through CHA-monomorphic LazyFastAccess.
+    // final wrapper to unwrap Not/VertGrad/Biome
     static final class CompiledCond {
         final int tag;
         final boolean negate;
@@ -178,7 +171,7 @@ public final class FastSurface extends SurfaceRules {
         final long seedLo;
         final long seedHi;
 
-        // COND_BIOME fields (vanilla BiomeCondition extends LazyYCondition for 3D biomes)
+        // BiomeCondition extends LazyYCondition
         final HolderSet<Biome> biomes;
         long biomeLastY;
         boolean biomeCachedResult;
@@ -1391,7 +1384,7 @@ public final class FastSurface extends SurfaceRules {
         }
     }
 
-    // Fast single-namespace pair: tries nsRule first, falls back to baseRule (matches TerraBlender exactly).
+    // single-ns fast path: nsRule, then baseRule
     private static final class FallbackPairRule implements SurfaceRule {
         final SurfaceRule primary;
         final SurfaceRule fallback;
@@ -1412,9 +1405,7 @@ public final class FastSurface extends SurfaceRules {
         }
     }
 
-    // Fast identity-cached wrapper for TerraBlender NamespacedSurfaceRuleSource$NamespacedRule
-    // when a chunk contains biomes from multiple namespaces (eliminates ImmutableMap + Holder.is lambda
-    // while preserving exact fallback-to-baseRule semantics).
+    // cached wrapper for multi-namespace chunks
     private static final class FastNamespacedRule implements SurfaceRule {
         private static final SurfaceRule NO_NS_RULE = (x, y, z) -> null;
 
@@ -1550,8 +1541,7 @@ public final class FastSurface extends SurfaceRules {
         }
     }
 
-    // Multi-word XZ dead-rule bitmask sequence used only when rules.length > 64 so vanilla and Terralith
-    // (<= 64) keep FlatSequenceRule's single-long fast path.
+    // dead-rule bitmask when rules.length > 64
     public static final class LargeFlatSequenceRule implements SurfaceRule {
         private SurfaceRule[] rules;
         final CompiledCond[] conds1;
@@ -2451,7 +2441,7 @@ public final class FastSurface extends SurfaceRules {
     private static final ThreadLocal<int[]> FLATTEN_DEPTH =
             ThreadLocal.withInitial(() -> new int[1]);
 
-    // Bit-exact equivalent of XoroshiroRandomSource.at(x, y, z).nextDouble().
+    // matches XoroshiroRandomSource.at(x,y,z).nextDouble()
     public static double fastXoroshiroDoubleAt(long seedLo, long seedHi, int x, int y, int z) {
         long lo = Mth.getSeed(x, y, z) ^ seedLo;
         long hi = seedHi;
@@ -2561,9 +2551,7 @@ public final class FastSurface extends SurfaceRules {
         }
     }
 
-    // Pre-compiled SequenceRuleSource AST + per-biome-set pruned rule plan cache.
-    // Eliminates per-chunk MethodHandle reads, ConditionSource tree walks, and intermediate
-    // FastTestRule/FastAnd2..4Rule/ArrayList allocations while preserving exact vanilla semantics.
+    // compiled sequence AST + pruned plan cache
     private static final int SPEC_GENERIC = 0;
     private static final int SPEC_BIOME = 1;
     private static final int SPEC_NOT = 2;
@@ -2653,7 +2641,7 @@ public final class FastSurface extends SurfaceRules {
             return new ConditionSpec(SPEC_GENERIC, src, null, null, null);
         }
 
-        // Returns PRUNED_TRUE, PRUNED_FALSE, or a PrunedCond to instantiate per chunk.
+        // returns PRUNED_TRUE, PRUNED_FALSE, or a PrunedCond
         Object prune(Holder<Biome>[] possible) {
             return switch (this.kind) {
                 case SPEC_BIOME -> {
@@ -2777,7 +2765,7 @@ public final class FastSurface extends SurfaceRules {
         final ConditionSource raw;
         final PrunedCond inner;
         final PrunedCond[] list;
-        final int mode; // 0 = raw.apply(ctx), 1 = not(inner), 2 = lithoAllOf(list), 3 = lithoAnyOf(list)
+        final int mode; // 0=raw 1=not 2=lithoAll 3=lithoAny
 
         PrunedCond(ConditionSource raw, PrunedCond inner, PrunedCond[] list, int mode) {
             this.raw = raw;
@@ -3321,8 +3309,7 @@ public final class FastSurface extends SurfaceRules {
         cache.nextEvict = 0;
     }
 
-    // Caches per-chunk single-biome SurfaceRules.Context + pruned rule so WorldCarver.carveBlock
-    // does not re-compile 1,000+ modded surface rules for every carved surface block.
+    // caches single-biome Context + pruned rule per chunk
     public static Optional<BlockState> topMaterialFast(
             SurfaceSystem system,
             RuleSource ruleSource,
@@ -3582,7 +3569,7 @@ public final class FastSurface extends SurfaceRules {
         return (double) randomFactory.at(x, y, z).nextFloat() < chance;
     }
 
-    // Callbacks for rare biome-specific surface extensions invoked from buildSurfaceFast.
+    // callbacks for rare biome extensions
     public interface SurfaceExtensions {
         void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level);
 
@@ -3667,8 +3654,7 @@ public final class FastSurface extends SurfaceRules {
         private int lastY = Integer.MIN_VALUE;
         private int lastZ = Integer.MIN_VALUE;
         private Holder<Biome> lastBiome;
-        // 16-entry direct-mapped exact-block cache for border columns and multi-biome boundaries
-        // (avoids repeated BiomeManager.getBiome calls when multiple surface rules query the same pos).
+        // 16-slot border cache for BiomeManager.getBiome
         private final long[] blockCacheKeys = new long[16];
         @SuppressWarnings("unchecked")
         private final Holder<Biome>[] blockCacheVals = (Holder<Biome>[]) new Holder<?>[16];
@@ -3809,7 +3795,7 @@ public final class FastSurface extends SurfaceRules {
         return new FastBiomeLookup(biomeManager, possibleBiomes, sections, minSecY, baseX, baseZ);
     }
 
-    // Bit-exact, section-cached fast path for SurfaceSystem.buildSurface on ProtoChunks.
+    // section-cached buildSurface for ProtoChunks
     public static void buildSurfaceFast(
             SurfaceSystem system,
             BlockState defBlock,
@@ -4022,7 +4008,7 @@ public final class FastSurface extends SurfaceRules {
                             }
                         }
                         if (minStoneY == DimensionType.WAY_BELOW_MIN_Y) {
-                            // Vanilla queries BlockColumn.getBlock(minY - 1), which returns VOID_AIR (!isStone).
+                            // vanilla reads minY - 1, which is VOID_AIR
                             minStoneY = minY;
                         }
                     }

@@ -1,11 +1,8 @@
 package com.chunking.engine.scheduler;
 
-// Computes smooth radial + velocity-scaled heading-cone distance scores for chunk generation and
-// packet dispatch. Guarantees the inner 5x5 circle around the player loads first with dead-ahead
-// chunks always winning, smoothly leads ahead of the velocity/look blend during flight, and never
-// introduces hard rectangular corridor walls or drops rear/side chunks.
+// heading-cone scorer, inner 5x5 always first
 public final class LookAhead {
-    public static final double HIGH_SPEED_THRESHOLD = 0.22D; // blocks/tick (~4.4 blocks/sec)
+    public static final double HIGH_SPEED_THRESHOLD = 0.22D; // blocks/tick
     private static final double SPEED_FLOOR = 0.20D;
     private static final double EPSILON_SQ = 1e-10D;
 

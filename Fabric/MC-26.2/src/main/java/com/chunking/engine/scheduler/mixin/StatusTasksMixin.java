@@ -292,7 +292,7 @@ public abstract class StatusTasksMixin {
         if (!ModConfig.PARALLEL_STATUS_TASKS || CHUNKING$IN_WORKER.get()) {
             return;
         }
-        // Radius-0 spawn pass runs on workerPool; fall back to inline main-thread execution if a modded hook fails off-thread.
+        // retry on server thread if modded hook fails
         cir.setReturnValue(chunking$dispatchWorkerStage(chunk.getPos(), 8, null, () -> {
             try {
                 return ChunkStatusTasks.generateSpawn(context, step, cache, chunk);
@@ -398,7 +398,7 @@ public abstract class StatusTasksMixin {
                     CHUNKING$IN_WORKER.set(Boolean.FALSE);
                 }
                 return future.thenApplyAsync(res -> {
-                    // Re-scan sky light sources once if a concurrent modded write mutated this chunk during fillFrom.
+                    // re-scan sky light if dirtied
                     if (epochAccess.chunking$lightWriteEpoch() != epochBefore) {
                         res.initializeLightSources();
                     }
@@ -409,7 +409,7 @@ public abstract class StatusTasksMixin {
         int epochBefore = epochAccess.chunking$lightWriteEpoch();
         CompletableFuture<ChunkAccess> future = original.call(context, step, cache, chunk);
         return future.thenApply(res -> {
-            // Re-scan sky light sources once if a concurrent modded write mutated this chunk during fillFrom.
+            // re-scan sky light if dirtied
             if (epochAccess.chunking$lightWriteEpoch() != epochBefore) {
                 res.initializeLightSources();
             }

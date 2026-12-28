@@ -7,9 +7,6 @@ import net.minecraft.world.level.levelgen.placement.PlacementFilter;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
-// Exposes PlacementFilter.shouldPlace directly so
-// com.chunking.engine.worldgen.mixin.feature.PlacedFeatureMixin can evaluate filter modifiers without
-// constructing per-modifier Stream.of(pos).filter(...) pipelines.
 @Mixin(PlacementFilter.class)
 public interface PlacementFilterAccessor {
     @Invoker("shouldPlace")

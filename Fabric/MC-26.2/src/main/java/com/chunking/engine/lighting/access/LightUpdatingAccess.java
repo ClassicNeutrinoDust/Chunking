@@ -2,8 +2,7 @@ package com.chunking.engine.lighting.access;
 
 import net.minecraft.world.level.chunk.DataLayer;
 
-// Exposes lock-free updatingSectionData lookups and cached single-section write preparation on
-// LayerLightSectionStorage for interior and border light propagation fast paths.
+// direct updating-map lookup and write prep
 public interface LightUpdatingAccess {
     DataLayer chunking$getUpdatingLayer(long secPos);
 

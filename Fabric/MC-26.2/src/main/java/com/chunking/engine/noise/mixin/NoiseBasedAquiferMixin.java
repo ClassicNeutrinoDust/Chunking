@@ -21,11 +21,7 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
-// Exposes skipSamplingAboveY and global fluid air checks on Aquifer$NoiseBasedAquifer, eliminates
-// per-voxel MutableDouble heap allocations inside computeSubstance, memoizes per-cell
-// getUniformBoxFluid across selectCellYZ and doFill, and executes pre-tabulated distance-table
-// evaluation across 100% of mixed-density aquifer cells (including multi-window boundary cells via
-// 48-bit candidate masks).
+// sky-air skip, fluid memo, dist table
 @Mixin(targets = "net.minecraft.world.level.levelgen.Aquifer$NoiseBasedAquifer")
 public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
     @Unique
@@ -425,7 +421,7 @@ public abstract class NoiseBasedAquiferMixin implements AquiferAccess {
         if (this.barrierNoise == null) {
             return;
         }
-        // Fast-path common vanilla leaves to avoid per-chunk mapAll allocation.
+        // skip mapAll for vanilla leaves
         if (com.chunking.engine.base.compat.ModCompat.isVanillaClass(this.barrierNoise.getClass())) {
             String simple = this.barrierNoise.getClass().getSimpleName();
             if ("Noise".equals(simple) || "Constant".equals(simple) || "Zero".equals(simple)) {

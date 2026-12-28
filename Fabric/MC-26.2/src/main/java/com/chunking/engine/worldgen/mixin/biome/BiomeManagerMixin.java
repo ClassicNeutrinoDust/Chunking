@@ -28,8 +28,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 
-// Fast-paths uniform sections, 2x2x2 uniform quart cubes, and thread-local quart caches in
-// BiomeManager.getBiome while keeping Voronoi tie-breaking bit-exact.
 @Mixin(BiomeManager.class)
 public abstract class BiomeManagerMixin {
     @Shadow
@@ -45,8 +43,7 @@ public abstract class BiomeManagerMixin {
         throw new AssertionError();
     }
 
-    // Strict lower bounds on (offset + fiddle)^2 for |fiddle| <= 0.45 and offset = (i & 3) * 0.25 (index
-    // 0..3) or offset - 1.0, with 1e-4 safety margin against IEEE-754 rounding.
+    // min (offset+fiddle)^2 for |fiddle|<=0.45 (-1e-4 margin)
     @Unique
     private static final double[] CHUNKING$MIN_SQ_0 = { 0.0D, 0.0D, 0.0024D, 0.0899D };
 
@@ -118,7 +115,7 @@ public abstract class BiomeManagerMixin {
 
     /**
      * @author Chunking
-     * @reason Fast uniform-section, 2x2x2 uniform quart-cube, pruned Voronoi, and thread-local 64-entry quart + last-chunk cache.
+     * @reason Fast quart-cube, Voronoi prune, and TL biome cache.
      */
     @Overwrite
     @SuppressWarnings("unchecked")
@@ -296,7 +293,7 @@ public abstract class BiomeManagerMixin {
         double minZ0 = CHUNKING$MIN_SQ_0[iz];
         double minZ1 = CHUNKING$MIN_SQ_1[iz];
 
-        // Evaluate the geometrically nearest corner first to establish a tight distance bound.
+        // test nearest corner first to tighten prune bound
         int c0 = ((ix >= 2) ? 4 : 0) | ((iy >= 2) ? 2 : 0) | ((iz >= 2) ? 1 : 0);
         int bestIdx = c0;
         double bestDist = getFiddledDistance(

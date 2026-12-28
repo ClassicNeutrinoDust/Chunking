@@ -31,9 +31,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.List;
 import java.util.Optional;
 
-// Bypasses DFU Codec.encodeStart/Codec.parse inside SerializableChunkData for section
-// block_states/biomes containers, block_ticks/fluid_ticks SavedTick lists, and Status, while eliding
-// defensive LevelChunkSection.copy() during unloading chunk serialization.
+// skip DFU codecs and section copy during unload save
 @Mixin(SerializableChunkData.class)
 public abstract class SerializableChunkDataMixin {
     @Unique

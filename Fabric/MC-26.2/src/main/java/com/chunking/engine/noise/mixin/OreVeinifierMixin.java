@@ -13,8 +13,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Guards OreVeinifier.create with an immediate blockY range check ([-60, -8] or [0, 50]) before
-// evaluating veinToggle, skipping redundant ore noise evaluations on ~55% of non-air blocks.
+// bail outside vein Y bands
 @Mixin(OreVeinifier.class)
 public abstract class OreVeinifierMixin {
     @Inject(method = "create", at = @At("RETURN"), cancellable = true)

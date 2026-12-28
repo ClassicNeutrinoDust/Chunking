@@ -34,10 +34,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Direct zero-DFU-Codec NBT decoder for SerializableChunkData.parse() section "block_states" and
-// "biomes" PalettedContainers. Scales blockstate cache bounds dynamically from
-// Block.BLOCK_STATE_REGISTRY and handles repacked GlobalPalette sections without falling back to DFU
-// Codec.parse.
+// direct section NBT decoder, skips DFU Codec.parse
 public final class SectionReader {
     private static final int MIN_SIMPLE_CACHE = 16_384;
     private static final int MIN_PROPS_CACHE = 32_768;

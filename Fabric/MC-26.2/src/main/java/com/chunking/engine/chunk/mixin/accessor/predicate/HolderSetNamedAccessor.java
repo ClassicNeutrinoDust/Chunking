@@ -7,8 +7,6 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 
 import java.util.List;
 
-// Exposes internal bound contents reference of HolderSet.Named so cached tag bitsets invalidate
-// automatically if tags are reloaded/rebound.
 @Mixin(HolderSet.Named.class)
 public interface HolderSetNamedAccessor {
     @Accessor("contents")

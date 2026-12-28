@@ -14,14 +14,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 
-// Optimizes DataFixTypes.STRUCTURE upgrades on older modded structure templates by:
-// 1. Stripping plain "blocks" and "entities" entries that have no "nbt" compound.
-// 2. Deduplicating identical "blocks[*].nbt", "entities[*].nbt", "palette[*]", and "palettes[*][*]"
-//    entries both within a single template and across templates via bounded ConcurrentHashMaps.
-// 3. Normalizing minecraft:jigsaw freeform string fields (name/target, and pool when safe) with a
-//    self-verifying placeholder check after DFU runs.
-// 4. Bypassing DFU completely when every entry is already cached.
-// MC 26.2 References.STRUCTURE schema (V1460) only inspects blocks[*].nbt, entities[*].nbt, palette[*], and palettes[*][*].
+// fast DFU path: strips plain entries, dedups nbt
 public final class FastStructureDataFix {
     private static final int MAX_PALETTE_CACHE = 16384;
     private static final int MAX_BE_CACHE = 16384;
@@ -119,7 +112,6 @@ public final class FastStructureDataFix {
         return copy;
     }
 
-    // Clean self-contained plan type used for blocks, entities, and palette.
     private static final class EntryPlan {
         final String key;
         final ListTag original;
@@ -469,7 +461,7 @@ public final class FastStructureDataFix {
         }
     }
 
-    // Returns false if a normalized jigsaw placeholder was mutated by DFU (caller must fallback).
+    // false if DFU touched our jigsaw placeholder
     private static boolean verifyJigsawPlaceholders(EntryPlan plan, ListTag fixedList) {
         if (plan == null || plan.missJigsaw == null) {
             return true;
@@ -634,7 +626,7 @@ public final class FastStructureDataFix {
                 + (palette != null ? palette.missCount : 0)
                 + (multiPalettes != null ? multiPalettes.totalMisses : 0);
 
-        // Zero-DFU fast bypass when every entry is already cached.
+        // skip DFU entirely when everything hit the cache
         if (totalMisses == 0) {
             applySubNbtHits(blocks);
             applySubNbtHits(entities);

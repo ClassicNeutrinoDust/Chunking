@@ -12,8 +12,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Replaces vanilla's Vec3.atCenterOf(pos) allocation inside default BlockEntityRenderer.shouldRender
-// checks with primitive squared-distance math.
+// skip Vec3.atCenterOf alloc in shouldRender
 @Mixin(BlockEntityRenderDispatcher.class)
 public abstract class BlockEntityRenderDispatcherMixin {
     @Unique

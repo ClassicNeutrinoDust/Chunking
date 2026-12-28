@@ -16,8 +16,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Reuses a thread-local Quaternionf in SingleQuadParticle.extract to eliminate one heap allocation per
-// visible particle per frame.
+// reuse Quaternionf; cull far particles on iGPUs
 @Mixin(SingleQuadParticle.class)
 public abstract class SingleQuadParticleMixin {
     @Unique

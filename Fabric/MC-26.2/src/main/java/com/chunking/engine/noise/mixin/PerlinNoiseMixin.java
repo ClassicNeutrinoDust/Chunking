@@ -15,8 +15,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Compacts active non-null octaves with pre-multiplied amplitude*value scales on construction and uses
-// unboxed @Overwrite paths to avoid all Double boxing overhead.
+// compact octaves, premult amp * valueFactor
 @Mixin(PerlinNoise.class)
 public abstract class PerlinNoiseMixin implements PerlinNoiseAccess {
     @Shadow
@@ -92,7 +91,7 @@ public abstract class PerlinNoiseMixin implements PerlinNoiseAccess {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Double> heap boxing and octave null/scale overhead.
+     * @reason Avoid CIR boxing and null/scale checks.
      */
     @Overwrite
     public double getValue(double x, double y, double z) {
@@ -101,7 +100,7 @@ public abstract class PerlinNoiseMixin implements PerlinNoiseAccess {
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Double> heap boxing and octave null/scale overhead.
+     * @reason Avoid CIR boxing and null/scale checks.
      */
     @Overwrite
     public double getValue(double x, double y, double z, double yScale, double yMax) {

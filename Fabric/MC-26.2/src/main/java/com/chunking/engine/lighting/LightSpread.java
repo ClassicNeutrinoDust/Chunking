@@ -15,11 +15,7 @@ import net.minecraft.world.level.lighting.LightEngine;
 import com.chunking.engine.lighting.access.LightEngineAccess;
 import com.chunking.engine.lighting.access.LightUpdatingAccess;
 
-// Shared fast-path for SkyLightEngine.propagateIncrease and BlockLightEngine.propagateIncrease. When a
-// light propagation node lies strictly in a section interior (lx,ly,lz in 1..14), all 6 neighbors live
-// in the same section and chunk. A single updatingSectionData lookup, single LevelChunkSection lookup,
-// and direct DataLayer nibble checks eliminate 6x hash probes, 6x MutableBlockPos mutations, and
-// section.hasOnlyAir() state fetches.
+// interior (1..14) fast path - all 6 neighbors in one section
 public final class LightSpread {
     public interface EmptySectionsCallback {
         void propagate(long nPos, Direction dir, int nextLevel, int emptyBelow);
@@ -29,8 +25,7 @@ public final class LightSpread {
     public static final boolean ALL_AIR_IS_PLAIN = detectAllAirIsPlain();
     private LightSpread() {}
 
-    // Kept as no-op compatibility hooks; mid-BFS client light aborts are intentionally disabled so
-    // sections always commit atomically without triggering multi-frame Sodium mesh rebuild churn.
+    // no-op stubs - mid-BFS abort disabled for atomic commits
     public static void setClientLightDeadlineNs(long deadlineNs) {}
 
     public static long clientLightDeadlineNs() {

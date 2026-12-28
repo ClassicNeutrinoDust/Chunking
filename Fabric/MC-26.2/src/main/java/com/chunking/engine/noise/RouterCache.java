@@ -10,10 +10,7 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
 
-// Per-thread DAG memoization scope, static chunk-invariant sub-DAG cache, and Spline.Coordinate
-// interning for NoiseChunk.<init> mapAll passes. Vanilla DensityFunction$1RecursiveVisitor walks
-// every shared node repeatedly across router fields; short-circuiting chunk-invariant vanilla
-// sub-DAGs skips memo lookup, child recursion, and Lithostitched MapAllCache entirely.
+// per-thread mapAll memo for NoiseChunk.<init>
 public final class RouterCache {
     public static final class WrapState {
         public boolean active;
@@ -96,7 +93,7 @@ public final class RouterCache {
         if (prev != null) {
             return prev;
         }
-        // Cycle guard: mark false before recursing into children.
+        // cycle guard: clear before recursing
         visited.put(df, Boolean.FALSE);
         if (ModCompat.isNoiseChunkModified()) {
             return false;
@@ -144,8 +141,7 @@ public final class RouterCache {
     public static WrapState beginNewChunk(NoiseRouter router) {
         WrapState s = STATE_TL.get();
         if (s.depth == 0) {
-            // Compute invariant set while s.active is still false so recursive analysis never
-            // triggers BoundFlatSpline or recursive visitor memoization.
+            // keep active=false so hooks don't recurse
             s.active = false;
             s.invariantSet = (router != null) ? getOrComputeInvariantSet(router) : null;
             s.sawHolderHolder = false;

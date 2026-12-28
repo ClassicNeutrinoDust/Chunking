@@ -11,9 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Implements SliceProviderAccess on NoiseChunk$1 (sliceFillingContextProvider) so 2D vertical-slice
-// caches can read the invariant (blockX, blockZ) context without mutating interpolationCounter, and
-// delegates fillAllDirectly to the compiled JIT kernel.
+// owner lookup + slice fill hook
 @Mixin(targets = "net.minecraft.world.level.levelgen.NoiseChunk$1")
 public abstract class NoiseSliceProviderMixin implements SliceProviderAccess {
     @Shadow

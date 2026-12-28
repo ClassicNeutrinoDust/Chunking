@@ -27,8 +27,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.stream.Stream;
 
-// Replaces vanilla's O(N^2) VoxelShape BitSet merges in JigsawPlacement.Placer with BoxTree while
-// preserving exact RNG draw order and piece layout parity.
+// use BoxTree instead of VoxelShape BitSet merges
 @Mixin(targets = "net.minecraft.world.level.levelgen.structure.pools.JigsawPlacement$Placer")
 public abstract class JigsawPlacementMixin {
     // Initialized in <init> (mixin field)
@@ -84,7 +83,7 @@ public abstract class JigsawPlacementMixin {
             this.chunking$activeParentOctree = empty;
             return;
         }
-        // Verify rootShape == outer \ startBox once so custom modded VoxelShapes fall back cleanly.
+        // check rootShape so modded VoxelShapes fall back
         AABB outer = rootShape.bounds();
         AABB startAabb = AABB.of(piece.getBoundingBox());
         VoxelShape expected = Shapes.join(Shapes.create(outer), Shapes.create(startAabb), BooleanOp.ONLY_FIRST);
@@ -246,7 +245,7 @@ public abstract class JigsawPlacementMixin {
         BoxTree octree = this.chunking$octrees.get(freeShape);
         if (octree != null && added != null) {
             octree.add(added);
-            // Keep the same VoxelShape key in MutableObject so subsequent pieces resolve the same octree.
+            // keep same VoxelShape key for the octree lookup
             return freeShape;
         }
         VoxelShape actualSecond = (placedShape == Shapes.empty() && added != null)

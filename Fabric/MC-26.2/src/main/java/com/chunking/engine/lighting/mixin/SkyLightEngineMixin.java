@@ -25,7 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Objects;
 
-// Fast sky-light propagation, cached chunk lookups, and heightmap-guided source seeding.
+// fast sky light spread, caches, and source seeding
 @Mixin(SkyLightEngine.class)
 @SuppressWarnings({"rawtypes", "unchecked"})
 public abstract class SkyLightEngineMixin extends LightEngine {
@@ -57,7 +57,6 @@ public abstract class SkyLightEngineMixin extends LightEngine {
         throw new AssertionError();
     }
 
-    // Initialized in <init> (mixin field)
     @Unique
     private int[] chunking$centerSourcesY;
 
@@ -100,7 +99,7 @@ public abstract class SkyLightEngineMixin extends LightEngine {
 
     /**
      * @author Chunking
-     * @reason Route ChunkSkyLightSources lookup through LightEngine.getChunk's 64-slot cache instead of raw chunkSource.getChunkForLighting.
+     * @reason Use LightEngine's cached chunk lookup for sky light sources.
      */
     @Overwrite
     private ChunkSkyLightSources getChunkSources(int cx, int cz) {
@@ -112,7 +111,7 @@ public abstract class SkyLightEngineMixin extends LightEngine {
 
     /**
      * @author Chunking
-     * @reason Single-lookup interior light propagation avoiding 6x MutableBlockPos, hash table, and BlockState dispatches.
+     * @reason Single-lookup interior sky light increase spread.
      */
     @Overwrite
     protected void propagateIncrease(long blockPos, long queueEntry, int fromLevel) {
@@ -130,7 +129,7 @@ public abstract class SkyLightEngineMixin extends LightEngine {
 
     /**
      * @author Chunking
-     * @reason Single-lookup interior sky-light decrease propagation avoiding 6x hash probes per node.
+     * @reason Single-lookup interior sky light decrease spread.
      */
     @Overwrite
     protected void propagateDecrease(long blockPos, long queueEntry) {
@@ -148,7 +147,7 @@ public abstract class SkyLightEngineMixin extends LightEngine {
 
     /**
      * @author Chunking
-     * @reason Precompute 256 column source heights once per chunk, preserve homogenous DataLayer(15) above terrain surface, write paired direct-nibble bytes on non-uniform sections, and skip non-enqueuing air voxels.
+     * @reason Heightmap-guided source seeding with uniform top layers and paired nibble writes.
      */
     @Overwrite
     public void propagateLightSources(ChunkPos chunkPos) {
@@ -260,8 +259,7 @@ public abstract class SkyLightEngineMixin extends LightEngine {
                 continue;
             }
 
-            // Direct-nibble byte[] writes on non-uniform sections: DataLayer index = (ly << 8) | (lz << 4) | lx,
-            // byte index = ((ly << 7) | (lz << 3) | (lx >> 1)), even lx -> low nibble (0x0F), odd lx -> high nibble (0xF0).
+            // nibble: (ly<<7)|(lz<<3)|(lx>>1), even=low, odd=high
             byte[] data = null;
             boolean hasColumnsBelow = false;
             for (int lz = 0; lz < 16; lz++) {

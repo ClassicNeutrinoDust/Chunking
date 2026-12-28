@@ -11,10 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Eliminates millions of per-block Boolean.valueOf / Boolean.booleanValue boxing operations and
-// polymorphic getContextLastUpdate() virtual calls inside SurfaceRules$LazyCondition.test() using a
-// primitive boolean cache, direct context timestamp reads, and monomorphic FastSurface.LazyFastAccess
-// XZ/Y fast paths.
+// unboxed bool cache + direct XZ/Y timestamp reads
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$LazyCondition")
 public abstract class SurfaceLazyConditionMixin
         implements SurfaceConditionAccess, FastSurface.LazyFastAccess {
@@ -44,7 +41,7 @@ public abstract class SurfaceLazyConditionMixin
 
     /**
      * @author Chunking
-     * @reason Split XZ (high cache-hit) and Y (high cache-miss) branches with primitive boolean caching and direct timestamp reads.
+     * @reason Unboxed bool cache and direct XZ/Y timestamp reads.
      */
     @Overwrite
     public boolean test() {

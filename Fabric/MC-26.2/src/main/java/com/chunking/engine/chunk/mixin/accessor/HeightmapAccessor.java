@@ -8,8 +8,6 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 
 import java.util.function.Predicate;
 
-// Exposes Heightmap.isOpaque and int, int) for section-wise heightmap priming without reflection
-// overhead.
 @Mixin(Heightmap.class)
 public interface HeightmapAccessor {
     @Accessor("isOpaque")

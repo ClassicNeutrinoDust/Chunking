@@ -54,7 +54,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-// Dedicated IO worker and parallel zlib/NBT decode offload for IOWorker.
 @Mixin(IOWorker.class)
 public abstract class IOWorkerMixin implements RegionStorageAccess {
     @Unique
@@ -408,8 +407,7 @@ public abstract class IOWorkerMixin implements RegionStorageAccess {
             cir.setReturnValue(CHUNKING$EMPTY_LOAD_FUTURE);
             return;
         }
-        // Always route reads through the sharded engine when active, regardless of
-        // PARALLEL_STATUS_TASKS, so every .mca file remains exclusively owned by its shard.
+        // keep every .mca owned by one shard
         ShardedIo sharded = this.chunking$shardedEngine;
         if (sharded != null && pos != null) {
             cir.setReturnValue(sharded.loadRawAsync(pos, this.shutdownRequested).thenCompose(this::chunking$decodeRawResult));

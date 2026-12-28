@@ -2,7 +2,7 @@ package com.chunking.engine.noise.access;
 
 import net.minecraft.world.level.levelgen.synth.ImprovedNoise;
 
-// Exposes pre-compacted active octaves and pre-multiplied scales from PerlinNoise.
+// active octaves + premult scales
 public interface PerlinNoiseAccess {
     ImprovedNoise[] chunking$activeOctaves();
 

@@ -10,18 +10,14 @@ import net.minecraft.world.level.material.FluidState;
 
 import java.util.Arrays;
 
-// Allocation-free branchless block/fluid section counter matching vanilla
-// LevelChunkSection$1BlockCounter semantics while eliminating unpack(int[]) and Int2IntOpenHashMap
-// churn on reloads.
+// counts flags straight from packed storage
 public final class SectionCounts {
     private static final ThreadLocal<byte[]> FLAGS_TL = ThreadLocal.withInitial(() -> new byte[256]);
     private static final ThreadLocal<int[]> COUNTS_TL = ThreadLocal.withInitial(() -> new int[256]);
 
     private SectionCounts() {}
 
-    // Computes section counts directly into outCounts[0..3] = [nonEmptyBlockCount, tickingBlockCount,
-    // fluidCount, tickingFluidCount]. Returns true if handled, or false if caller should fall back to
-    // vanilla count().
+    // [block, tickBlock, fluid, tickFluid]; false = fallback
     public static boolean tryCountDirect(Palette<BlockState> pal, BitStorage storage, int[] outCounts) {
         if (pal == null || storage == null || outCounts == null || outCounts.length < 4) {
             return false;

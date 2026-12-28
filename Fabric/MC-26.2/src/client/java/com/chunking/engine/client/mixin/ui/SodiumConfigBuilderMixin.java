@@ -5,7 +5,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 
-// Unlocks Sodium's Video Settings Render Distance slider beyond 32 chunks when Sodium is installed.
+// widen Sodium's render distance slider past 32
 @Mixin(targets = "net.caffeinemc.mods.sodium.client.gui.SodiumConfigBuilder", remap = false)
 public abstract class SodiumConfigBuilderMixin {
     @ModifyArg(

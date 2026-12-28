@@ -1,7 +1,6 @@
 package com.chunking.engine.scheduler.access;
 
-// Allows ChunkMap.move to wake background distance-manager coalescing immediately when a player
-// crosses a chunk boundary.
+// wake batched distance updates on border crossing
 public interface DistanceCoalesceAccess {
     void chunking$resetDistanceCoalesce();
 }

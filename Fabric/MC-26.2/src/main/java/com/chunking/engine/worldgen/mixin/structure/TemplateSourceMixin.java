@@ -10,7 +10,7 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.loader.Templa
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Avoids running DFU over thousands of plain structure block entries that have no block entity NBT.
+// skip DFU on plain blocks with no NBT
 @Mixin(TemplateSource.class)
 public abstract class TemplateSourceMixin {
     @WrapOperation(

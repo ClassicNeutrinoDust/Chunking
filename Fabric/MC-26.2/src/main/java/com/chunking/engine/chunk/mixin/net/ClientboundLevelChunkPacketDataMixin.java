@@ -35,15 +35,14 @@ import java.util.Map;
 import java.util.stream.Collector;
 import java.util.stream.Stream;
 
-// Single-pass chunk packet serialization using a ThreadLocal scratch buffer, direct EnumMap heightmap
-// extraction, and shared empty block-entity lists.
+// single-pass write with ThreadLocal buffer
 @Mixin(ClientboundLevelChunkPacketData.class)
 public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunkPacketAccess {
     @Unique
     private static final Strategy<BlockState> CHUNKING$BLOCK_STATE_STRATEGY =
             Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on @Unique (Mixin/JEP 513 quirk)
     @Unique
     private volatile LevelChunkSection[] chunking$localSections;
 

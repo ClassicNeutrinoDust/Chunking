@@ -8,8 +8,6 @@ import org.spongepowered.asm.mixin.Overwrite;
 
 import java.util.Set;
 
-// Replaces vanilla per-block Set) scans with Set) to skip empty sections and direct-read non-empty
-// sections without MutableBlockPos or ObjectListIterator churn.
 @Mixin(Heightmap.class)
 public abstract class HeightmapMixin {
     /**

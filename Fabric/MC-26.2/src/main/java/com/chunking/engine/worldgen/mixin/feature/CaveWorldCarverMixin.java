@@ -20,8 +20,6 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.function.Function;
 
-// Reuses a thread-local CarveSkipChecker across caves in CaveWorldCarver.carve to eliminate
-// per-cave capturing lambda allocations while keeping RNG calls and geometry bit-exact.
 @Mixin(CaveWorldCarver.class)
 public abstract class CaveWorldCarverMixin {
     @Unique

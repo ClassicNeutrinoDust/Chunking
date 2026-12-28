@@ -20,8 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Fuses first and second Perlin octave sets into one flat loop with pre-multiplied amp * valFactor *
-// valueFactor scales and optional AVX2 batching.
+// fuse dual Perlin octaves into one loop
 @Mixin(NormalNoise.class)
 public abstract class NormalNoiseMixin implements NormalNoiseAccess {
     @Unique
@@ -106,7 +105,7 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
 
     /**
      * @author Chunking
-     * @reason Single-loop fused dual-Perlin octave sampling with pre-scaled weights.
+     * @reason Fused dual-Perlin octave loop.
      */
     @Overwrite
     public double getValue(double x, double y, double z) {
@@ -157,7 +156,7 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
             octs = this.chunking$fusedOctaves;
         }
         java.lang.foreign.MemorySegment nativeOcts = this.chunking$nativeOcts;
-        if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && count >= 4 && NativeAvx2.isAvailable()) {
+        if (ModConfig.NATIVE_ACCELERATION && CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && count >= 4 && NativeAvx2.isAvailable()) {
             NativeAvx2.evalNormalColumn(nativeOcts, octs.length, xFixed, by, yScale, zFixed, out, count);
             return;
         }
@@ -207,7 +206,7 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
             octs = this.chunking$fusedOctaves;
         }
         java.lang.foreign.MemorySegment nativeOcts = this.chunking$nativeOcts;
-        if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && len >= 4 && NativeAvx2.isAvailable()) {
+        if (ModConfig.NATIVE_ACCELERATION && CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && len >= 4 && NativeAvx2.isAvailable()) {
             NativeAvx2.evalNormalColumnRange(nativeOcts, octs.length, xFixed, by, startIdx, yScale, zFixed, out, totalCount);
             return;
         }
@@ -269,7 +268,7 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
         }
         if (yScale == 0.0D && isCell128) {
             java.lang.foreign.MemorySegment nativeOcts = this.chunking$nativeOcts;
-            if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && NativeAvx2.isAvailable()) {
+            if (ModConfig.NATIVE_ACCELERATION && CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && NativeAvx2.isAvailable()) {
                 NativeAvx2.evalNormalBatch3DInt(nativeOcts, octs.length, bx, by, bz, xzScale, 0.0D, out, 16);
             } else {
                 for (int i = 0; i < 16; i++) {
@@ -282,7 +281,7 @@ public abstract class NormalNoiseMixin implements NormalNoiseAccess {
             return;
         }
         java.lang.foreign.MemorySegment nativeOcts = this.chunking$nativeOcts;
-        if (CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && count >= 4 && NativeAvx2.isAvailable()) {
+        if (ModConfig.NATIVE_ACCELERATION && CHUNKING$NATIVE_AVX2_ENABLED && nativeOcts != null && count >= 4 && NativeAvx2.isAvailable()) {
             if (isCell128 && bx[0] == bx[3] && bz[0] == bz[4] && NativeAvx2.hasNormalCell4x8x4Kernel()) {
                 NativeAvx2.evalNormalCell4x8x4(nativeOcts, octs.length, bx, by, bz, xzScale, yScale, out);
             } else {

@@ -28,16 +28,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Map;
 import java.util.function.Consumer;
 
-// Feeds zero-copy singleplayer LevelChunkSection arrays into ClientChunkCache.replaceWithPacketData
-// and skips vanilla's redundant 216-section setSectionRangeDirty sweep on brand-new chunks when
-// Sodium's ChunkTracker already handles initial block+light readiness.
+// pass SP chunks without copy; skip sweep with Sodium
 @Mixin(ClientPacketListener.class)
 public abstract class ClientPacketListenerMixin {
     @Unique
     private static final FriendlyByteBuf CHUNKING$EMPTY_READ_BUF =
             new FriendlyByteBuf(io.netty.buffer.Unpooled.EMPTY_BUFFER);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin 0.8.7)
     @Unique
     private LongOpenHashSet chunking$newlyLoadedChunks;
 

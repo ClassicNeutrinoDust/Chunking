@@ -94,34 +94,3 @@ java {
     sourceCompatibility = JavaVersion.VERSION_25
     targetCompatibility = JavaVersion.VERSION_25
 }
-
-tasks.register('chunkingRegressionTest', JavaExec) {
-    dependsOn tasks.testClasses
-    classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'com.chunking.engine.EngineTests'
-    jvmArgs '-ea', '--enable-native-access=ALL-UNNAMED', '-Xms4G', '-Xmx4G'
-    if (System.getProperty('chunking.threading_detector') != null) {
-        systemProperty 'chunking.threading_detector', System.getProperty('chunking.threading_detector')
-    }
-}
-
-tasks.register('chunkyBenchmark', JavaExec) {
-    dependsOn tasks.testClasses
-    classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'com.chunking.engine.benchmark.ChunkyBench'
-    jvmArgs '-ea', '--enable-native-access=ALL-UNNAMED', '-Xms4G', '-Xmx4G'
-    for (String prop : ['chunking.bench_workers', 'chunking.bench_radius', 'chunking.bench_warmup_radius', 'chunking.bench_seed']) {
-        String val = System.getProperty(prop)
-        if (val != null) {
-            systemProperty prop, val
-        }
-    }
-}
-
-tasks.named('test') {
-    enabled = false
-}
-
-tasks.named('check') {
-    dependsOn tasks.named('chunkingRegressionTest')
-}

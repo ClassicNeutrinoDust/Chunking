@@ -20,8 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Caches heightmap and precipitation columns in a 32x32 toroidal ring buffer keyed by packed (x, z)
-// and 4-tick game-time bucket (decoupled from camY), and reuses a BlockPos.MutableBlockPos.
+// 32x32 ring cache for rain columns (4-tick bucket)
 @Mixin(WeatherEffectRenderer.class)
 public abstract class WeatherEffectRendererMixin {
     @Unique
@@ -31,7 +30,7 @@ public abstract class WeatherEffectRendererMixin {
     @Unique
     private static final int CHUNKING$RING_SIZE = CHUNKING$RING_SIDE * CHUNKING$RING_SIDE;
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin 0.8.7)
     @Unique
     private BlockPos.MutableBlockPos chunking$weatherPos;
     @Unique

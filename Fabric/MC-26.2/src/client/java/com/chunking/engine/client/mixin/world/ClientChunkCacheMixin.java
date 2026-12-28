@@ -13,7 +13,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Map;
 import java.util.function.Consumer;
 
-// Records client chunk arrival telemetry for the live benchmark HUD.
 @Mixin(ClientChunkCache.class)
 public abstract class ClientChunkCacheMixin {
     @Inject(method = "replaceWithPacketData", at = @At("RETURN"))

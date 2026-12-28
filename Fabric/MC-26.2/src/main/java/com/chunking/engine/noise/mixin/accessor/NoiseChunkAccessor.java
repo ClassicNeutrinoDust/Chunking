@@ -10,8 +10,6 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 
 import java.util.List;
 
-// Exposes cell dimensions and interpolation state on NoiseChunk for fast separable and lazy trilinear
-// interpolation.
 @Mixin(NoiseChunk.class)
 public interface NoiseChunkAccessor {
     @Accessor("cellWidth")

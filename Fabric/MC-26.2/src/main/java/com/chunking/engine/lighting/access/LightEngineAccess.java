@@ -5,7 +5,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LightChunk;
 
-// Exposes cached lookup and queue helpers on LightEngine subclasses.
+// cached lookup and queue helpers for LightEngine
 public interface LightEngineAccess {
     LightUpdatingAccess chunking$getStorage();
 

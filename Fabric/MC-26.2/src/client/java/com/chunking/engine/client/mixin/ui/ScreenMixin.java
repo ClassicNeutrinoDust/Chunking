@@ -12,8 +12,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Eliminates first-open FBO/post-chain GPU blur hitches and triggers a brief GUI-transition grace
-// window when opening inventory, container, and pause screens while in-game.
+// skip screen blur and trigger GUI grace window
 @Mixin(Screen.class)
 public abstract class ScreenMixin {
     @Shadow

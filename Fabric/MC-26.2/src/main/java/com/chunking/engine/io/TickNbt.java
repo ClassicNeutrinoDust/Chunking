@@ -21,10 +21,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Direct zero-DFU-Codec serializer/deserializer for SavedTick (block_ticks / fluid_ticks) and
-// ChunkStatus inside SerializableChunkData. Eliminates ~28 GB of DataResult, RecordBuilder, NbtOps,
-// and Enum.values().clone() garbage per sustained worldgen run while falling back cleanly (null) on
-// any non-standard or unknown registry entry.
+// direct tick/status NBT; null falls back to DFU
 public final class TickNbt {
     private static final int MAX_ID_CACHE = 4096;
 
@@ -95,7 +92,7 @@ public final class TickNbt {
         if (id == null) {
             return null;
         }
-        // Use getOptional (never getValue on DefaultedRegistry) so unknown IDs fall back to DFU.
+        // use getOptional so unknown IDs fall back to DFU
         T value = registry.getOptional(id).orElse(null);
         if (value != null && sizeCounter.get() < MAX_ID_CACHE && cache.putIfAbsent(name, value) == null) {
             sizeCounter.incrementAndGet();

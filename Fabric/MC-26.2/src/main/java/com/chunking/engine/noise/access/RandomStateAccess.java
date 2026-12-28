@@ -3,7 +3,7 @@ package com.chunking.engine.noise.access;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
-// Shared RandomState caches for preliminary surface levels, border noise slices, and base heights.
+// shared caches on RandomState
 public interface RandomStateAccess {
     int BORDER_SLICE_CACHE_SIZE =
             Runtime.getRuntime().availableProcessors() >= 8 ? 16384 : 8192;

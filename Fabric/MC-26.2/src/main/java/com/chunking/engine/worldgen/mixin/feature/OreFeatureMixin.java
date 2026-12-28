@@ -2,19 +2,26 @@ package com.chunking.engine.worldgen.mixin.feature;
 
 import com.chunking.engine.chunk.access.LevelChunkSectionAccess;
 import com.chunking.engine.chunk.access.PalettedContainerAccess;
+import com.chunking.engine.chunk.access.PalettedDataAccess;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.util.BitStorage;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.HashMapPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.LinearPalette;
+import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.feature.FeaturePlaceContext;
 import net.minecraft.world.level.levelgen.feature.OreFeature;
@@ -33,8 +40,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.Predicate;
 
-// Optimizes OreFeature placement with per-chunk heightmap fast paths, reusable ThreadLocal scratch
-// buffers, local section caching, and deterministic RuleTest identity caching.
 @Mixin(OreFeature.class)
 public abstract class OreFeatureMixin {
     @Unique
@@ -43,6 +48,37 @@ public abstract class OreFeatureMixin {
     @Unique
     private static final ThreadLocal<OreScratch> CHUNKING$SCRATCH_TL =
             ThreadLocal.withInitial(OreScratch::new);
+
+    @Unique
+    private static final int CHUNKING$LUT_STRIDE = 64;
+
+    @Unique
+    private static final int CHUNKING$TID_STRIDE = 4;
+
+    @Unique
+    private static boolean chunking$isPlainSolid(BlockState state) {
+        return state != null && !state.isAir() && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
+    }
+
+    @Unique
+    private static int chunking$expectedRawLen(int bits) {
+        return switch (bits) {
+            case 4 -> 256;
+            case 5 -> 342;
+            case 6 -> 410;
+            case 7 -> 456;
+            case 8 -> 512;
+            default -> -1;
+        };
+    }
+
+    @Unique
+    private static boolean chunking$isStandardBlockLayout(Strategy<BlockState> strategy) {
+        return strategy != null
+                && strategy.getIndex(1, 0, 0) == 1
+                && strategy.getIndex(0, 0, 1) == 16
+                && strategy.getIndex(0, 1, 0) == 256;
+    }
 
     @Unique
     private static boolean chunking$isDeterministicRuleTest(RuleTest test) {
@@ -148,6 +184,14 @@ public abstract class OreFeatureMixin {
         private boolean[] uniformNonAirArr = new boolean[16];
         private boolean[] noAirArr = new boolean[16];
         private byte[] matchFlags = new byte[16]; // 0 = untested, 1 = may match / mixed, 2 = non-matching
+        private boolean[] fastLutValid = new boolean[16];
+        private long[][] fastRawArr = new long[16][];
+        private int[] fastBitsArr = new int[16];
+        private int[] fastPalSizeArr = new int[16];
+        @SuppressWarnings("unchecked")
+        private Palette<BlockState>[] fastPaletteArr = new Palette[16];
+        byte[] matchLut = new byte[16 * CHUNKING$LUT_STRIDE];
+        int[] targetPalIds = new int[16 * CHUNKING$TID_STRIDE];
         private int[] slotTable = new int[64]; // direct-mapped cache: idx + 1, 0 = empty
         private int[] usedSlots = new int[64];
         private int usedSlotCount;
@@ -163,8 +207,14 @@ public abstract class OreFeatureMixin {
         BlockState lastUniform;
         boolean lastUniformNonAir;
         boolean lastNoAir;
+        boolean lastFastValid;
+        long[] lastFastRaw;
+        int lastFastBits;
+        int lastFastPalSize;
+        int lastLutBase;
+        int lastTidBase;
         private byte lastMatchFlag;
-        private int lastIdx = -1;
+        int lastIdx = -1;
         private long lastSectionKey = Long.MIN_VALUE;
 
         void initChunkGrid(boolean isRegion, int centerX, int centerZ) {
@@ -195,6 +245,12 @@ public abstract class OreFeatureMixin {
             this.lastUniformNonAir = this.uniformNonAirArr[i];
             this.lastNoAir = this.noAirArr[i];
             this.lastMatchFlag = this.matchFlags[i];
+            this.lastFastValid = this.fastLutValid[i];
+            this.lastFastRaw = this.fastRawArr[i];
+            this.lastFastBits = this.fastBitsArr[i];
+            this.lastFastPalSize = this.fastPalSizeArr[i];
+            this.lastLutBase = i * CHUNKING$LUT_STRIDE;
+            this.lastTidBase = i * CHUNKING$TID_STRIDE;
             this.lastIdx = i;
             this.lastSectionKey = key;
             this.lastSecX = sx;
@@ -256,6 +312,11 @@ public abstract class OreFeatureMixin {
             boolean[] uniNonAir = this.uniformNonAirArr;
             boolean[] noAir = this.noAirArr;
             byte[] flags = this.matchFlags;
+            boolean[] fValid = this.fastLutValid;
+            long[][] fRaw = this.fastRawArr;
+            int[] fBits = this.fastBitsArr;
+            int[] fPalSz = this.fastPalSizeArr;
+            Palette<BlockState>[] fPal = this.fastPaletteArr;
             if (this.count == ks.length) {
                 int newCap = ks.length << 1;
                 ks = Arrays.copyOf(ks, newCap);
@@ -265,6 +326,13 @@ public abstract class OreFeatureMixin {
                 uniNonAir = Arrays.copyOf(uniNonAir, newCap);
                 noAir = Arrays.copyOf(noAir, newCap);
                 flags = Arrays.copyOf(flags, newCap);
+                fValid = Arrays.copyOf(fValid, newCap);
+                fRaw = Arrays.copyOf(fRaw, newCap);
+                fBits = Arrays.copyOf(fBits, newCap);
+                fPalSz = Arrays.copyOf(fPalSz, newCap);
+                fPal = Arrays.copyOf(fPal, newCap);
+                this.matchLut = Arrays.copyOf(this.matchLut, newCap * CHUNKING$LUT_STRIDE);
+                this.targetPalIds = Arrays.copyOf(this.targetPalIds, newCap * CHUNKING$TID_STRIDE);
                 this.keys = ks;
                 this.sections = secs;
                 this.statesArr = stArr;
@@ -272,6 +340,11 @@ public abstract class OreFeatureMixin {
                 this.uniformNonAirArr = uniNonAir;
                 this.noAirArr = noAir;
                 this.matchFlags = flags;
+                this.fastLutValid = fValid;
+                this.fastRawArr = fRaw;
+                this.fastBitsArr = fBits;
+                this.fastPalSizeArr = fPalSz;
+                this.fastPaletteArr = fPal;
             }
             int idx = this.count++;
             ks[idx] = key;
@@ -281,9 +354,261 @@ public abstract class OreFeatureMixin {
             uniNonAir[idx] = uniformNonAir;
             noAir[idx] = uniformNonAir;
             flags[idx] = 0;
+            fValid[idx] = false;
+            fRaw[idx] = null;
+            fBits[idx] = 0;
+            fPalSz[idx] = 0;
+            fPal[idx] = null;
             this.putSlot(h, idx + 1);
             selectCached(idx, key, sx, sy, sz);
             return idx;
+        }
+
+        @SuppressWarnings("unchecked")
+        private boolean scanPaletteSinglePass(
+                int idx,
+                PalettedContainer<BlockState> states,
+                RandomSource random,
+                int targetCount,
+                RuleTest rt0,
+                RuleTest rt1,
+                OreConfiguration.TargetBlockState[] targetsArr,
+                boolean allTargetsPlainSolid,
+                boolean alwaysPlace,
+                boolean checkAir
+        ) {
+            if (!((Object) states instanceof PalettedContainerAccess<?> rawAcc)) {
+                return false;
+            }
+            PalettedContainerAccess<BlockState> acc = (PalettedContainerAccess<BlockState>) rawAcc;
+            PalettedDataAccess<BlockState> d = acc.chunking$dataAccess();
+            if (d == null) {
+                return false;
+            }
+            BitStorage storage = d.chunking$storage();
+            Palette<BlockState> palette = d.chunking$palette();
+            if (!(storage instanceof SimpleBitStorage simple)
+                    || (!(palette instanceof LinearPalette<?>) && !(palette instanceof HashMapPalette<?>))) {
+                return false;
+            }
+            int palSize = palette.getSize();
+            if (palSize <= 0 || palSize > CHUNKING$LUT_STRIDE) {
+                return false;
+            }
+            int bits = simple.getBits();
+            int expectedLen = chunking$expectedRawLen(bits);
+            long[] raw = simple.getRaw();
+            boolean layoutOk = expectedLen > 0
+                    && raw != null
+                    && raw.length == expectedLen
+                    && chunking$isStandardBlockLayout(acc.chunking$strategy());
+
+            int lutBase = idx * CHUNKING$LUT_STRIDE;
+            byte[] lut = this.matchLut;
+            boolean anyMatch = false;
+            boolean anyAir = false;
+            boolean allMatchedPlain = true;
+            boolean ambiguous = false;
+
+            for (int id = 0; id < palSize; id++) {
+                BlockState st = palette.valueFor(id);
+                if (st.isAir()) {
+                    anyAir = true;
+                }
+                int matched = -1;
+                if (targetCount == 1) {
+                    if (rt0.test(st, random)) {
+                        matched = 0;
+                    }
+                } else if (targetCount == 2) {
+                    if (rt0.test(st, random)) {
+                        matched = 0;
+                        if (!alwaysPlace && rt1.test(st, random)) {
+                            ambiguous = true;
+                        }
+                    } else if (rt1.test(st, random)) {
+                        matched = 1;
+                    }
+                } else {
+                    for (int t = 0; t < targetCount; t++) {
+                        if (targetsArr[t].target.test(st, random)) {
+                            matched = t;
+                            if (!alwaysPlace) {
+                                for (int t2 = t + 1; t2 < targetCount; t2++) {
+                                    if (targetsArr[t2].target.test(st, random)) {
+                                        ambiguous = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                lut[lutBase + id] = (byte) matched;
+                if (matched >= 0) {
+                    anyMatch = true;
+                    if (!chunking$isPlainSolid(st)) {
+                        allMatchedPlain = false;
+                    }
+                }
+            }
+
+            if (!anyMatch) {
+                this.matchFlags[idx] = 2;
+                this.lastMatchFlag = 2;
+                this.fastLutValid[idx] = false;
+                this.lastFastValid = false;
+                return true;
+            }
+            boolean noAir = !anyAir;
+            this.noAirArr[idx] = noAir;
+            this.lastNoAir = noAir;
+            this.matchFlags[idx] = 1;
+            this.lastMatchFlag = 1;
+
+            boolean fastOk = allTargetsPlainSolid
+                    && targetCount <= CHUNKING$TID_STRIDE
+                    && !ambiguous
+                    && allMatchedPlain
+                    && layoutOk;
+            this.fastLutValid[idx] = fastOk;
+            this.lastFastValid = fastOk;
+            if (fastOk) {
+                this.fastRawArr[idx] = raw;
+                this.fastBitsArr[idx] = bits;
+                this.fastPalSizeArr[idx] = palSize;
+                this.fastPaletteArr[idx] = palette;
+                this.lastFastRaw = raw;
+                this.lastFastBits = bits;
+                this.lastFastPalSize = palSize;
+                this.lastLutBase = lutBase;
+                int tidBase = idx * CHUNKING$TID_STRIDE;
+                this.lastTidBase = tidBase;
+                this.targetPalIds[tidBase] = -1;
+                this.targetPalIds[tidBase + 1] = -1;
+                this.targetPalIds[tidBase + 2] = -1;
+                this.targetPalIds[tidBase + 3] = -1;
+            } else {
+                this.fastRawArr[idx] = null;
+                this.fastPaletteArr[idx] = null;
+                this.lastFastRaw = null;
+            }
+            return true;
+        }
+
+        @SuppressWarnings("unchecked")
+        void refreshAfterFirstWrite(
+                int idx,
+                int tIdx,
+                BlockState placedState,
+                RandomSource random,
+                int targetCount,
+                RuleTest rt0,
+                RuleTest rt1,
+                OreConfiguration.TargetBlockState[] targetsArr,
+                boolean allTargetsPlainSolid,
+                boolean alwaysPlace
+        ) {
+            PalettedContainer<BlockState> states = this.statesArr[idx];
+            if (states == null || !((Object) states instanceof PalettedContainerAccess<?> rawAcc)) {
+                this.fastLutValid[idx] = false;
+                this.lastFastValid = false;
+                return;
+            }
+            PalettedContainerAccess<BlockState> acc = (PalettedContainerAccess<BlockState>) rawAcc;
+            PalettedDataAccess<BlockState> d = acc.chunking$dataAccess();
+            if (d == null) {
+                this.fastLutValid[idx] = false;
+                this.lastFastValid = false;
+                return;
+            }
+            BitStorage storage = d.chunking$storage();
+            Palette<BlockState> palette = d.chunking$palette();
+            if (!(storage instanceof SimpleBitStorage simple)
+                    || (!(palette instanceof LinearPalette<?>) && !(palette instanceof HashMapPalette<?>))) {
+                this.fastLutValid[idx] = false;
+                this.lastFastValid = false;
+                return;
+            }
+            int palSize = palette.getSize();
+            int bits = simple.getBits();
+            int expectedLen = chunking$expectedRawLen(bits);
+            long[] raw = simple.getRaw();
+            if (palSize <= 0 || palSize > CHUNKING$LUT_STRIDE || expectedLen <= 0 || raw == null || raw.length != expectedLen) {
+                this.fastLutValid[idx] = false;
+                this.lastFastValid = false;
+                return;
+            }
+            Palette<BlockState> prevPal = this.fastPaletteArr[idx];
+            int lutBase = idx * CHUNKING$LUT_STRIDE;
+            int tidBase = idx * CHUNKING$TID_STRIDE;
+            if (palette != prevPal) {
+                // palette resized: rebuild LUT, drop cached IDs
+                if (!scanPaletteSinglePass(idx, states, random, targetCount, rt0, rt1, targetsArr,
+                        allTargetsPlainSolid, alwaysPlace, !alwaysPlace)) {
+                    this.fastLutValid[idx] = false;
+                    this.lastFastValid = false;
+                    return;
+                }
+                if (!this.fastLutValid[idx]) {
+                    return;
+                }
+            } else {
+                // same palette: only fill matchLut for newly added IDs
+                int prevSize = this.fastPalSizeArr[idx];
+                byte[] lut = this.matchLut;
+                for (int id = prevSize; id < palSize; id++) {
+                    BlockState st = palette.valueFor(id);
+                    int matched = -1;
+                    if (targetCount == 1) {
+                        if (rt0.test(st, random)) {
+                            matched = 0;
+                        }
+                    } else if (targetCount == 2) {
+                        if (rt0.test(st, random)) {
+                            matched = 0;
+                        } else if (rt1.test(st, random)) {
+                            matched = 1;
+                        }
+                    } else {
+                        for (int t = 0; t < targetCount; t++) {
+                            if (targetsArr[t].target.test(st, random)) {
+                                matched = t;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched >= 0 && !chunking$isPlainSolid(st)) {
+                        this.fastLutValid[idx] = false;
+                        this.lastFastValid = false;
+                        return;
+                    }
+                    lut[lutBase + id] = (byte) matched;
+                }
+                this.fastRawArr[idx] = raw;
+                this.fastBitsArr[idx] = bits;
+                this.fastPalSizeArr[idx] = palSize;
+                this.fastLutValid[idx] = true;
+                this.lastFastValid = true;
+                this.lastFastRaw = raw;
+                this.lastFastBits = bits;
+                this.lastFastPalSize = palSize;
+                this.lastLutBase = lutBase;
+                this.lastTidBase = tidBase;
+            }
+            // find palette ID of the state we just wrote
+            int foundId = -1;
+            for (int id = 0; id < palSize; id++) {
+                if (palette.valueFor(id) == placedState) {
+                    foundId = id;
+                    break;
+                }
+            }
+            if (foundId >= 0) {
+                this.targetPalIds[tidBase + tIdx] = foundId;
+            }
+            this.lastFastValid = this.fastLutValid[idx];
         }
 
         boolean loadMatchingSection(
@@ -295,7 +620,14 @@ public abstract class OreFeatureMixin {
                 int sectionsCount,
                 OreMatchPredicate matchPred,
                 boolean deterministicRules,
-                boolean checkAir
+                boolean checkAir,
+                RandomSource random,
+                int targetCount,
+                RuleTest rt0,
+                RuleTest rt1,
+                OreConfiguration.TargetBlockState[] targetsArr,
+                boolean allTargetsPlainSolid,
+                boolean alwaysPlace
         ) {
             int secIdx = sy - minSecY;
             if (secIdx < 0 || secIdx >= sectionsCount) {
@@ -304,10 +636,12 @@ public abstract class OreFeatureMixin {
                 this.lastUniform = null;
                 this.lastUniformNonAir = false;
                 this.lastNoAir = false;
+                this.lastFastValid = false;
                 return false;
             }
             int idx = ensureSectionIndex(level, sx, sy, sz, secIdx);
             if (idx < 0 || this.lastSection == null) {
+                this.lastFastValid = false;
                 return false;
             }
             byte flag = this.lastMatchFlag;
@@ -319,16 +653,26 @@ public abstract class OreFeatureMixin {
             }
             BlockState uniform = this.lastUniform;
             PalettedContainer<BlockState> states = this.lastStates;
+            if (deterministicRules && uniform == null && states != null) {
+                if (scanPaletteSinglePass(idx, states, random, targetCount, rt0, rt1, targetsArr,
+                        allTargetsPlainSolid, alwaysPlace, checkAir)) {
+                    return this.lastMatchFlag == 1;
+                }
+            }
             if (deterministicRules) {
                 if (uniform != null) {
                     if (!matchPred.test(uniform)) {
                         this.matchFlags[idx] = 2;
                         this.lastMatchFlag = 2;
+                        this.fastLutValid[idx] = false;
+                        this.lastFastValid = false;
                         return false;
                     }
                 } else if (states != null && !states.maybeHas(matchPred)) {
                     this.matchFlags[idx] = 2;
                     this.lastMatchFlag = 2;
+                    this.fastLutValid[idx] = false;
+                    this.lastFastValid = false;
                     return false;
                 }
             }
@@ -337,6 +681,8 @@ public abstract class OreFeatureMixin {
             this.lastNoAir = noAir;
             this.matchFlags[idx] = 1;
             this.lastMatchFlag = 1;
+            this.fastLutValid[idx] = false;
+            this.lastFastValid = false;
             return true;
         }
 
@@ -400,6 +746,9 @@ public abstract class OreFeatureMixin {
             LevelChunkSection[] secs = this.sections;
             PalettedContainer<BlockState>[] stArr = this.statesArr;
             BlockState[] uniArr = this.uniformStates;
+            boolean[] fValid = this.fastLutValid;
+            long[][] fRaw = this.fastRawArr;
+            Palette<BlockState>[] fPal = this.fastPaletteArr;
             for (int i = 0, n = this.count; i < n; i++) {
                 LevelChunkSection sec = secs[i];
                 if (sec != null) {
@@ -408,8 +757,13 @@ public abstract class OreFeatureMixin {
                 }
                 stArr[i] = null;
                 uniArr[i] = null;
+                fValid[i] = false;
+                fRaw[i] = null;
+                fPal[i] = null;
             }
             this.count = 0;
+            this.lastFastValid = false;
+            this.lastFastRaw = null;
             int used = this.usedSlotCount;
             if (used > 0) {
                 int[] st = this.slotTable;
@@ -443,7 +797,7 @@ public abstract class OreFeatureMixin {
 
     /**
      * @author Chunking
-     * @reason Eliminate per-block level.getHeight/getChunk lookups in OreFeature.place by checking OCEAN_FLOOR_WG per chunk with build-height fast paths.
+     * @reason Check OCEAN_FLOOR_WG per chunk with build-height fast paths.
      */
     @Overwrite
     public boolean place(FeaturePlaceContext<OreConfiguration> context) {
@@ -506,7 +860,7 @@ public abstract class OreFeatureMixin {
 
     /**
      * @author Chunking
-     * @reason Single ThreadLocal scratch, raw long[] visited bitset, local section caching, uniform-section PalettedContainer.get bypass, and 2-entry deterministic RuleTest identity cache.
+     * @reason TL scratch, long[] bitset, uniform-section skip, RuleTest cache.
      */
     @Overwrite
     protected boolean doPlace(
@@ -629,7 +983,20 @@ public abstract class OreFeatureMixin {
                 matchPred.configure(targetCount, rt0, rt1, targetsArr, random);
             }
 
-            // 2-entry BlockState identity cache for deterministic RuleTests (null value = NO_MATCH)
+            boolean allTargetsPlainSolid = false;
+            if (deterministicRules && targetCount <= CHUNKING$TID_STRIDE) {
+                allTargetsPlainSolid = true;
+                for (int t = 0; t < targetCount; t++) {
+                    if (!chunking$isPlainSolid(targetStates.get(t).state)) {
+                        allTargetsPlainSolid = false;
+                        break;
+                    }
+                }
+            }
+            byte[] matchLut = sectionCache.matchLut;
+            int[] targetPalIds = sectionCache.targetPalIds;
+
+            // 2-slot cache for deterministic RuleTests
             BlockState cacheKey0 = null;
             BlockState cacheVal0 = null;
             BlockState cacheKey1 = null;
@@ -656,7 +1023,6 @@ public abstract class OreFeatureMixin {
             }
             sectionCache.initChunkGrid(isWorldGenRegion, centerChunkX, centerChunkZ);
 
-            // Local section cache carried across (x, y, z) and across spheres
             int cachedSecX = Integer.MIN_VALUE;
             int cachedSecY = Integer.MIN_VALUE;
             int cachedSecZ = Integer.MIN_VALUE;
@@ -666,6 +1032,13 @@ public abstract class OreFeatureMixin {
             boolean cachedUniformNonAir = false;
             boolean cachedNoAir = false;
             boolean cachedSectionMatches = false;
+            boolean cachedFastValid = false;
+            long[] cachedFastRaw = null;
+            int cachedFastBits = 0;
+            int cachedFastPalSize = 0;
+            int cachedLutBase = 0;
+            int cachedTidBase = 0;
+            int cachedSecIdx = -1;
 
             for (int i = 0; i < sizeCount; i++) {
                 int base = i * 4;
@@ -707,6 +1080,13 @@ public abstract class OreFeatureMixin {
                 BlockState singleUniform = null;
                 boolean singleUniformNonAir = false;
                 boolean singleNoAir = false;
+                boolean singleFastValid = false;
+                long[] singleFastRaw = null;
+                int singleFastBits = 0;
+                int singleFastPalSize = 0;
+                int singleLutBase = 0;
+                int singleTidBase = 0;
+                int singleSecIdx = -1;
                 if (isWorldGenRegion && startSecX == endSecX && startSecY == endSecY && startSecZ == endSecZ) {
                     if (!sphereWritable) {
                         if (startSecX != lastOkChunkX || startSecZ != lastOkChunkZ) {
@@ -732,12 +1112,22 @@ public abstract class OreFeatureMixin {
                         cachedSecZ = startSecZ;
                         cachedSectionMatches = sectionCache.loadMatchingSection(
                                 level, startSecX, startSecY, startSecZ, minSecY, sectionsCount,
-                                matchPred, deterministicRules, !alwaysPlace);
+                                matchPred, deterministicRules, !alwaysPlace,
+                                random, targetCount, rt0, rt1, targetsArr, allTargetsPlainSolid, alwaysPlace);
+                        matchLut = sectionCache.matchLut;
+                        targetPalIds = sectionCache.targetPalIds;
                         cachedSection = sectionCache.lastSection;
                         cachedStates = sectionCache.lastStates;
                         cachedUniform = sectionCache.lastUniform;
                         cachedUniformNonAir = sectionCache.lastUniformNonAir;
                         cachedNoAir = sectionCache.lastNoAir;
+                        cachedFastValid = sectionCache.lastFastValid;
+                        cachedFastRaw = sectionCache.lastFastRaw;
+                        cachedFastBits = sectionCache.lastFastBits;
+                        cachedFastPalSize = sectionCache.lastFastPalSize;
+                        cachedLutBase = sectionCache.lastLutBase;
+                        cachedTidBase = sectionCache.lastTidBase;
+                        cachedSecIdx = sectionCache.lastIdx;
                     }
                     if (!cachedSectionMatches) {
                         continue;
@@ -747,6 +1137,13 @@ public abstract class OreFeatureMixin {
                     singleUniform = cachedUniform;
                     singleUniformNonAir = cachedUniformNonAir;
                     singleNoAir = cachedNoAir;
+                    singleFastValid = cachedFastValid;
+                    singleFastRaw = cachedFastRaw;
+                    singleFastBits = cachedFastBits;
+                    singleFastPalSize = cachedFastPalSize;
+                    singleLutBase = cachedLutBase;
+                    singleTidBase = cachedTidBase;
+                    singleSecIdx = cachedSecIdx;
                 }
 
                 for (int bx = startX; bx <= endX; bx++) {
@@ -832,12 +1229,26 @@ public abstract class OreFeatureMixin {
                             BlockState secUniform;
                             boolean secUniformNonAir;
                             boolean secNoAir;
+                            boolean secFastValid;
+                            long[] fRaw;
+                            int fBits;
+                            int fPalSize;
+                            int fLutBase;
+                            int fTidBase;
+                            int fSecIdx;
                             if (singleSection != null) {
                                 section = singleSection;
                                 states = singleStates;
                                 secUniform = singleUniform;
                                 secUniformNonAir = singleUniformNonAir;
                                 secNoAir = singleNoAir;
+                                secFastValid = singleFastValid;
+                                fRaw = singleFastRaw;
+                                fBits = singleFastBits;
+                                fPalSize = singleFastPalSize;
+                                fLutBase = singleLutBase;
+                                fTidBase = singleTidBase;
+                                fSecIdx = singleSecIdx;
                             } else {
                                 if (sx != cachedSecX || sy != cachedSecY || sz != cachedSecZ) {
                                     cachedSecX = sx;
@@ -845,12 +1256,22 @@ public abstract class OreFeatureMixin {
                                     cachedSecZ = sz;
                                     cachedSectionMatches = sectionCache.loadMatchingSection(
                                             level, sx, sy, sz, minSecY, sectionsCount,
-                                            matchPred, deterministicRules, !alwaysPlace);
+                                            matchPred, deterministicRules, !alwaysPlace,
+                                            random, targetCount, rt0, rt1, targetsArr, allTargetsPlainSolid, alwaysPlace);
+                                    matchLut = sectionCache.matchLut;
+                                    targetPalIds = sectionCache.targetPalIds;
                                     cachedSection = sectionCache.lastSection;
                                     cachedStates = sectionCache.lastStates;
                                     cachedUniform = sectionCache.lastUniform;
                                     cachedUniformNonAir = sectionCache.lastUniformNonAir;
                                     cachedNoAir = sectionCache.lastNoAir;
+                                    cachedFastValid = sectionCache.lastFastValid;
+                                    cachedFastRaw = sectionCache.lastFastRaw;
+                                    cachedFastBits = sectionCache.lastFastBits;
+                                    cachedFastPalSize = sectionCache.lastFastPalSize;
+                                    cachedLutBase = sectionCache.lastLutBase;
+                                    cachedTidBase = sectionCache.lastTidBase;
+                                    cachedSecIdx = sectionCache.lastIdx;
                                 }
                                 if (!cachedSectionMatches) {
                                     bz |= 15;
@@ -861,9 +1282,89 @@ public abstract class OreFeatureMixin {
                                 secUniform = cachedUniform;
                                 secUniformNonAir = cachedUniformNonAir;
                                 secNoAir = cachedNoAir;
+                                secFastValid = cachedFastValid;
+                                fRaw = cachedFastRaw;
+                                fBits = cachedFastBits;
+                                fPalSize = cachedFastPalSize;
+                                fLutBase = cachedLutBase;
+                                fTidBase = cachedTidBase;
+                                fSecIdx = cachedSecIdx;
                             }
 
                             int relZ = bz & 15;
+                            if (secFastValid) {
+                                int blockIdx = (relY << 8) | (relZ << 4) | relX;
+                                int wIdx;
+                                int shift;
+                                long mask;
+                                if (fBits == 4) {
+                                    wIdx = blockIdx >>> 4;
+                                    shift = (blockIdx & 15) << 2;
+                                    mask = 0xFL;
+                                } else if (fBits == 8) {
+                                    wIdx = blockIdx >>> 3;
+                                    shift = (blockIdx & 7) << 3;
+                                    mask = 0xFFL;
+                                } else if (fBits == 5) {
+                                    wIdx = (blockIdx * 5462) >>> 16;
+                                    shift = (blockIdx - wIdx * 12) * 5;
+                                    mask = 0x1FL;
+                                } else if (fBits == 6) {
+                                    wIdx = (blockIdx * 6554) >>> 16;
+                                    shift = (blockIdx - wIdx * 10) * 6;
+                                    mask = 0x3FL;
+                                } else {
+                                    wIdx = (blockIdx * 7282) >>> 16;
+                                    shift = (blockIdx - wIdx * 9) * 7;
+                                    mask = 0x7FL;
+                                }
+                                long word = fRaw[wIdx];
+                                int oldId = (int) ((word >>> shift) & mask);
+                                int tIdx = (oldId < fPalSize) ? matchLut[fLutBase + oldId] : -1;
+                                if (tIdx < 0) {
+                                    continue;
+                                }
+                                if (!(alwaysPlace
+                                        || shouldSkipAirCheck(random, discardChance)
+                                        || !chunking$isAdjacentToAir(
+                                        level, sectionCache, states, secUniformNonAir, secNoAir,
+                                        bx, by, bz, relX, relY, relZ, minSecY, sectionsCount))) {
+                                    continue;
+                                }
+                                int newId = targetPalIds[fTidBase + tIdx];
+                                if (newId >= 0 && newId < fPalSize && newId < (1 << fBits)) {
+                                    if (oldId != newId) {
+                                        fRaw[wIdx] = (word & ~(mask << shift)) | (((long) newId) << shift);
+                                    }
+                                    placedCount++;
+                                    continue;
+                                }
+                                BlockState toPlace = (tIdx == 0) ? ts0 : (tIdx == 1 ? ts1 : targetsArr[tIdx].state);
+                                ((LevelChunkSectionAccess) section).chunking$setBlockStateUnchecked(relX, relY, relZ, toPlace);
+                                placedCount++;
+                                sectionCache.refreshAfterFirstWrite(
+                                        fSecIdx, tIdx, toPlace, random, targetCount, rt0, rt1, targetsArr,
+                                        allTargetsPlainSolid, alwaysPlace);
+                                matchLut = sectionCache.matchLut;
+                                targetPalIds = sectionCache.targetPalIds;
+                                boolean newValid = sectionCache.lastFastValid;
+                                long[] newRaw = sectionCache.lastFastRaw;
+                                int newBits = sectionCache.lastFastBits;
+                                int newPalSz = sectionCache.lastFastPalSize;
+                                if (section == cachedSection) {
+                                    cachedFastValid = newValid;
+                                    cachedFastRaw = newRaw;
+                                    cachedFastBits = newBits;
+                                    cachedFastPalSize = newPalSz;
+                                }
+                                if (section == singleSection) {
+                                    singleFastValid = newValid;
+                                    singleFastRaw = newRaw;
+                                    singleFastBits = newBits;
+                                    singleFastPalSize = newPalSz;
+                                }
+                                continue;
+                            }
                             BlockState state = secUniform != null ? secUniform : states.get(relX, relY, relZ);
 
                             if (deterministicRules) {

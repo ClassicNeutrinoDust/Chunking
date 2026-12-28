@@ -9,7 +9,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Keeps scheduleExecutables() draining chunk callbacks during shutdown saves to avoid deadlocks.
+// drain callbacks on shutdown to avoid deadlock
 @Mixin(MinecraftServer.class)
 public abstract class MinecraftServerShutdownMixin {
     @Unique

@@ -4,8 +4,6 @@ import net.minecraft.world.level.chunk.Strategy;
 
 import java.util.function.Consumer;
 
-// Direct cell batch-fill, data/strategy access, and O(1) uniform single-value contract implemented on
-// PalettedContainer.
 public interface PalettedContainerAccess<T> {
     default Strategy<T> chunking$strategy() {
         return null;
@@ -34,10 +32,7 @@ public interface PalettedContainerAccess<T> {
             Consumer<T> nonAirOverwriteHandler
     );
 
-    // Writes an already-evaluated density cell (fullVals[cellIdx] > 0 -> defaultVal, else optional
-    // fluidVal) directly into the underlying net.minecraft.util.BitStorage. Returns -1L on fallback,
-    // otherwise packs ((long) fluidWritten << 32) | (solidWritten & 0xFFFFFFFFL) (count of previously-air
-    // voxels).
+    // -1L = fallback; else (fluid << 32) | solid prev-air
     long chunking$fillMixedDensityCell(
             int localBaseX,
             int localBaseY,
@@ -53,9 +48,7 @@ public interface PalettedContainerAccess<T> {
             Consumer<T> nonAirOverwriteHandler
     );
 
-    // Writes a sparse per-voxel cell buffer (null entries skipped) directly into BitStorage. Returns -1 on
-    // fallback; otherwise returns count of previously-air non-air blocks written, filling
-    // counts[0]=tickingAdded, counts[1]=fluidAdded, counts[2]=tickingFluidAdded.
+    // -1 = fallback; extra=[tick, fluid, tickFluid]
     int chunking$writeStateCell(
             int localBaseX,
             int localBaseY,

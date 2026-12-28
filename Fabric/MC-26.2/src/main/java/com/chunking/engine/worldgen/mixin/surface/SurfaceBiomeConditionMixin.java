@@ -14,8 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Set;
 
-// Captures and normalizes constant-false and constant-true SurfaceRules.Condition singletons emitted
-// by BiomeConditionSource.apply(Context) when a chunk's biome set cannot match or always matches.
+// reuse true/false singletons per chunk
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$BiomeConditionSource")
 public abstract class SurfaceBiomeConditionMixin {
     @Shadow

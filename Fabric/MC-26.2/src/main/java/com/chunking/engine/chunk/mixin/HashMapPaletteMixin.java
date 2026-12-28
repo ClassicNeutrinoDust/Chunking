@@ -12,8 +12,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.ArrayList;
 import java.util.List;
 
-// Replaces Guava's Iterators$5 filtering iterator in HashMapPalette.getEntries() with a direct indexed
-// loop over CrudeIncrementalIntIdentityHashBiMap.byId(int).
 @Mixin(HashMapPalette.class)
 public abstract class HashMapPaletteMixin<T> {
     @Shadow

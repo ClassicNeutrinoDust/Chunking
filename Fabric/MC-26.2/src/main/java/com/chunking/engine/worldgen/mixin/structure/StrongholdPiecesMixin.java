@@ -13,9 +13,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import java.util.ArrayList;
 import java.util.List;
 
-// Isolates StrongholdPieces's static mutable currentPieces, totalWeight, imposedPiece, and
-// PieceWeight.placeCount per worker thread so concurrent Stronghold STRUCTURE_STARTS generation never
-// corrupts shared state.
+// thread-local copies of static StrongholdPieces state
 @Mixin(StrongholdPieces.class)
 public abstract class StrongholdPiecesMixin {
     @Unique

@@ -56,13 +56,7 @@ import com.chunking.engine.noise.access.FlatCacheAccess;
 import com.chunking.engine.base.compat.ModCompat;
 import com.chunking.engine.noise.access.NoiseInterpolatorAccess;
 
-// SteelMC-inspired Java 25 ClassFile DAG JIT compiler for Minecraft DensityFunctions. Unlike an
-// interpreted opcode VM, this compiler lowers any vanilla or chunk-bound DensityFunction DAG directly
-// to hidden native-JIT JVM bytecode with: True DAG common subexpression elimination (CSE) into JVM
-// double locals (CPU XMM registers) Zero subtree duplication for CacheOnce and shared diamond nodes
-// Vertical-loop hoisting for 2D / Cache2D / FlatCache expressions on Y-slices Pre-hoisted
-// NoiseInterpolator 8-corner trilinear evaluation inside cell fills Flattened allocation-free
-// CubicSpline evaluation and graceful fallback for unknown mod nodes
+// compiles DensityFunction DAGs to JVM bytecode
 public final class NoiseJit {
     private static final int INLINE_SPLINE_NODE_LIMIT = 18;
     private static final int SAFE_METHOD_BYTES = 7850;
@@ -130,8 +124,7 @@ public final class NoiseJit {
         }
     }
 
-    // Per-NoiseRouter compiled slot plan eliminating repeated GraphBuilder AST walks and template lookups
-    // across chunks sharing identical topology.
+    // cached slot plan per NoiseRouter
     public static final class NoiseChunkPlan {
         private static final byte SRC_FLAT = 0;
         private static final byte SRC_CACHE2D = 1;
@@ -754,7 +747,7 @@ public final class NoiseJit {
                 MethodHandle mh = PROPERTY_GETTERS.get(cls).get("full");
                 return mh != null ? mh.asType(MethodType.methodType(DensityFunction.class, Object.class)) : null;
             }
-            // MarkerOrMarked's default compute() strictly delegates to wrapped().compute(ctx).
+            // default compute() just calls wrapped().compute(ctx)
             if (DensityFunctions.MarkerOrMarked.class.isAssignableFrom(cls)) {
                 try {
                     Method computeM = cls.getMethod("compute", DensityFunction.FunctionContext.class);
@@ -766,8 +759,7 @@ public final class NoiseJit {
                 } catch (Throwable ignored) {
                 }
             }
-            // Prove transparency from compute() bytecode (strict 5-instruction field/getter delegation)
-            // so math wrappers like Sin/Invert/Negate are never misclassified as transparent.
+            // ensure plain delegate so Sin/Invert/Negate stay opaque
             String res = "/" + cls.getName().replace('.', '/') + ".class";
             try (var in = cls.getResourceAsStream(res)) {
                 if (in == null) {
@@ -878,7 +870,7 @@ public final class NoiseJit {
 
     private NoiseJit() {}
 
-    // Bound per-chunk or standalone executable kernel with its canonical chunk-local bindings array.
+    // bound kernel with chunk-local bindings
     public record BoundKernel(JitSupport.Kernel kernel, Object[] bindings, boolean usesInterpolator) {
         public void evalBatch(int[] bx, int[] by, int[] bz, double[] out, int count, NoiseChunk nc, boolean constantYColumn) {
             JitSupport.ScratchBanks sb = JitSupport.enterJitScratchFrame();
@@ -897,7 +889,7 @@ public final class NoiseJit {
         return kind == PLAN_INTERP_SLICE ? CompileMode.COLUMN_ONLY : CompileMode.GENERAL_ONLY;
     }
 
-    // Analyzes, compiles (once globally per canonical template), and binds a DensityFunction DAG.
+    // compiles template once, binds per chunk
     public static BoundKernel compileAndBind(DensityFunction root) {
         return compileAndBind(root, CompileMode.BOTH);
     }
@@ -925,7 +917,7 @@ public final class NoiseJit {
             final int colModeInit = mode == CompileMode.GENERAL_ONLY ? COL_NONE : COL_SINGLE;
             final boolean emitGen = mode != CompileMode.COLUMN_ONLY;
             try {
-                // Single-flight per TemplateKey prevents 16 worker threads from compiling the same template concurrently.
+                // compile each TemplateKey once across workers
                 template = TEMPLATE_CACHE.get(key, () -> {
                     GraphBuilder buildGb = initialGb;
                     IrNode buildRoot = initialRoot;
@@ -958,7 +950,7 @@ public final class NoiseJit {
                         int[] splitSizes = null;
                         int[] preOptions = {1, 2, 4, 6};
                         int[] lazyCapOptions = {20, 14, 10, 8, 6, 5, 4, 3, 2, 0};
-                        // Try outlining heavy conditional branch arms BEFORE shrinking lazyCap toward 0.
+                        // outline heavy branches before shrinking lazyCap
                         boolean[] outlineOptions = {false, true};
                         outerSplit:
                         for (int lazyCap : lazyCapOptions) {
@@ -1252,7 +1244,7 @@ public final class NoiseJit {
                     me.setOutlinedBranches(colBranchArms, "evalColBranch");
                     me.emit();
                 });
-                // Emit outlined branch helpers AFTER evalColumn so colSliceSlot/hoistArrayIdx are populated.
+                // emit after evalColumn fills slot arrays
                 for (int b = 0; b < colBranchArms.size(); b++) {
                     IrNode arm = colBranchArms.get(b);
                     String mName = "evalColBranch" + b;
@@ -1274,7 +1266,7 @@ public final class NoiseJit {
                     me.setOutlinedBranches(genBranchArms, "evalGenBranch");
                     me.emit();
                 });
-                // Emit outlined branch helpers AFTER evalGeneral so colSliceSlot is populated.
+                // emit after evalGeneral fills colSliceSlot
                 for (int b = 0; b < genBranchArms.size(); b++) {
                     IrNode arm = genBranchArms.get(b);
                     String mName = "evalGenBranch" + b;
@@ -1321,7 +1313,7 @@ public final class NoiseJit {
         }
     }
 
-        // DAG Analysis & Structural Key Construction
+        // DAG analysis
         private static final class TemplateKey {
         final String structure;
         final Object[] consts;
@@ -2183,9 +2175,9 @@ public final class NoiseJit {
         @Override void appendKey(StringBuilder sb) { sb.append("FCN(").append(constSlot).append(')'); }
     }
 
-        // Java 25 ClassFile Method Bytecode Emitter
+        // bytecode emitter
         private static final class MethodEmitter {
-        // Argument locals of evalColumn / evalGeneral (7 args; no constantYColumn param)
+        // evalColumn/evalGeneral locals (7 args)
         private static final int P_BX = 1;
         private static final int P_BY = 2;
         private static final int P_BZ = 3;
@@ -2194,7 +2186,7 @@ public final class NoiseJit {
         private static final int P_BINDINGS = 6;
         private static final int P_NOISE_CHUNK = 7;
 
-        // Argument locals of evalColumnPre* (5 args)
+        // evalColumnPre* locals (5 args)
         private static final int P_PRE_BX = 1;
         private static final int P_PRE_BZ = 2;
         private static final int P_PRE_BINDINGS = 3;
@@ -2277,7 +2269,7 @@ public final class NoiseJit {
         private int lInvCw, lInvCh;
         private int lTx, lTy, lTz;
         private int[] lInterpCorners; // 8 doubles per NoiseInterpolator
-        private int[] lInterpCellArr; // separable pre-filled 128-voxel cell array per NoiseInterpolator
+        private int[] lInterpCellArr; // pre-filled 128-voxel cell array
         private int lSplineFloatScratch;
         private int lIdx, lBx, lBy, lBz;
         private final List<IrNode> condCseNodes = new ArrayList<>();
@@ -2351,21 +2343,20 @@ public final class NoiseJit {
         }
 
         void emit() {
-            // Early exit on empty batch so bx[0]/bz[0] preloads are always in-bounds
+            // skip empty batch so bx[0]/bz[0] stay in bounds
             cb.iload(P_COUNT);
             Label okCount = cb.newLabel();
             cb.ifgt(okCount);
             cb.return_();
             cb.labelBinding(okCount);
 
-            // Compute y-dependency and quart-2D invariance bottom-up in topological order
+            // compute y-dep and 2D invariance bottom-up
             for (IrNode n : this.topoOrder) {
                 n.yDependent = n.computeYDep();
                 n.quartInvariant = n.computeQuartInv();
             }
 
-            // Allocate and initialize ALL method-level local variables upfront before any branch
-            // so the Java 25 ClassFile StackMapTable generator never sees an uninitialized Top slot at join points.
+            // init locals first so StackMapTable won't see Top
             this.lConsts = cb.allocateLocal(TypeKind.REFERENCE);
             cb.getstatic(this.thisCd, "CONSTS", CD_OBJECT_ARR);
             cb.astore(this.lConsts);
@@ -2444,9 +2435,7 @@ public final class NoiseJit {
             cb.iconst_0(); cb.istore(this.lBy);
             cb.iconst_0(); cb.istore(this.lBz);
 
-            // Classify hoisted 2D nodes, vertical column-slice / 3D-batch noise nodes, and per-point CSE nodes.
-            // In columnOnly mode, prioritize IrBlendedNoise (32 octaves -> highest AVX2 payoff) before NormalNoise
-            // so large modded graphs (Terralith) never starve BlendedNoise out of SIMD column-slice slots.
+            // prioritize BlendedNoise for SIMD slots
             if (!this.outlinedArms.isEmpty()) {
                 this.lBranchCols = cb.allocateLocal(TypeKind.REFERENCE);
                 cb.invokestatic(CD_NOISE_JIT, "borrowBranchCols", MethodTypeDesc.of(CD_DOUBLE_ARR_ARR));
@@ -2574,8 +2563,7 @@ public final class NoiseJit {
 
                 if (usePrefill && this.colSliceNodes.size() <= 12) {
                     Label fallbackCorners = cb.newLabel();
-                    // Fast separable Y->X->Z trilinear pre-fill for 128-voxel (4x8x4) cells
-                    // matching NoiseChunkMixin.fillAllDirectly's (y=7..0, x=0..3, z=0..3) layout
+                    // Y->X->Z fill, matches fillAllDirectly layout
                     cb.iload(P_COUNT);
                     cb.loadConstant(128);
                     cb.if_icmpne(fallbackCorners);
@@ -2622,7 +2610,7 @@ public final class NoiseJit {
                 cb.dstore(this.lInvCh);
 
                 if (emitQuartHoist) {
-                    // Quart hoisting is only valid when cellWidth <= 4 and all voxels in the batch lie in the same 4x4 quart
+                    // quart hoist needs cellWidth<=4, one 4x4 quart
                     Label notSingleQuart = cb.newLabel();
                     cb.dload(this.lInvCw); cb.loadConstant(0.25D); cb.dcmpg(); cb.iflt(notSingleQuart);
                     cb.aload(P_BX); cb.iconst_0(); cb.iaload(); cb.iconst_2(); cb.ishr();
@@ -2922,7 +2910,6 @@ public final class NoiseJit {
                 cb.labelBinding(donePre);
             }
 
-            // Main voxel batch loop
             cb.iconst_0();
             cb.istore(this.lIdx);
             Label loopTop = cb.newLabel();
@@ -2932,13 +2919,11 @@ public final class NoiseJit {
             cb.iload(P_COUNT);
             cb.if_icmpge(loopEnd);
 
-            // Reset conditional CSE flags
             for (IrNode cn : this.condCseNodes) {
                 cb.iconst_0();
                 cb.istore(cn.cseComputedFlagLocal);
             }
 
-            // Load current (bx, by, bz)
             cb.aload(P_BX); cb.iload(this.lIdx); cb.iaload(); cb.istore(this.lBx);
             cb.aload(P_BY); cb.iload(this.lIdx); cb.iaload(); cb.istore(this.lBy);
             cb.aload(P_BZ); cb.iload(this.lIdx); cb.iaload(); cb.istore(this.lBz);
@@ -2956,7 +2941,7 @@ public final class NoiseJit {
                 cb.labelBinding(skipVoxelFrac);
             }
 
-            // Precompute unconditional shared CSE nodes once for this voxel in topological order
+            // compute always-used CSE nodes once
             for (IrNode n : this.topoOrder) {
                 if (n.cseValueLocal >= 0 && n.unconditional) {
                     if (this.columnOnly && (n.hoistedLocal >= 0 || n.hoistArrayIdx >= 0)) {
@@ -2967,7 +2952,6 @@ public final class NoiseJit {
                 }
             }
 
-            // Evaluate root and write out[i]
             cb.aload(P_OUT);
             cb.iload(this.lIdx);
             emitUseNode(this.root);
@@ -2993,7 +2977,7 @@ public final class NoiseJit {
                     cb.dload(n.cseValueLocal);
                     return;
                 }
-                // Conditional CSE node: compute lazily on first encounter in iteration
+                // lazy CSE node: compute on first hit
                 cb.iload(n.cseComputedFlagLocal);
                 Label alreadyComputed = cb.newLabel();
                 cb.ifne(alreadyComputed);
@@ -3419,7 +3403,7 @@ public final class NoiseJit {
             if (allowCse) {
                 emitUseNode(child);
             } else {
-                // Pre-loop hoisted evaluation: also allow reading any already-hoisted child
+                // hoisted eval; can read earlier hoisted kids
                 if (this.splitColumn && child.hoistArrayIdx >= 0 && this.lHoistArr >= 0 && child != this.root) {
                     cb.aload(this.lHoistArr);
                     cb.loadConstant(child.hoistArrayIdx);
@@ -3521,7 +3505,7 @@ public final class NoiseJit {
                     emitChild(ap.b, allowCse);
                     cb.dadd();
                 }
-                case 1 -> { // MUL with 0.0 short-circuit matching DensityFunctions$Ap2
+                case 1 -> { // MUL with 0.0 short-circuit
                     int aLoc = cb.allocateLocal(TypeKind.DOUBLE);
                     cb.dstore(aLoc);
                     cb.dload(aLoc);
@@ -3642,7 +3626,6 @@ public final class NoiseJit {
             int last = locs.length - 1;
             Label done = cb.newLabel();
 
-            // Check c < locs[0]
             Label checkIntervals = cb.newLabel();
             cb.fload(coordLoc);
             cb.loadConstant(locs[0]);
@@ -3660,7 +3643,7 @@ public final class NoiseJit {
                 cb.fcmpg();
                 cb.ifge(nextInt);
 
-                // Hermite interpolation on [locs[k], locs[k+1]]
+                // Hermite interp on [locs[k], locs[k+1]]
                 int fLoc = cb.allocateLocal(TypeKind.FLOAT);
                 int gLoc = cb.allocateLocal(TypeKind.FLOAT);
                 int tLoc = cb.allocateLocal(TypeKind.FLOAT);
@@ -3707,7 +3690,6 @@ public final class NoiseJit {
                 cb.labelBinding(nextInt);
             }
 
-            // c >= locs[last]
             emitInlineSplineFloat(m.children[last], allowCse);
             emitLinearExtend(coordLoc, locs[last], derivs[last]);
             cb.labelBinding(done);
@@ -3742,7 +3724,7 @@ public final class NoiseJit {
         }
     }
 
-        // Compile-Time Lock-Free Property Accessors
+        // lock-free property accessors
         private static Object invokeObj(Object target, String name) {
         MethodHandle mh = PROPERTY_GETTERS.get(target.getClass()).get(name);
         if (mh == null) {

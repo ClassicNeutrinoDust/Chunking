@@ -43,10 +43,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.ArrayDeque;
 import java.util.Queue;
 
-// Two-lane Render-thread packet drain: gameplay, entity, sound, keepalive, unload, and light packets
-// drain immediately with zero head-of-line blocking, while ClientboundLevelChunkWithLightPacket (and
-// trailing batch-finish ACKs) pace through a bounded sidecar ArrayDeque with per-key tombstoning on
-// Forget and per-key trailing queues for dependent light/block/block-entity updates.
+// two lanes: chunks pace via deque, rest run right away
 @Mixin(PacketProcessor.class)
 public abstract class PacketProcessorMixin {
     @Unique
@@ -63,7 +60,7 @@ public abstract class PacketProcessorMixin {
     @Shadow
     private boolean closed;
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on non-static @Unique (Mixin 0.8.7)
     @Unique
     private ArrayDeque<QueuedPacketAccess> chunking$deferredChunks;
 
@@ -162,7 +159,7 @@ public abstract class PacketProcessorMixin {
     @Unique
     private void chunking$enqueueDeferred(QueuedPacketAccess item, long chunkKey, boolean isChunk) {
         if (isChunk && chunking$isKeyDeferred(chunkKey)) {
-            // Supersede any older queued chunk and its stale trailing updates for this coordinate.
+            // drop older queued chunk and its stale updates
             chunking$tombstoneDeferredKey(chunkKey);
         }
         ArrayDeque<QueuedPacketAccess> q = this.chunking$deferredChunks;
@@ -541,7 +538,7 @@ public abstract class PacketProcessorMixin {
                 maxChunks = Math.max(maxChunks, cpus <= 4 ? 8 : (cpus <= 8 ? 12 : 16));
             }
         }
-        // Smooth proportional catch-up if deferred chunk backlog grows, keeping heap lean without bursts.
+        // ramp up if deferred backlog grows so heap stays lean
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS
                 && !guiTransition
                 && !frameHitch
@@ -553,7 +550,7 @@ public abstract class PacketProcessorMixin {
             budgetNs = Math.max(budgetNs, Math.round(budgetNs + ramp * (capRamp - budgetNs)));
             maxChunks = maxChunks + (int) Math.round(ramp * (movingFast ? 4.0D : 2.0D));
         }
-        // High-water catch-up for remote servers whose chunk batch ACK runs on the Netty thread.
+        // remote catch-up (batch ACK runs on Netty thread)
         if (chunkBacklog > 96) {
             int extra = Math.min(24, (chunkBacklog - 96) / 8 + 4);
             maxChunks = Math.max(maxChunks, maxChunks + extra);
@@ -562,7 +559,7 @@ public abstract class PacketProcessorMixin {
                 minChunks = Math.max(minChunks, Math.min(32, chunkBacklog - 128));
             }
         }
-        // Share ONE streaming budget across multiple runTick iterations within the same frame.
+        // shared across runTick calls in one frame
         budgetNs = ClientRuntime.remainingStreamingBudgetNs(budgetNs);
         if ((turningFast || ClientRuntime.isStreamingBudgetExhausted()) && chunkBacklog < 32) {
             minChunks = 0;
@@ -575,8 +572,7 @@ public abstract class PacketProcessorMixin {
         long prevChunkEndNs = 0L;
         int trailingHandled = 0;
 
-        // Lane 0: Drain leftover trailing packets from the previous frame before new chunks
-        // so strict per-chunk packet ordering is preserved across frames.
+        // lane 0: finish leftover trailing packets first
         ArrayDeque<QueuedPacketAccess> trailingCont = this.chunking$trailingContinuation;
         LongArrayFIFOQueue trailingContKeyQ = this.chunking$trailingContKeyQueue;
         if (trailingCont != null && !trailingCont.isEmpty()) {
@@ -604,7 +600,7 @@ public abstract class PacketProcessorMixin {
             }
         }
 
-        // Lane 1: Drain previously deferred chunks (and trailing batch-finish ACKs) within budget.
+        // Lane 1: drain deferred chunks within budget
         ArrayDeque<QueuedPacketAccess> sidecar = this.chunking$deferredChunks;
         while (!this.closed && sidecar != null && !sidecar.isEmpty()) {
             QueuedPacketAccess nextDeferred = sidecar.peekFirst();
@@ -643,15 +639,14 @@ public abstract class PacketProcessorMixin {
                 }
                 chunksHandled++;
             } else {
-                // Trailing ClientboundChunkBatchFinishedPacket — emit immediately once preceding chunks drained.
+                // fire batch-done right after its chunks drain
                 sidecar.pollFirst();
                 prevChunkEndNs = 0L;
                 nextDeferred.chunking$handle();
             }
         }
 
-        // Lane 2: Drain the main incoming queue completely so gameplay, entity, sound, keepalive,
-        // unload, and light packets NEVER suffer head-of-line blocking behind chunks.
+        // lane 2: non-chunk packets never wait on chunks
         while (!this.closed) {
             Object next = this.packetsToBeHandled.peek();
             if (next == null) {
@@ -699,8 +694,7 @@ public abstract class PacketProcessorMixin {
                 boolean currentlyLoaded = mc.level != null
                         && mc.level.getChunkSource().getChunk(fx, fz, false) != null;
                 if (!tombstoned || currentlyLoaded) {
-                    // Execute Forget immediately so drop/unload/CHUNK_UNLOAD/light removal always fire
-                    // in strict order relative to SetChunkCacheCenter, SetChunkCacheRadius, and reloads.
+                    // run Forget now so drop order stays strict
                     acc.chunking$handle();
                 }
             } else {

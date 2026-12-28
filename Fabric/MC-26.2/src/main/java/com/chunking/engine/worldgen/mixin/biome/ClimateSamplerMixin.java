@@ -32,10 +32,7 @@ import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
-// Removes 1,536 SinglePointContext and CallbackInfoReturnable allocations per chunk in
-// Climate.Sampler.sample, caches the five vertical-invariant FlatCache channels across Y quarts,
-// compiles and memoizes 2D global RandomState.sampler() columns for 20x-35x faster STRUCTURE_STARTS,
-// and writes uniform biome sections in O(1) time via 0-bit SingleValuePalette containers.
+// TL context + 2D FlatCache reuse for Climate.Sampler
 @Mixin(Climate.Sampler.class)
 public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
     private static final int GLOBAL_COL_CACHE_SIZE = 4096;
@@ -390,7 +387,7 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
                 this.chunking$depthOffsetFn = this.depth;
                 this.chunking$colPlanReady = true;
             } else if (unwrappedDepth != null) {
-                // Generalize depth (nested ADD/MulOrAdd/Clamp/RangeChoice around YClampedGradient) via COLUMN_ONLY JIT.
+                // COLUMN_ONLY fallback for complex YClampedGradient trees
                 if (!chunking$containsBlendNode(this.depth)) {
                     NoiseJit.BoundKernel depthCol = NoiseJit.compileAndBind(this.depth, NoiseJit.CompileMode.COLUMN_ONLY);
                     if (depthCol != null) {
@@ -1103,7 +1100,7 @@ public abstract class ClimateSamplerMixin implements ClimateSamplerAccess {
 
     /**
      * @author Chunking
-     * @reason Eliminate SinglePointContext and CallbackInfoReturnable allocations and cache 2D channels across Y.
+     * @reason Skip SinglePointContext/CIR allocs and cache 2D channels.
      */
     @Overwrite
     public Climate.TargetPoint sample(int qx, int qy, int qz) {

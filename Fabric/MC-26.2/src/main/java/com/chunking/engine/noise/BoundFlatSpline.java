@@ -11,9 +11,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 
-// Compiled spline template + lightweight bound wrapper that eliminates CubicSpline$Multipoint
-// deep-cloning during NoiseChunk.<init> mapAll passes. Only the K unique coordinate DensityFunctions
-// are rebound per chunk instead of cloning every Multipoint node in the tree.
+// flat spline template; rebind coords per chunk
 public final class BoundFlatSpline implements DensityFunction.SimpleFunction {
     private static final int SCRATCH_DEPTH = 4;
 

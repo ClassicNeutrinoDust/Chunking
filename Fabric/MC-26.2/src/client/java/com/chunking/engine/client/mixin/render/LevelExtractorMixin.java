@@ -23,10 +23,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Selects the nearest eligible dirty sections around the camera (breaking Octree half-space traversal
-// bias) and caps per-frame render-thread RenderRegionCache.createRegion extraction against its
-// independent budget so chunk-arrival bursts and GUI transitions cannot stall client frames or 0.1%/1%
-// low FPS, while always allowing player-edited sections through immediately.
+// nearest dirty sections first; player edits bypass cap
 @Mixin(LevelExtractor.class)
 public abstract class LevelExtractorMixin {
     @Unique

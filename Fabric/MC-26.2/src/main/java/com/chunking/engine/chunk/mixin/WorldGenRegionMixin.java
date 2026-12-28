@@ -51,11 +51,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Locale;
 import java.util.Objects;
 
-// Eliminates the repeated StaticCache2D -> GenerationChunkHolder -> CompletableFuture.getNow lookup
-// and @WrapMethod lambda allocations on every getChunk call during chunk generation by flat-caching
-// resolved ChunkAccess references for the WorldGenRegion's immutable dependency grid, and fast-paths
-// WorldGenRegion.getBlockState, WorldGenRegion.getHeight, and int) directly through the O(1) flat
-// cache.
+// flat cache for neighbor chunks
 @Mixin(WorldGenRegion.class)
 public abstract class WorldGenRegionMixin implements LevelReader {
     @Unique
@@ -238,7 +234,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Direct O(1) center/flat-grid lookup for default ChunkStatus.EMPTY chunk requests.
+     * @reason Flat-grid lookup for EMPTY chunk requests.
      */
     @Overwrite
     public ChunkAccess getChunk(int chunkX, int chunkZ) {
@@ -247,7 +243,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Direct O(1) center/flat-grid heightmap lookup without getChunk status-check overhead.
+     * @reason Flat-grid heightmap lookup.
      */
     @Overwrite
     public int getHeight(Heightmap.Types heightmap, int x, int z) {
@@ -280,7 +276,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Direct flat-cache section lookup without getChunk status checks.
+     * @reason Flat-grid section lookup.
      */
     @Overwrite
     public BlockState getBlockState(BlockPos pos) {
@@ -301,7 +297,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Direct flat-cache fluid lookup without warnIfReadOutsideWriteZone.
+     * @reason Flat-grid fluid lookup.
      */
     @Overwrite
     public FluidState getFluidState(BlockPos pos) {
@@ -335,7 +331,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Integer write-zone fast check, O(1) flat chunk lookup, monomorphic ProtoChunk write, and no-op/non-BE fast exits.
+     * @reason Fast write-zone check and flat chunk write.
      */
     @Overwrite
     public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
@@ -357,7 +353,6 @@ public abstract class WorldGenRegionMixin implements LevelReader {
                 : chunk.setBlockState(pos, state, flags);
         boolean hasBe = state.hasBlockEntity();
         if (prev == state && !hasBe) {
-            // Identical state never changes POI types and has no block entity to create or remove.
             if ((flags & 16) == 0) {
                 BlockPos postPos = state.getPostProcessPos((WorldGenRegion) (Object) this, pos);
                 if (postPos != null) {
@@ -399,7 +394,7 @@ public abstract class WorldGenRegionMixin implements LevelReader {
 
     /**
      * @author Chunking
-     * @reason Flat dependency grid chunk cache without @WrapMethod lambda capture allocations.
+     * @reason Flat chunk cache without @WrapMethod overhead.
      */
     @Overwrite
     public ChunkAccess getChunk(int chunkX, int chunkZ, ChunkStatus status, boolean nonnull) {

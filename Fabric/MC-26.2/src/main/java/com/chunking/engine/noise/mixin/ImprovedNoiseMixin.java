@@ -10,8 +10,7 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Flattens ImprovedNoise gradient lookups into three 16-element double tables and supports
-// X/Z-precomputed vertical column evaluation without int[][] chasing.
+// flat double[16] grad tables
 @Mixin(ImprovedNoise.class)
 public abstract class ImprovedNoiseMixin implements ImprovedNoiseAccess {
     @Unique
@@ -80,7 +79,7 @@ public abstract class ImprovedNoiseMixin implements ImprovedNoiseAccess {
 
     /**
      * @author Chunking
-     * @reason Flatten 2D int[][] SimplexNoise.GRADIENT chase into L1-resident double[16] tables.
+     * @reason Flatten GRADIENT into double[16] tables.
      */
     @Overwrite
     public double noise(double x, double y, double z, double yScale, double yMax) {

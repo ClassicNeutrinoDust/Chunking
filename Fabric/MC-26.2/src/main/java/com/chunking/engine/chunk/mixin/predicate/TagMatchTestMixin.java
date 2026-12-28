@@ -20,8 +20,6 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.List;
 import java.util.Optional;
 
-// Replaces per-voxel TagMatchTest.test -> Holder.is(TagKey) -> SetN.probe hash lookups (~2.7% CPU
-// during OreFeature) with a compact cached long[] block-ID bitset.
 @Mixin(TagMatchTest.class)
 public abstract class TagMatchTestMixin {
     @Shadow

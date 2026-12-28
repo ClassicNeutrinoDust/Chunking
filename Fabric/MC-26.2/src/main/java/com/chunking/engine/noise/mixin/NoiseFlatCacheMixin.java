@@ -22,9 +22,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Arrays;
 
-// Eliminates redundant vertical loop overhead in NoiseChunk$FlatCache.fillArray when filling vertical
-// slices at fixed (blockX, blockZ), without mutating interpolationCounter, and exposes zero-allocation
-// quart lookup for compiled JIT kernels.
+// defer fill for JIT; skip interp counter
 @Mixin(targets = "net.minecraft.world.level.levelgen.NoiseChunk$FlatCache")
 public abstract class NoiseFlatCacheMixin implements FlatCacheAccess {
     @Shadow

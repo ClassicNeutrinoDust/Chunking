@@ -6,7 +6,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Exposes cached voxel values on NoiseChunk$CacheAllInCell for O(1) sky-air cell detection.
+// expose values for sky-air checks
 @Mixin(targets = "net.minecraft.world.level.levelgen.NoiseChunk$CacheAllInCell")
 public abstract class NoiseCacheAllInCellMixin implements CacheAllInCellAccess {
     @Shadow

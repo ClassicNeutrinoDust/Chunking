@@ -12,8 +12,6 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.List;
 
-// Eliminates the per-block List.iterator() allocation in SurfaceRules.SequenceRule.tryApply by
-// flattening the child rules into a plain array evaluated with an indexed loop.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$SequenceRule")
 public abstract class SurfaceRuleSequenceMixin implements SequenceRuleAccess {
     @Shadow
@@ -35,7 +33,7 @@ public abstract class SurfaceRuleSequenceMixin implements SequenceRuleAccess {
 
     /**
      * @author Chunking
-     * @reason Flatten immutable SequenceRule list into an indexed array to remove List.iterator() overhead in surface sweeps.
+     * @reason Flatten SequenceRule list into array to skip iterator.
      */
     @Overwrite
     public BlockState tryApply(int x, int y, int z) {

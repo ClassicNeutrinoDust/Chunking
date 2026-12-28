@@ -14,9 +14,6 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.Arrays;
 
-// Exposes underlying BitStorage and Palette on PalettedContainer$Data and eliminates 4,096 per-voxel
-// Palette.valueFor/Palette.idFor virtual lookups inside Data.copyFrom on palette resizes via bulk
-// palette remapping.
 @Mixin(targets = "net.minecraft.world.level.chunk.PalettedContainer$Data")
 public abstract class PalettedContainerDataMixin<T> implements PalettedDataAccess<T> {
     @Unique
@@ -45,7 +42,7 @@ public abstract class PalettedContainerDataMixin<T> implements PalettedDataAcces
 
     /**
      * @author Chunking
-     * @reason Bulk palette-remap on PalettedContainer$Data.copyFrom cutting 4,096 valueFor+idFor virtual calls down to |palette| calls.
+     * @reason Bulk palette-remap in copyFrom.
      */
     @Overwrite
     public void copyFrom(Palette<T> oldPalette, BitStorage oldStorage) {

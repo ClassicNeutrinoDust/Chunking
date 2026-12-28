@@ -11,8 +11,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Eliminates Xoroshiro128PlusPlus and Seed128bit allocations in XoroshiroRandomSource.setSeed
-// and enables zero-allocation positional RNG resets via XoroshiroAccess.
 @Mixin(XoroshiroRandomSource.class)
 public abstract class XoroshiroRandomSourceMixin implements XoroshiroAccess {
     @Shadow
@@ -36,7 +34,7 @@ public abstract class XoroshiroRandomSourceMixin implements XoroshiroAccess {
 
     /**
      * @author Chunking
-     * @reason Reuse the existing Xoroshiro128PlusPlus state and skip Seed128bit record allocation on setSeed.
+     * @reason Reuse state and skip Seed128bit alloc on setSeed.
      */
     @Overwrite
     public void setSeed(long seed) {

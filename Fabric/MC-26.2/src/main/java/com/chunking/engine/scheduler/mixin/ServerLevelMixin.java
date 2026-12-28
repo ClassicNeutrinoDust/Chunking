@@ -17,10 +17,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 
-// Replaces Vanilla's unbounded maxTicks = 65536 in ServerLevel.tick calls to LevelTicks.tick(long,
-// int, BiConsumer) with an adaptive per-tick budget (96 under severe MSPT > 35 ms, 160 under mild
-// pressure > 25 ms, 256 during initial load, active worldgen, or flight, and smoothly ramped +32/tick
-// up to 768 when idle) so leaf-update cascades and post-flight fluid/leaf backlogs never spike MSPT.
+// caps LevelTicks per tick (vanilla is 65536)
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelMixin {
     @Unique
@@ -91,8 +88,7 @@ public abstract class ServerLevelMixin {
         return original.call(instance, entityId);
     }
 
-    // Require chunk to already be FULL before getCurrentDifficultyAt fetches inhabitedTime,
-    // preventing ENTITY_LOAD callbacks during ChunkStatusTasks.full from self-deadlocking.
+    // needs FULL chunk here or ENTITY_LOAD deadlocks
     @WrapOperation(
             method = "getCurrentDifficultyAt",
             at = @At(

@@ -13,7 +13,6 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Avoids Direction.Plane.HORIZONTAL.iterator() and above BlockPos allocations in VineBlock.getUpdatedState.
 @Mixin(VineBlock.class)
 public abstract class VineBlockMixin {
     @Unique
@@ -45,7 +44,7 @@ public abstract class VineBlockMixin {
 
     /**
      * @author Chunking
-     * @reason Eliminate Direction.Plane.HORIZONTAL iterator and BlockPos.above() allocations during worldgen vine updates.
+     * @reason Avoid iterator and BlockPos allocs in vine updates.
      */
     @Overwrite
     private BlockState getUpdatedState(BlockState state, BlockGetter level, BlockPos pos) {
@@ -82,7 +81,7 @@ public abstract class VineBlockMixin {
 
     /**
      * @author Chunking
-     * @reason Eliminate BlockPos.relative() and BlockPos.above() allocations during vine support checks.
+     * @reason Avoid BlockPos allocs in vine support checks.
      */
     @Overwrite
     private boolean canSupportAtFace(BlockGetter level, BlockPos pos, Direction direction) {

@@ -15,9 +15,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Replaces per-voxel Mth.lerp3 callbacks in NoiseChunk.NoiseInterpolator.fillArray with separable Y ->
-// X -> Z trilinear interpolation during cell filling, shares chunk-border vertical slices across
-// adjacent chunks, and exposes cell corners for compiled JIT kernels.
+// Y->X->Z interp + shared border slices
 @Mixin(NoiseChunk.NoiseInterpolator.class)
 public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess {
     @Shadow
@@ -131,7 +129,7 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfo and MixinExtras Operation lambda allocations on NoiseInterpolator.fillArray.
+     * @reason Avoid CI/lambda allocs in fillArray.
      */
     @Overwrite
     public void fillArray(double[] out, DensityFunction.ContextProvider provider) {
@@ -230,7 +228,7 @@ public abstract class NoiseInterpolatorMixin implements NoiseInterpolatorAccess 
 
     /**
      * @author Chunking
-     * @reason Eliminate CallbackInfoReturnable<Double> heap boxing on NoiseInterpolator.compute.
+     * @reason Avoid CIR boxing on compute.
      */
     @Overwrite
     public double compute(DensityFunction.FunctionContext context) {

@@ -39,7 +39,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
-// Batch-evaluates surface noise per chunk and fast-paths empty fluids and common stone states.
 @Mixin(SurfaceSystem.class)
 public abstract class SurfaceSystemMixin {
     @Shadow
@@ -121,7 +120,7 @@ public abstract class SurfaceSystemMixin {
     private static final ThreadLocal<SurfaceNoiseCache> CHUNKING$SURFACE_NOISE_CACHE =
             ThreadLocal.withInitial(SurfaceNoiseCache::new);
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // @Unique fields can't use inline init (Mixin 0.8.7)
     @Unique
     private BlockState chunking$stoneDefaultBlock;
 
@@ -233,7 +232,7 @@ public abstract class SurfaceSystemMixin {
 
     /**
      * @author Chunking
-     * @reason Reuse chunk-local primary surface noise values without allocating CallbackInfoReturnable<Integer> or boxing Integer 256x/chunk.
+     * @reason Reuse chunk-local surface noise without boxing.
      */
     @Overwrite
     public int getSurfaceDepth(int x, int z) {
@@ -336,7 +335,7 @@ public abstract class SurfaceSystemMixin {
 
     /**
      * @author Chunking
-     * @reason Zero-alloc fast path for dimension defaultBlock and dominant worldgen block states inside per-column surface sweeps.
+     * @reason Fast path for defaultBlock and common worldgen states.
      */
     @Overwrite
     private boolean isStone(BlockState state) {

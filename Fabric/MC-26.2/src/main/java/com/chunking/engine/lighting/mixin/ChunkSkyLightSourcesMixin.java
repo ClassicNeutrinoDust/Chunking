@@ -16,9 +16,7 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Fast, bit-exact ChunkSkyLightSources.fillFrom and isEdgeOccluded avoiding MutableBlockPos churn,
-// redundant VoxelShape occlusion checks on non-shape-occluding blocks, and repeated
-// section/uniform-palette traversal across forest canopies.
+// fast fillFrom/isEdgeOccluded without VoxelShape churn
 @Mixin(ChunkSkyLightSources.class)
 public abstract class ChunkSkyLightSourcesMixin {
     @Shadow
@@ -49,7 +47,7 @@ public abstract class ChunkSkyLightSourcesMixin {
 
     /**
      * @author Chunking
-     * @reason Fast-path blocks that do not use shape-based light occlusion to skip VoxelShape lookups.
+     * @reason Skip VoxelShape lookup for blocks without shape occlusion.
      */
     @Overwrite
     private static boolean isEdgeOccluded(BlockState above, BlockState below) {
@@ -67,7 +65,7 @@ public abstract class ChunkSkyLightSourcesMixin {
 
     /**
      * @author Chunking
-     * @reason Precompute per-section air/uniform flags and scan columns using raw ints instead of MutableBlockPos.
+     * @reason Cache section air/uniform flags and scan columns with ints.
      */
     @Overwrite
     @SuppressWarnings("unchecked")

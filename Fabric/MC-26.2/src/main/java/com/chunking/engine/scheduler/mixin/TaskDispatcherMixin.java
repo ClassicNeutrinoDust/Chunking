@@ -122,7 +122,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         return ((int) z) & CHUNKING$ACTIVE_STRIPE_MASK;
     }
 
-    // Only ChunkMap's worldgenDispatcher should pump parallel batches; light and ticket throttler stay serial.
+    // only worldgenDispatcher runs parallel
     @Unique
     private boolean chunking$isExcludedDispatcher() {
         return (Object) this instanceof ThrottlingChunkTaskDispatcher
@@ -168,7 +168,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
             }
         }
         if (workers <= 2) {
-            return workers * 8 + 4;
+            return Math.max(24, workers * 16);
         }
         return Math.min(4096, workers * 20);
     }
@@ -196,7 +196,7 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
         }
     }
 
-    // Skip onLevelChange if this chunk has no queued work and no pending async level change here.
+    // skip if no task queued for this chunk
     @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "onLevelChange")
     private void chunking$shortCircuitInactiveLevelChange(
             ChunkPos pos,

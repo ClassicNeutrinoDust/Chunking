@@ -15,9 +15,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Keeps lighting batches responsive (64 tasks/batch instead of javac-inlined 1000) and schedules
-// follow-up light updates immediately after both addTask and runUpdate so chunks never stall waiting
-// at INITIALIZE_LIGHT/LIGHT on main-thread ticks.
+// lower 1000-task cap and chain updates so LIGHT doesn't stall
 @Mixin(ThreadedLevelLightEngine.class)
 public abstract class LightEngineMixin {
     @Shadow

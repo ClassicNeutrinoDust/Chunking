@@ -32,10 +32,7 @@ import java.util.List;
 import java.util.Optional;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 
-// Canonicalizes empty Beardifier instances to Beardifier.EMPTY, flattens vanilla pieces/junctions into
-// primitive arrays with tight AABB culling, and extracts tight union AABBs for modded beardifiers
-// (including Moog's EnhancedBeardifierData) so interval cell-skipping stays active outside structure
-// footprints.
+// flattens pieces, tracks mod AABBs
 @Mixin(Beardifier.class)
 public abstract class BeardifierMixin implements BeardifierAccess {
     @Unique
@@ -214,7 +211,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
         throw new AssertionError();
     }
 
-    // Initialized in <init> (mixin field)
+    // set in <init>
     @Unique
     private boolean chunking$hasMoog;
     @Unique
@@ -550,7 +547,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
     private void chunking$initFlatData(CallbackInfo ci) {
         boolean moogNow = ModCompat.hasMoogEnhancedBeardifier(this);
         this.chunking$hasMoog = moogNow;
-        // Re-check once on first compute() or union query in case Moog populates enhanced pieces after <init>.
+        // re-check in case Moog fills after <init>
         this.chunking$moogChecked = moogNow;
         this.chunking$unionReady = false;
 
@@ -695,7 +692,7 @@ public abstract class BeardifierMixin implements BeardifierAccess {
             this.chunking$jZ = CHUNKING$EMPTY_INTS;
         }
 
-        // Intersect with vanilla affectedBox to preserve 100% vanilla culling semantics.
+        // intersect with affectedBox to stay exact
         if (box.minX() > uMinX) uMinX = box.minX();
         if (box.maxX() < uMaxX) uMaxX = box.maxX();
         if (box.minY() > uMinY) uMinY = box.minY();

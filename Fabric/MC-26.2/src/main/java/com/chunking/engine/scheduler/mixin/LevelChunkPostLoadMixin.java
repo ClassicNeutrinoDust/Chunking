@@ -15,9 +15,7 @@ import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Tracks active server-side LevelChunk.runPostLoad() executions so re-entrant Level.getChunk(cx, cz)
-// callbacks never self-deadlock on the incomplete FULL future, and defers synchronous fluid
-// post-processing ticks during live gameplay onto LevelTicks so ServerLevelMixin caps them cleanly.
+// guards runPostLoad getChunk, defers fluid ticks
 @Mixin(LevelChunk.class)
 public abstract class LevelChunkPostLoadMixin {
     @WrapMethod(method = "runPostLoad")

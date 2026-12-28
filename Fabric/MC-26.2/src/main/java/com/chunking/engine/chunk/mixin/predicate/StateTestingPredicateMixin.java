@@ -11,7 +11,6 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Eliminates pos.offset(this.offset) BlockPos allocations in StateTestingPredicate.test.
 @Mixin(StateTestingPredicate.class)
 public abstract class StateTestingPredicateMixin {
     @Unique

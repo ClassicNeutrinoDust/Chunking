@@ -8,10 +8,10 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-// Common entrypoint for the Chunking mod.
 public final class ChunkingMod implements ModInitializer {
     public static final String MOD_ID = "chunking";
     public static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
@@ -39,9 +39,8 @@ public final class ChunkingMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        if (Boolean.getBoolean("chunking.passive") || Boolean.getBoolean("chunking.bench_only")) {
-            LOGGER.info("Chunking disabled (passive={}, bench_only={})",
-                    Boolean.getBoolean("chunking.passive"), Boolean.getBoolean("chunking.bench_only"));
+        if (Boolean.getBoolean("chunking.passive")) {
+            LOGGER.info("Chunking disabled (passive=true)");
             return;
         }
         if (com.chunking.engine.base.MixinPlugin.isC2meLoaded()) {
@@ -85,8 +84,13 @@ public final class ChunkingMod implements ModInitializer {
                         Math.max(fullMs, com.chunking.engine.scheduler.TickBudget.measureEffectiveTickMs(server)));
             }
         });
+        String version = FabricLoader.getInstance()
+                .getModContainer(MOD_ID)
+                .map(c -> c.getMetadata().getVersion().getFriendlyString())
+                .orElse("2.1.0");
         LOGGER.info(
-                "Chunking 1.0.0 initialized: workers={}, fullChunkRadius={}, simd={}, preferPCores={}, topology={}",
+                "Chunking {} initialized: workers={}, fullChunkRadius={}, simd={}, preferPCores={}, topology={}",
+                version,
                 engine.workerPool().parallelism(),
                 ModConfig.FULL_CHUNK_RADIUS,
                 ModConfig.SIMD_NOISE,

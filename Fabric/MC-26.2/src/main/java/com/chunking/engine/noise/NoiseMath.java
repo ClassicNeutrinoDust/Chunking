@@ -1,7 +1,6 @@
 package com.chunking.engine.noise;
 
-// Register-fused Perlin/ImprovedNoise evaluator eliminating intermediate heap scratch array traffic
-// while preserving exact Minecraft 26.2 permutation/gradient/smoothstep math to < 1e-12 ULP.
+// fused Perlin/ImprovedNoise helpers (match vanilla)
 public final class NoiseMath {
     public static final int LANES = 4;
 
@@ -26,7 +25,6 @@ public final class NoiseMath {
 
     private NoiseMath() {}
 
-    // Batch-samples an ImprovedNoise octave across count 3D coordinates directly in CPU registers.
     public static void sampleBatch3D(
             byte[] perm,
             double xo,
@@ -41,8 +39,6 @@ public final class NoiseMath {
         sampleBatch3D(perm, xo, yo, zo, xs, ys, zs, 0.0D, 0.0D, out, count);
     }
 
-    // Batch-samples an ImprovedNoise octave with Minecraft's yScale/yMax clamping directly in CPU
-    // registers without intermediate array allocations or loads/stores.
     public static void sampleBatch3D(
             byte[] perm,
             double xo,
@@ -89,7 +85,6 @@ public final class NoiseMath {
         return sampleAndLerp(perm, ix, iy, iz, dx, dy, dz, dy);
     }
 
-    // Exact Minecraft ImprovedNoise.noise(x, y, z, yScale, yMax) scalar computation.
     public static double sampleScalar(
             byte[] perm,
             double xo,
@@ -172,9 +167,7 @@ public final class NoiseMath {
     private static final double[] K_GY = { 1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1 };
     private static final double[] K_GZ = { 0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1 };
 
-    // Evaluates a single ImprovedNoise octave across a standard 4x8x4 (128-voxel) cell grid where
-    // by[y*16], bx[x*4], and bz[z] form a separable 3D product grid, reducing wrap, floor, and smoothstep
-    // evaluations by 24x while preserving bit-exact IEEE-754 parity with sampleFastNoYScale.
+    // expects by[y*16], bx[x*4], bz[z] layout
     public static void evalOctaveCellGrid4x8x4(
             byte[] perm,
             double xo,
@@ -273,9 +266,7 @@ public final class NoiseMath {
         }
     }
 
-    // Evaluates a single ImprovedNoise octave (zero y-smear, as in NormalNoise) across a constant-(x, z)
-    // vertical column by[0..count-1], hoisting all X/Z wrapping, permutation lookups, and lattice-constant
-    // gradient blends across consecutive Y levels.
+    // constant-(x,z) column; hoists X/Z work
     public static void evalOctaveColumnNoSmear(
             byte[] perm,
             double xo,
@@ -387,9 +378,7 @@ public final class NoiseMath {
         }
     }
 
-    // Evaluates a single ImprovedNoise octave with yScale smear (for BlendedNoise) across a constant-(x,
-    // z) vertical column by[0..count-1], hoisting all X/Z wrap, floor, smoothstep, and outer permutation
-    // lookups outside the Y loop. maskMode: 0=unconditional, 1=skip blend >= 1.0, 2=skip blend <= 0.0.
+    // maskMode: 0=always, 1=skip blend>=1.0, 2=skip blend<=0.0
     public static void evalOctaveColumnWithSmear(
             byte[] perm,
             double xo,

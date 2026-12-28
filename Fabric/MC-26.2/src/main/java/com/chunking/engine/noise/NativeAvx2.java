@@ -18,10 +18,7 @@ import java.nio.file.StandardCopyOption;
 import com.chunking.engine.worldgen.biome.FlatBiomeTree;
 import com.chunking.engine.noise.access.ImprovedNoiseAccess;
 
-// Optional Java 25 Panama FFM bridge to the bundled native SIMD library (chunking_avx2.dll on Windows
-// x64, libchunking_avx2.so on Linux x64, libchunking_avx2.dylib on macOS x64, and
-// libchunking_neon.so/.dylib on ARM64) for bit-exact NormalNoise, BlendedNoise, and FlatRTree
-// evaluation using Option#critical(boolean).
+// optional FFM bridge to native SIMD lib
 public final class NativeAvx2 {
     public static final long OCTAVE_STRIDE = 576L;
     private static final int PERM_OFFSET = 48;
@@ -79,7 +76,7 @@ public final class NativeAvx2 {
                     Linker linker = Linker.nativeLinker();
                     Linker.Option criticalHeap = Linker.Option.critical(true);
 
-                    // Guard against non-AVX2 x86-64 CPUs (Pentium/Celeron/Sandy/Ivy Bridge/AMD FX)
+                    // skip if CPU lacks AVX2
                     boolean cpuSupportsAvx2 = true;
                     MemorySegment cpuCheckSym = lookup.find("chunking_avx2_cpu_supported").orElse(null);
                     if (cpuCheckSym != null) {
@@ -163,7 +160,7 @@ public final class NativeAvx2 {
                         );
                     }
 
-                    // Optional bindings for backward compatibility with older chunking_avx2.dll builds
+                    // optional, for older dll builds
                     MemorySegment blendedSym = lookup.find("chunking_avx2_blended_col").orElse(null);
                     if (blendedSym != null) {
                         mhBlended = linker.downcallHandle(
@@ -429,10 +426,7 @@ public final class NativeAvx2 {
         return slot;
     }
 
-    // Packs a FlatBiomeTree's int-bounds node arrays into a single 64-byte-aligned read-only off-heap
-    // MemorySegment managed by Arena.ofAuto(). Per-node layout (64 bytes, 1 L1 cache line, matching
-    // FlatRTreeNode in C++): lo[6] (0..23), offsetSq (24..31), hi[6] (32..55), childStart (56..59),
-    // childEnd (60..63).
+    // 64B layout matches C++ FlatRTreeNode
     public static MemorySegment packFlatRTreeNodes(
             int[] boundsInt,
             long[] offsetSq,
@@ -478,9 +472,7 @@ public final class NativeAvx2 {
         return seg;
     }
 
-    // Evaluates an entire Y-column of count depth queries against a native-packed FlatBiomeTree in a
-    // single AVX2 call. if any depth coordinate in dQs[0..count-1] overflows signed 32-bit int (in which
-    // case outBiomes is untouched and the caller falls back to Java).
+    // falls back to Java on int32 depth overflow
     public static int searchRTreeColumn(
             MemorySegment nodesSeg,
             int nodeCount,

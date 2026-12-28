@@ -13,8 +13,6 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.List;
 import java.util.Set;
 
-// Replaces HolderSet$Direct.contains Set.copyOf(...).contains(holder) lookups on bound Block sets with
-// O(1) identity / long[] bitset checks.
 @Mixin(HolderSet.Direct.class)
 public abstract class HolderSetDirectMixin<T> {
     @Shadow
@@ -25,7 +23,7 @@ public abstract class HolderSetDirectMixin<T> {
     private Set<Holder<T>> contentsSet;
 
     @Unique
-    private volatile byte chunking$mode; // 0=uninit, 1=empty, 2=1 block, 3=2 blocks, 4=bitset, 5=fallback
+    private volatile byte chunking$mode; // 0=unset 1=empty 2=1blk 3=2blk 4=bits 5=fallback
 
     @Unique
     private Block chunking$b0;

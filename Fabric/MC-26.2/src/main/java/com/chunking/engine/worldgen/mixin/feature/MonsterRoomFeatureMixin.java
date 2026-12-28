@@ -26,9 +26,6 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.function.Predicate;
 
-// Eliminates ~230 MB/probe of BlockPos.offset, BlockPos.above, and BlockPos.below heap allocations
-// inside MonsterRoomFeature.place, validates floor/ceiling first without scanning interior Y levels or
-// double-reading blocks, and defers predicate allocation until validation succeeds.
 @Mixin(MonsterRoomFeature.class)
 public abstract class MonsterRoomFeatureMixin extends Feature<NoneFeatureConfiguration> {
     @Unique
@@ -53,7 +50,7 @@ public abstract class MonsterRoomFeatureMixin extends Feature<NoneFeatureConfigu
 
     /**
      * @author Chunking
-     * @reason Fast floor/ceiling validation without interior scans or duplicate getBlockState calls, plus MutableBlockPos reuse.
+     * @reason Fast floor/ceiling check with MutableBlockPos reuse.
      */
     @Overwrite
     public boolean place(FeaturePlaceContext<NoneFeatureConfiguration> context) {

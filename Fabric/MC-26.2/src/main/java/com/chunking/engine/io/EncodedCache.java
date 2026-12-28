@@ -17,11 +17,7 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-// Offloads NBT binary encoding and single-shot RFC-1950 zlib compression/decompression
-// (Deflater.BEST_SPEED / reused Inflater) onto parallel serializer/parser threads without per-chunk
-// DeflaterOutputStream / InflaterInputStream stream allocations or per-call locking, and wraps the ~5
-// KB compressed frame inside a single-entry carrier CompoundTag so the ~300 KB multi-node CompoundTag
-// tree dies immediately in young-gen Eden instead of accumulating in IOWorker.pendingWrites.
+// one-shot deflate/inflate + carrier tag to cut GC
 public final class EncodedCache {
     public static final String PRE_ENCODED_KEY = "__chunking_frame__";
     public static final ThreadLocal<Boolean> LRU_EVICTING = new ThreadLocal<>();

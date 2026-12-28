@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Replaces Level.random with SafeRandom so off-thread worldgen/mod accesses never trigger Accessing
-// LegacyRandomSource from multiple threads.
+// use SafeRandom so off-thread reads don't throw
 @Mixin(Level.class)
 public abstract class LevelRandomMixin {
     @Shadow

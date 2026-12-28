@@ -15,8 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Collections;
 import java.util.Map;
 
-// Releases dead NoiseChunk graphs on ProtoChunks after CARVERS and returns Collections.emptyMap() when
-// getAllStarts() is empty to eliminate per-call Collections$UnmodifiableMap wrapper allocations.
+// drops NoiseChunk after CARVERS; returns emptyMap()
 @Mixin(ChunkAccess.class)
 public abstract class ChunkAccessMixin implements ChunkAccessCleanup {
     @Shadow

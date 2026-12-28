@@ -18,7 +18,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.lang.reflect.Field;
 
-// Thread-local RTree query array reuse and exact column depth short-circuits for Climate.RTree.search.
 @Mixin(targets = "net.minecraft.world.level.biome.Climate$RTree")
 public abstract class ClimateRTreeMixin<T> implements ClimateRTreeAccess<T> {
     @Shadow

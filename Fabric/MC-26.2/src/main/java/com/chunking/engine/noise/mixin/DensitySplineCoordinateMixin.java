@@ -9,9 +9,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Reuses DensityFunctions$Spline$Coordinate instances during mapChildren when the visitor returns
-// the same DensityFunction instance, and interns wrapped coordinates per chunk scope to avoid
-// redundant record allocations across spline graphs.
+// reuse unchanged, intern wrapped per chunk
 @Mixin(DensityFunctions.Spline.Coordinate.class)
 public abstract class DensitySplineCoordinateMixin {
     @Shadow
@@ -20,7 +18,7 @@ public abstract class DensitySplineCoordinateMixin {
 
     /**
      * @author Chunking
-     * @reason Avoid allocating duplicate Spline.Coordinate wrappers during mapChildren.
+     * @reason Avoid duplicate Coordinate wrappers.
      */
     @Overwrite
     public DensityFunctions.Spline.Coordinate mapChildren(DensityFunction.Visitor visitor) {

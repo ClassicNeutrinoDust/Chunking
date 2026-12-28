@@ -16,10 +16,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Skips FluidRenderer.tesselate for completely submerged interior fluid blocks without allocating
-// BlockPos.relative or triggering Fabric API's ScopedValue + CallbackInfo fluid rendering hooks when
-// all 6 faces are occluded by the same fluid. Hoists the thread-local probe lookup to at most once per
-// compile call via a stack-local Share reference.
+// skip fluid tesselate when all 6 sides match fluid
 @Mixin(SectionCompiler.class)
 public abstract class SectionCompilerMixin {
     @Unique
@@ -58,7 +55,7 @@ public abstract class SectionCompilerMixin {
             probeRef.set(probe);
         }
 
-        // Check UP first so surface water short-circuits on the very first probe.
+        // check UP first so surface water exits early
         if (chunking$hasRenderableFluidFace(region, probe.set(x, y + 1, z), fluidState, blockState, Direction.UP, type)
                 || chunking$hasRenderableFluidFace(region, probe.set(x, y - 1, z), fluidState, blockState, Direction.DOWN, type)
                 || chunking$hasRenderableFluidFace(region, probe.set(x, y, z - 1), fluidState, blockState, Direction.NORTH, type)
@@ -83,7 +80,7 @@ public abstract class SectionCompilerMixin {
         if (selfType.isSame(nf.getType())) {
             return false;
         }
-        // Vanilla FluidRenderer always renders UP when the block above isn't the same fluid.
+        // vanilla renders UP if block above isn't same fluid
         if (dir == Direction.UP) {
             return true;
         }

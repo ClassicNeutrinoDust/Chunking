@@ -16,8 +16,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.List;
 
-// Eliminates new DensityFunctions$Spline$Point(ctx) and binary-search lambda allocations whenever
-// DensityFunctions.Spline.compute is evaluated outside a JIT kernel (e.g. modded trees).
+// skip Point/lambda allocs outside JIT
 @Mixin(DensityFunctions.Spline.class)
 public abstract class DensitySplineMixin {
     @Shadow
@@ -33,7 +32,7 @@ public abstract class DensitySplineMixin {
 
     /**
      * @author Chunking
-     * @reason Reuse compiled spline template and rebind only unique coordinate DensityFunctions per chunk.
+     * @reason Reuse spline template, rebind coords per chunk.
      */
     @Overwrite
     public DensityFunction mapChildren(DensityFunction.Visitor visitor) {
@@ -52,7 +51,7 @@ public abstract class DensitySplineMixin {
 
     /**
      * @author Chunking
-     * @reason Zero-allocation recursive spline evaluation without Spline$Point or IntPredicate lambda.
+     * @reason Eval spline without Point/lambda allocs.
      */
     @Overwrite
     public double compute(DensityFunction.FunctionContext ctx) {

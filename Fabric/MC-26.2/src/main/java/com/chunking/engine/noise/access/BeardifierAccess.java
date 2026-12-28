@@ -7,9 +7,7 @@ public interface BeardifierAccess {
     @Nullable
     BoundingBox chunking$getAffectedBox();
 
-    // Tight union AABB (including kernel radius) outside which this beardifier is guaranteed to return
-    // 0.0, covering both vanilla pieces/junctions and modded extensions such as Moog's
-    // EnhancedBeardifierData.
+    // outer box where beardifier is always 0
     @Nullable
     default BoundingBox chunking$getEffectiveUnionBox() {
         return chunking$getAffectedBox();

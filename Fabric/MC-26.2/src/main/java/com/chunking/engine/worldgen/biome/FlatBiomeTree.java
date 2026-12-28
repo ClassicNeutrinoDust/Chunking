@@ -7,12 +7,7 @@ import java.lang.reflect.Field;
 import com.chunking.engine.worldgen.biome.access.ClimateNodeAccess;
 import com.chunking.engine.noise.NativeAvx2;
 
-// Flattened primitive-array representation of Climate.RTree for cache-local, zero-virtual-call 7D
-// nearest-neighbor biome queries. When all 6D climate bounds fit safely within [Integer.MIN_VALUE + 1,
-// Integer.MAX_VALUE - 1] (100% of vanilla and standard modded dimensions), the hot DFS loop uses a
-// compact 48-byte int[12] per-node layout (boundsInt) that fits inside a single 64-byte L1 cache line,
-// paired with a separate 64-bit offsetSq array and register-resident int target coordinates. Extreme
-// modded bounds automatically fall back to the 64-bit bounds path with exact parity.
+// flat primitive RTree; int[12] if coords fit, else long[]
 public final class FlatBiomeTree {
     private static final int STRIDE = 13;
     private static final int INT_STRIDE = 12;
@@ -355,8 +350,7 @@ public final class FlatBiomeTree {
         return false;
     }
 
-    // Evaluates an entire Y-column of count depth queries at fixed (t, h, c, e, w) without thrashing
-    // ThreadLocal state, preserving all O(1) sky/depth-band short-circuits.
+    // Y-column search at fixed climate coords
     public static int searchColumnFast(
             FlatBiomeTree flat,
             int[] curArr,
@@ -466,7 +460,9 @@ public final class FlatBiomeTree {
             long[] dQs, int count,
             Object[] outBiomes, int outOffset, int outStride
     ) {
-        if (flat.nativeNodes != null && NativeAvx2.hasRTreeKernel()) {
+        if (com.chunking.engine.base.config.ModConfig.NATIVE_ACCELERATION
+                && flat.nativeNodes != null
+                && NativeAvx2.hasRTreeKernel()) {
             MemorySegment bandMinsSeg = MemorySegment.NULL;
             MemorySegment bandMaxsSeg = MemorySegment.NULL;
             int bandCount = 0;

@@ -15,7 +15,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.OptionalInt;
 
-// Caches leaf distance OptionalInt instances and skips no-op setBlock calls during leaf ticks.
 @Mixin(LeavesBlock.class)
 public abstract class LeavesBlockMixin {
     @Unique

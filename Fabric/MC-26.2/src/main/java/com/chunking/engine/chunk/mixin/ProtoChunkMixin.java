@@ -31,9 +31,7 @@ import org.spongepowered.asm.mixin.Unique;
 import java.util.EnumSet;
 import java.util.function.Predicate;
 
-// Optimizes hot ProtoChunk.setBlockState calls via direct section array indexing, lock-free
-// LevelChunkSection writes, no-op (prev == state) light and heightmap skips, solid-to-solid heightmap
-// property equivalence skips, and a flat cached Heightmap + predicate array keyed by ChunkStatus.
+// direct section lookup + cached heightmaps
 @Mixin(value = ProtoChunk.class, priority = 500)
 public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccessCleanup {
     protected ProtoChunkMixin(
@@ -76,7 +74,7 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
             boolean hasNoLeaves
     ) {}
 
-    // Non-static @Unique fields must have no inline initializers (JEP 513 / Mixin 0.8.7).
+    // no inline init on @Unique (Mixin/JEP 513 quirk)
     @Unique
     private CachedHeightmaps chunking$hmCache;
 
@@ -120,7 +118,7 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
 
     /**
      * @author Chunking
-     * @reason Cache BIOMES readiness and min/max quart bounds to eliminate repeated getHighestGeneratedStatus() checks and CrashReport allocations.
+     * @reason Cache biome readiness and quart bounds.
      */
     @Overwrite
     public Holder<Biome> getNoiseBiome(int x, int y, int z) {
@@ -164,7 +162,7 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
 
     /**
      * @author Chunking
-     * @reason Direct section indexing, lock-free section write, no-op & heightmap predicate-equivalence skips, and flat cached Heightmap[] loop.
+     * @reason Direct section write and cached heightmap loop.
      */
     @Overwrite
     public BlockState setBlockState(BlockPos pos, BlockState state, int flags) {

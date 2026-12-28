@@ -27,10 +27,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 
-// Drives the frame-rate governor, initializes the unified per-frame streaming budget, and suppresses
-// render-thread synchronous section compiles during fast flight or non-CALM frame headroom without
-// injecting any custom draw passes (keeping Iris, Voxy, and Distant Horizons rendering pipelines 100%
-// untouched).
+// sets budget, defers sync compiles; keeps draw passes
 @Mixin(LevelRenderer.class)
 public abstract class LevelRendererMixin {
     @Unique
@@ -109,9 +106,7 @@ public abstract class LevelRendererMixin {
         }
     }
 
-    // Prevents non-player-edited arriving/lit chunks under PrioritizeChunkUpdates.NEARBY from running
-    // synchronous render-thread compileSync rebuilds while keeping instant fade-in disabled for nearby
-    // sections.
+    // don't let NEARBY force sync compile on new chunks
     @WrapOperation(
             method = "compileSections",
             at = @At(
@@ -132,9 +127,7 @@ public abstract class LevelRendererMixin {
         return mode == PrioritizeChunkUpdates.NEARBY ? PrioritizeChunkUpdates.PLAYER_AFFECTED : mode;
     }
 
-    // Offloads all section rebuilds to asynchronous workers during flight or frame-time pressure, and
-    // bounds stationary player-initiated synchronous rebuilds to at most 1 section / 0.6 ms per frame
-    // accounted against the unified streaming budget.
+    // offload compiles when busy; cap idle sync at 1/frame
     @WrapOperation(
             method = "compileSections",
             at = @At(
@@ -187,9 +180,7 @@ public abstract class LevelRendererMixin {
         if (!this.chunking$boostedRenderPriority) {
             this.chunking$boostedRenderPriority = true;
             try {
-                // Keep Render thread at NORM_PRIORITY (matching Server, Workers, ZGC, and OpenGL
-                // driver threads) by default to prevent Windows priority-inversion stalls.
-                // -Dchunking.client_render_boost=true remains available as an opt-in override.
+                // stay at NORM_PRIORITY to avoid Windows stalls
                 if (Boolean.parseBoolean(System.getProperty("chunking.client_render_boost", "false"))) {
                     Thread cur = Thread.currentThread();
                     int targetPrio = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
@@ -246,7 +237,7 @@ public abstract class LevelRendererMixin {
             return;
         }
         long nowNs = System.nanoTime();
-        // Skip duplicate render-pass invocations (mirror/secondary passes) so frame baselines stay accurate.
+        // skip mirror/extra passes so frame baseline stays clean
         if (this.chunking$lastRenderPassNs != 0L && (nowNs - this.chunking$lastRenderPassNs) < 500_000L) {
             return;
         }
@@ -255,7 +246,7 @@ public abstract class LevelRendererMixin {
         this.chunking$renderPassStartNs = nowNs;
         Minecraft mcFrame = Minecraft.getInstance();
         FrameGuard gov = FrameGuard.get();
-        if (mcFrame == null || mcFrame.isWindowActive() || com.chunking.engine.client.bench.ClientBenchDriver.ENABLED) {
+        if (mcFrame == null || mcFrame.isWindowActive()) {
             gov.onFrame(nowNs);
         }
         ClientRuntime.onRenderFrame(nowNs, gov.frameBaselineMs());

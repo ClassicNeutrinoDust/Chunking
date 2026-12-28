@@ -8,8 +8,6 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 
 import java.util.Set;
 
-// Exposes current surface block coordinates, chunk biome set, and cached column biome on
-// SurfaceRules.Context without reflection.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$Context")
 public interface SurfaceContextAccessor {
     @Accessor("blockX")

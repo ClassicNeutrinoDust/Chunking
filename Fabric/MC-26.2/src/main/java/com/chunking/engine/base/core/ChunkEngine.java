@@ -5,7 +5,6 @@ import com.chunking.engine.scheduler.AreaLock;
 import com.chunking.engine.scheduler.MoveTracker;
 import com.chunking.engine.scheduler.WorkerPool;
 
-// Root runtime coordinator for the Chunking engine.
 public final class ChunkEngine implements AutoCloseable {
     private static final ChunkEngine INSTANCE = new ChunkEngine();
 

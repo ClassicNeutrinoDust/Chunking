@@ -11,9 +11,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-// Vanilla checks hasChunkAt for the first neighbor in updateNeighbourForOutputSignal, then steps
-// a second block past redstone conductors without checking whether that chunk is loaded, blocking
-// the server thread in getChunkBlocking. Skip unloaded chunks cleanly.
+// avoid blocking load past redstone conductors
 @Mixin(Level.class)
 public abstract class LevelOutputSignalMixin {
     @WrapOperation(

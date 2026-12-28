@@ -7,8 +7,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-// Eagerly decomposes Transformation matrices on construction so structure threads never race on lazy
-// SVD.
+// decompose eagerly so threads don't race on SVD
 @Mixin(Transformation.class)
 public abstract class TransformationMixin {
     @Shadow

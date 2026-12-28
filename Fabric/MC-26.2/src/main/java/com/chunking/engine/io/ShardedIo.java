@@ -29,11 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-// Region-sharded parallel disk I/O engine for dedicated servers and high-core clients. Routes each
-// chunk (rx, rz) deterministically to one of S (power-of-2) independent shards via a bit-mixed hash
-// masked with (S - 1). Because each .mca region file belongs to exactly one shard, region reads,
-// writes, pending-write maps, and frame caches execute in parallel across Chunking-ShardedIO-* threads
-// with zero cross-shard lock contention.
+// region-sharded disk IO - one shard per .mca
 public final class ShardedIo {
     private static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
     private static final int PRIO_FOREGROUND = 0;
@@ -192,7 +188,7 @@ public final class ShardedIo {
                     int maxPoolThreads = cpus >= 48 ? 32 : (cpus >= 20 ? 16 : 8);
                     int threads = isClient
                             ? Math.max(2, Math.min(minThreads, 4))
-                            : Math.max(minThreads, Math.min(maxPoolThreads, Math.max(4, cpus / 4)));
+                            : Math.max(minThreads, Math.min(maxPoolThreads, Math.max(2, cpus / 4)));
                     exec = Executors.newFixedThreadPool(threads, r -> {
                         Thread t = new Thread(() -> {
                             if (!isClient) {
@@ -247,8 +243,7 @@ public final class ShardedIo {
             shard.inflightWriteCounts.computeIfAbsent(packedPos, k -> new AtomicInteger()).incrementAndGet();
             try {
                 shard.executor.schedule(new StrictQueue.RunnableWithPriority(PRIO_FOREGROUND, () -> {
-                    // Do NOT drop already-accepted writes if shutdownRequested flips before this
-                    // PRIO_FOREGROUND task executes; PRIO_SHUTDOWN drains after all PRIO_FOREGROUND tasks.
+                    // keep accepted writes during shutdown; PRIO_SHUTDOWN runs last
                     try {
                         CompoundTag tag = dataSupplier.get();
                         PendingWrite existing = shard.pendingWrites.get(pos);
@@ -541,8 +536,7 @@ public final class ShardedIo {
             return;
         }
         this.closed = true;
-        // Dekker drain (bounded): wait for any caller that passed the `closed` check before it flipped
-        // to finish calling `shard.executor.schedule(...)` before we enqueue PRIO_SHUTDOWN.
+        // wait for in-flight callers before queuing PRIO_SHUTDOWN
         long spinDeadline = System.nanoTime() + 2_000_000_000L;
         for (Shard shard : this.shards) {
             int spins = 0;

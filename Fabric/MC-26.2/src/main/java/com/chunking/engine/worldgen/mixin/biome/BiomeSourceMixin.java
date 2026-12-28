@@ -21,9 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Set;
 import java.util.function.Predicate;
 
-// Accelerates BiomeSource.findClosestBiome3d (used by /locate biome and Nature's Compass): Eliminates
-// Set.stream().collect() and AbstractIterator/MutableBlockPos allocations across 160,000+ spiral
-// columns. Skips redundant vertical Y samples when Climate.Sampler has constant depth across Y.
+// stream-free spiral scan; skips Y if depth is flat
 @Mixin(BiomeSource.class)
 public abstract class BiomeSourceMixin {
     @Shadow
@@ -105,7 +103,7 @@ public abstract class BiomeSourceMixin {
 
         int dx = 0;
         int dz = 0;
-        int dirX = 1; // EAST
+        int dirX = 1;
         int dirZ = 0;
         int legSize = 1;
         int legPos = 0;

@@ -18,8 +18,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-// Zero-dependency hybrid CPU topology detector using Java 25 Panama FFM (Windows/macOS) and sysfs
-// (Linux). Safely falls back to a generic view on unsupported or restricted runtimes.
+// CPU topology via FFM (Win/mac) or sysfs (Linux)
 public final class CpuTopology {
     public enum CoreTier {
         P_CORE,
@@ -40,6 +39,7 @@ public final class CpuTopology {
     private final int[] pCoreSmtIds;
     private final int[] pCoreAllIds;
     private final int[] eCoreIds;
+    private final int[] physicalCoreIds;
     private final int[] allIds;
     private final String summaryText;
 
@@ -62,6 +62,10 @@ public final class CpuTopology {
         this.pCoreSmtIds = pCoreSmtIds;
         this.pCoreAllIds = pCoreAllIds;
         this.eCoreIds = eCoreIds;
+        int[] phys = new int[pCorePrimaryIds.length + eCoreIds.length];
+        System.arraycopy(pCorePrimaryIds, 0, phys, 0, pCorePrimaryIds.length);
+        System.arraycopy(eCoreIds, 0, phys, pCorePrimaryIds.length, eCoreIds.length);
+        this.physicalCoreIds = phys;
         this.allIds = allIds;
         this.summaryText = buildSummary(available, pCoreCount, eCoreCount, logicalCount);
     }
@@ -104,6 +108,10 @@ public final class CpuTopology {
 
     public int[] eCoreIds() {
         return eCoreIds.length == 0 ? eCoreIds : eCoreIds.clone();
+    }
+
+    public int[] physicalCoreIds() {
+        return physicalCoreIds.length == 0 ? physicalCoreIds : physicalCoreIds.clone();
     }
 
     public int[] allIds() {
@@ -269,7 +277,7 @@ public final class CpuTopology {
                 MemorySegment retLenSeg = arena.allocate(ValueLayout.JAVA_INT);
                 retLenSeg.set(ValueLayout.JAVA_INT, 0L, 0);
 
-                // First call retrieves required buffer length (expected to return 0 with ERROR_INSUFFICIENT_BUFFER).
+                // size probe - returns 0 with buffer-too-small
                 int ignored = (int) getSystemCpuSetInformation.invokeExact(
                         MemorySegment.NULL,
                         0,

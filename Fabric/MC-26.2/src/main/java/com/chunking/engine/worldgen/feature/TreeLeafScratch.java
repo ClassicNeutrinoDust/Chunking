@@ -4,8 +4,7 @@ import net.minecraft.core.BlockPos;
 
 import java.util.Arrays;
 
-// Thread-local primitive bucket scratch used by TreeFeatureMixin for zero-alloc leaf distance
-// propagation without HashSet<BlockPos> or per-leaf BlockPos churn.
+// TL bucket scratch for leaf distance BFS
 public final class TreeLeafScratch {
     private static final ThreadLocal<TreeLeafScratch> TL = ThreadLocal.withInitial(TreeLeafScratch::new);
 

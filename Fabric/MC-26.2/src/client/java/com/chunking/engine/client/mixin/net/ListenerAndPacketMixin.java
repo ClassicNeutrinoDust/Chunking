@@ -6,8 +6,6 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
-// Exposes packet inspection and execution on Minecraft's package-private
-// PacketProcessor$ListenerAndPacket record for frame-budgeted client packet draining.
 @Mixin(targets = "net.minecraft.network.PacketProcessor$ListenerAndPacket")
 public abstract class ListenerAndPacketMixin implements QueuedPacketAccess {
     @Shadow

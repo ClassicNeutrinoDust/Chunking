@@ -10,10 +10,7 @@ import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.LongFunction;
 
-// Delta-tracking Long2ObjectLinkedOpenHashMap backing ChunkMap.updatingChunkMap. Records only keys
-// inserted, overwritten, or removed since the last promoteChunkMap() so flushTo updates
-// visibleChunkMap and HolderTable incrementally with zero per-tick map cloning, shrinking backing
-// arrays back to 256 once drained.
+// backs updatingChunkMap, tracks diffs for promote
 public final class TrackedHolders<V> extends Long2ObjectLinkedOpenHashMap<V> {
     private static final int INITIAL_CAPACITY = 256;
     private static final Object REMOVED = new Object();

@@ -11,10 +11,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.network.chat.Style;
 import net.minecraft.util.FormattedCharSequence;
 
-// Live in-game benchmark HUD (toggled with F7, moving-benchmark reset with F9). Displays FPS, 1% low,
-// 0.1% low, MSPT, live CPS across client loads / server sends / features / noise / surface / biomes,
-// and moving-only average + peak CPS using a reusable StringBuilder for near-zero render-thread
-// allocation.
+// F7 toggle, F9 reset; reuses StringBuilder
 public final class DebugHud {
     private static final long HUD_FORMAT_INTERVAL_NS = 250_000_000L;
     private static final StringBuilder SB = new StringBuilder(160);

@@ -14,9 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-// 64-Bucket lock-free priority scheduler for parallel worldgen stages with full-bucket dynamic
-// position/velocity/camera-frustum re-bucketing, stage-completion bias, and coordinated worker-slot
-// sharing with AreaLock for 2-8+ workers.
+// 64-bucket gen queue, shares slots with AreaLock
 public final class TaskQueue {
     private static final int BUCKET_COUNT = 64;
     private static final ThreadLocal<CompletableFuture<?>[]> CAPTURED_STAGE_FUTURE = ThreadLocal.withInitial(() -> new CompletableFuture<?>[1]);
@@ -243,7 +241,7 @@ public final class TaskQueue {
     private static final AtomicBoolean REBALANCING = new PaddedAtomicBoolean(false);
     private static volatile boolean urgentRebalancePending = false;
 
-    // Single-owner scratch buffers guarded exclusively by REBALANCING CAS
+    // guarded by REBALANCING CAS
     private static final ArrayList<PrioritizedTask<?>> REBALANCE_STAY = new ArrayList<>(64);
     private static final ArrayList<PrioritizedTask<?>> REBALANCE_MOVED = new ArrayList<>(128);
     private static int[] rebalanceMovedBuckets = new int[128];
@@ -547,7 +545,7 @@ public final class TaskQueue {
         return Math.max(0, Math.min(BUCKET_COUNT - 1, bucket));
     }
 
-    // Re-evaluates queued tasks off the server thread with a 400 ms / 2-chunk debounce.
+    // re-bucket off-thread, 400ms / 2-chunk debounce
     public static void onPlayerMotionsUpdated(MoveTracker.PlayerMotion[] motions) {
         if (motions == null || motions.length == 0 || NON_EMPTY_MASK.get() == 0L || QUEUED_COUNT.get() < 8) {
             return;
@@ -692,7 +690,7 @@ public final class TaskQueue {
             }
         }
 
-        // Headless fallback bypasses computeBucket and spawnAnchorX/Z churn while keeping stage-completion bias.
+        // headless skips bucket/anchor churn
         int bucket = (headless && !hasUrgentChunk())
                 ? Math.max(0, Math.min(BUCKET_COUNT - 1, 7 - statusRank))
                 : computeBucket(chunkX, chunkZ, statusRank, motions);
@@ -794,10 +792,13 @@ public final class TaskQueue {
         FrameGuard gov = FrameGuard.get();
         int govCap = gov.inFlightCap(workers);
         if (activeFeatures == 0) {
+            if (!gov.hasActiveClientFrames() && !TickBudget.hasOnlinePlayers() && workers <= 2) {
+                return Math.max(govCap, workers + 2);
+            }
             return govCap;
         }
         if (govCap < workers) {
-            // Enforce a true combined concurrency ceiling during active client throttling.
+            // shared cap with AreaLock when throttling
             return Math.max(1, govCap - activeFeatures);
         }
         int reserved = Math.max(1, reservedUpstreamWorkers(workers));
@@ -817,8 +818,7 @@ public final class TaskQueue {
     }
 
     private static void pump(Executor pool) {
-        // Race-free fast exit: enqueue sets NON_EMPTY_MASK before calling pump, and task
-        // completion decrements IN_FLIGHT before reading NON_EMPTY_MASK.
+        // flag set before pump check so no lost wakeups
         if (NON_EMPTY_MASK.get() == 0L || IN_FLIGHT.get() >= effectiveUpstreamCap()) {
             return;
         }

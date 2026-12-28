@@ -1,8 +1,6 @@
 package com.chunking.engine.io.access;
 
-// Duck interface on RegionFileStorage to check in O(1) time whether a region file (r.X.Z.mca) existed
-// on disk prior to the current runtime session, avoiding 1,024-chunk IOWorker.createOldDataForRegion
-// scans on newly explored regions.
+// O(1) check if r.X.Z.mca existed before this session
 public interface RegionStorageAccess {
     boolean chunking$hasPreExistingRegionFile(int regionX, int regionZ);
 

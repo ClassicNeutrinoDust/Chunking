@@ -13,9 +13,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 import java.util.Arrays;
 
-// Thread-local 512-entry direct-mapped memoization cache for EndIslandDensityFunction.compute,
-// eliminating ~99% of redundant 625-iteration SimplexNoise.getValue loops on shared blockX/8, blockZ/8
-// sample cells in The End.
+// thread-local cache keyed by block/8
 @Mixin(targets = "net.minecraft.world.level.levelgen.DensityFunctions$EndIslandDensityFunction")
 public abstract class EndIslandDensityMixin {
     @Unique
@@ -50,7 +48,7 @@ public abstract class EndIslandDensityMixin {
         if (!ModConfig.SIMD_NOISE) {
             return original.call(ctx);
         }
-        // Must use signed Java division (/) matching vanilla idiv, NOT arithmetic right shift (>> 3).
+        // use signed / like vanilla idiv, not >> 3
         int sx = ctx.blockX() / 8;
         int sz = ctx.blockZ() / 8;
         long key = (((long) sx) << 32) | (sz & 0xFFFFFFFFL);

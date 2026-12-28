@@ -7,8 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Serializes lazy one-time structure ring placement initialization in ChunkGeneratorStructureState so
-// parallel generateStructureStarts workers never race on hasGeneratedPositions.
+// lock one-time ring init against worker races
 @Mixin(ChunkGeneratorStructureState.class)
 public abstract class StructureStateMixin {
     @Shadow

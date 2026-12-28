@@ -27,7 +27,7 @@ import java.net.Proxy;
 import java.util.List;
 import java.util.Optional;
 
-// Streams a bounded burst of ready chunks while singleplayer is paused, backing off on hitches.
+// stream ready chunks while SP is paused
 @Mixin(IntegratedServer.class)
 public abstract class IntegratedServerMixin extends MinecraftServer {
     @Unique

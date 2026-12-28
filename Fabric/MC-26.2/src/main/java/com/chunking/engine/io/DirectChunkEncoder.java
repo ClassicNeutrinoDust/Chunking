@@ -63,11 +63,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Direct binary NBT chunk encoder that streams SerializableChunkData straight into EncodedCache's
-// scratch DataOutputStream and RFC-1950 deflate frame, bypassing the ~200 KB intermediate
-// CompoundTag/ListTag/LongArrayTag object graph. Falls back cleanly (null) on any non-standard or
-// upgrade/blending chunk so vanilla SerializableChunkData.write() handles edge cases with zero
-// corruption risk.
+// direct NBT->deflate; null falls back to vanilla
 public final class DirectChunkEncoder {
     private static final Logger LOGGER = LoggerFactory.getLogger("Chunking");
     private static final int MAX_ID_CACHE = 4096;
@@ -309,9 +305,7 @@ public final class DirectChunkEncoder {
         return false;
     }
 
-    // Streams data directly to a length-prefixed deflate region frame matching
-    // SerializableChunkData.write() byte-for-byte after NBT decode, or returns null if the chunk requires
-    // the fallback SerializableChunkData.write() path.
+    // null = use vanilla write() fallback
     public static byte[] tryEncodeDeflateFrame(SerializableChunkData data) {
         if (CHUNKING$FOREIGN_SERIALIZER_MOD
                 || data == null
@@ -356,7 +350,7 @@ public final class DirectChunkEncoder {
     ) throws IOException {
         ChunkPos pos = data.chunkPos();
 
-        // Root unnamed CompoundTag header (matches NbtIo.write(CompoundTag, DataOutput))
+        // unnamed root compound header to match NbtIo.write
         dos.writeByte(Tag.TAG_COMPOUND);
         dos.writeUTF("");
 
@@ -368,22 +362,19 @@ public final class DirectChunkEncoder {
         writeLongEntry(dos, "InhabitedTime", data.inhabitedTime());
         writeStringEntry(dos, "Status", statusKey);
 
-        // sections
         if (!writeSections(dos, data.sectionData())) {
             return false;
         }
 
-        // isLightOn (only written when lightCorrect == true)
         if (data.lightCorrect()) {
             writeByteEntry(dos, "isLightOn", (byte) 1);
         }
 
-        // block_entities
         if (!writeCompoundListEntry(dos, "block_entities", data.blockEntities())) {
             return false;
         }
 
-        // entities & carving_mask (only for PROTOCHUNK, matching SerializableChunkData.write())
+        // entities & carving_mask are PROTOCHUNK-only
         if (data.chunkStatus().getChunkType() == ChunkType.PROTOCHUNK) {
             List<CompoundTag> entities = data.entities();
             if (entities == null || !writeCompoundListEntry(dos, "entities", entities)) {
@@ -395,7 +386,6 @@ public final class DirectChunkEncoder {
             }
         }
 
-        // block_ticks & fluid_ticks
         ChunkAccess.PackedTicks packedTicks = data.packedTicks();
         if (!writeTickListEntry(dos, "block_ticks", packedTicks.blocks(), BuiltInRegistries.BLOCK,
                 BLOCK_ID_CACHE, BLOCK_ID_CACHE_SIZE)) {
@@ -406,18 +396,14 @@ public final class DirectChunkEncoder {
             return false;
         }
 
-        // PostProcessing
         writePostProcessing(dos, data.postProcessingSections());
 
-        // Heightmaps
         writeHeightmaps(dos, data.heightmaps());
 
-        // structures
         dos.writeByte(Tag.TAG_COMPOUND);
         dos.writeUTF("structures");
         data.structureData().write(dos);
 
-        // Root TAG_End
         dos.writeByte(Tag.TAG_END);
         return true;
     }
@@ -562,7 +548,7 @@ public final class DirectChunkEncoder {
             return false;
         }
 
-        // Case 1: Single-value container (ZeroBitStorage or 1-entry palette)
+        // single-value container
         if (storage instanceof ZeroBitStorage || oldSize == 1) {
             Tag singleTag = encodeEntry(oldPal.valueFor(0), isBlockState);
             if (singleTag == null) {
@@ -581,7 +567,7 @@ public final class DirectChunkEncoder {
 
         int entryCount = strategy.entryCount();
 
-        // Case 2: Fast zero-unpack path when oldSize <= 64 and every palette entry is used
+        // skip unpack if <=64 and all ids used
         if (oldSize <= 64
                 && storage instanceof SimpleBitStorage sbs
                 && isDenseLocal) {
@@ -639,12 +625,11 @@ public final class DirectChunkEncoder {
         }
         storage.unpack(buf);
 
-        // Case 3: Large or GlobalPalette (>256 entries)
         if (oldSize > 256 || oldPal instanceof GlobalPalette) {
             return writeLargeOrGlobal(dos, strategy, oldPal, buf, entryCount, scratch, isBlockState, useStrategyAccessor);
         }
 
-        // Case 4: Compact <=256 palette with possible unused entries or bit-width compaction
+        // <=256 palette, may have unused ids or fewer bits
         int[] remap = scratch.remapBuf;
         Arrays.fill(remap, 0, oldSize, 0);
         int usedCount = 0;

@@ -18,8 +18,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Map;
 import java.util.function.Consumer;
 
-// Installs pre-copied LevelChunkSection arrays on local singleplayer chunk loads, skipping
-// LevelChunkSection.read(FriendlyByteBuf) deserialization.
+// installs pre-copied sections on singleplayer
 @Mixin(LevelChunk.class)
 public abstract class LevelChunkPacketMixin {
     @Inject(

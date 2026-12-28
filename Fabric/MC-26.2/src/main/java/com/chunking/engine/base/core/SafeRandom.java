@@ -5,10 +5,7 @@ import net.minecraft.world.level.levelgen.SingleThreadedRandomSource;
 
 import java.util.function.Supplier;
 
-// Thread-safe drop-in replacement for Level.random: executes zero-overhead unsynchronized LCG steps on
-// the owning level thread and routes any off-thread access (from mods or parallel worldgen) to an
-// isolated per-thread SingleThreadedRandomSource instead of throwing Accessing LegacyRandomSource from
-// multiple threads or corrupting MarsagliaPolarGaussian.
+// owner thread unsynced; ThreadLocal off-thread
 public final class SafeRandom extends SingleThreadedRandomSource {
     private static final ThreadLocal<SingleThreadedRandomSource> FALLBACK =
             ThreadLocal.withInitial(() -> new SingleThreadedRandomSource(RandomSupport.generateUniqueSeed()));

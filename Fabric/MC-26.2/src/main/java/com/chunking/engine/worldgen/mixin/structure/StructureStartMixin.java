@@ -32,7 +32,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// Makes StructureStart.references atomic and synchronizes per-piece postProcess across chunk workers.
+// atomic references + per-piece postProcess lock
 @Mixin(StructureStart.class)
 public abstract class StructureStartMixin {
     @Shadow
@@ -61,7 +61,7 @@ public abstract class StructureStartMixin {
 
     /**
      * @author Chunking
-     * @reason Thread-safe atomic increment for StructureStart.references across parallel workers.
+     * @reason atomic references increment across workers
      */
     @Overwrite
     public void addReference() {

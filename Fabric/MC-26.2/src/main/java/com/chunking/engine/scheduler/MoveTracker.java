@@ -3,9 +3,7 @@ package com.chunking.engine.scheduler;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Tracks per-player kinematic state (position, true tick displacement velocity vector, speed, and look
-// direction) per dimension so both server chunk generation and packet sending steer ahead of fast
-// creative flight.
+// player pos and velocity per dimension for lookahead
 public final class MoveTracker {
     public static final class PlayerMotion {
         public final double x;
@@ -51,9 +49,7 @@ public final class MoveTracker {
     private final Map<Integer, double[]> lastPlayerStateById = new ConcurrentHashMap<>();
     private volatile PlayerMotion[] cachedActiveMotions = EMPTY_MOTIONS;
 
-    // Records a player's current position and derives real horizontal velocity from position delta
-    // (essential for client-controlled creative flight / fly mods where ServerPlayer deltaMovement is
-    // zero).
+    // use pos delta since creative flight zeros deltaMovement
     public PlayerMotion recordPlayerTick(
             int entityId,
             double x,
@@ -172,7 +168,6 @@ public final class MoveTracker {
         return motionsByDimension.getOrDefault(dimensionKey, EMPTY_MOTIONS);
     }
 
-    // Returns active motions in O(1) without allocating a map iterator or empty array.
     public PlayerMotion[] getAnyActiveMotions() {
         return cachedActiveMotions;
     }

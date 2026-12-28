@@ -30,7 +30,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.ArrayList;
 import java.util.List;
 
-// Token-bucket chunk sender that adapts batch size to server MSPT and sub-tick pulse rate.
+// token-bucket chunk sender tuned to server MSPT
 @Mixin(PlayerChunkSender.class)
 public abstract class PlayerChunkSenderMixin {
     private static final float MAX_HEALTHY_CHUNKS_PER_TICK = TickBudget.LIVE_REMOTE_BATCH_CAP;
@@ -186,6 +186,10 @@ public abstract class PlayerChunkSenderMixin {
             gov.recordClientWorldSections(player.level().getSectionsCount());
             double speedSq = this.chunking$vx * this.chunking$vx + this.chunking$vz * this.chunking$vz;
             float maxRate = chunking$clientMaxRate(gov, lastTickMs, speedSq);
+            int sendPct = ModConfig.CHUNK_SEND_SPEED;
+            if (sendPct != 100) {
+                maxRate = Mth.clamp(maxRate * (sendPct / 100.0F), 1.0F, MAX_LOCAL_CHUNKS_PER_TICK);
+            }
             float minRate = Math.min(maxRate, speedSq >= 16.0D ? 4.0F : (speedSq >= 0.64D ? 2.0F : 1.0F));
             long now = System.nanoTime();
             long prev = this.chunking$lastSendNs;
@@ -224,8 +228,7 @@ public abstract class PlayerChunkSenderMixin {
 
         if (clientActive) {
             gov.recordClientWorldSections(player.level().getSectionsCount());
-            // Server send quota is governed by SERVER tick health (not client per-frame packet count),
-            // because PacketProcessorMixin smoothly paces client render-thread ingestion by nanosecond timer!
+            // server MSPT only, client paces on render
             if (lastTickMs > 35.0D) {
                 scaledQuota = Math.min(scaledQuota, 6.0F);
                 adaptiveRate = Math.min(adaptiveRate, 12.0F);
@@ -253,6 +256,13 @@ public abstract class PlayerChunkSenderMixin {
         } else if (mildTick) {
             scaledQuota = Math.min(scaledQuota, 8.0F);
             adaptiveRate = Math.min(adaptiveRate, 16.0F);
+        }
+
+        int sendPct = ModConfig.CHUNK_SEND_SPEED;
+        if (sendPct != 100) {
+            float mul = sendPct / 100.0F;
+            scaledQuota = Mth.clamp(scaledQuota * mul, 1.0F, cap);
+            adaptiveRate = Mth.clamp(adaptiveRate * mul, 1.0F, cap);
         }
 
         this.desiredChunksPerTick = scaledQuota;
@@ -292,7 +302,7 @@ public abstract class PlayerChunkSenderMixin {
             rate = calmRate + t * (busyRate - calmRate);
             rate = gov.isClientRenderPipelineBusy() ? Math.min(rate, busyRate) : rate;
         }
-        // Always apply client heap-headroom & queue backpressure last so SEVERE/MILD cannot bypass it.
+        // apply backpressure last so tiers can't override
         if (gov.isHeapHeadroomSevere()) {
             rate = Math.min(rate, 2.0F);
         } else if (gov.isHeapHeadroomPressured()) {

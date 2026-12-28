@@ -11,9 +11,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-// Pure-register pre-filter for RandomSpreadStructurePlacement.isPlacementChunk eliminating per-set
-// WorldgenRandom/LegacyRandomSource/AtomicLong/ChunkPos allocations when evaluating hundreds of modded
-// StructureSets per chunk.
+// fast alloc-free check before isPlacementChunk
 @Mixin(RandomSpreadStructurePlacement.class)
 public abstract class StructurePlacementMixin extends StructurePlacement {
     @Unique

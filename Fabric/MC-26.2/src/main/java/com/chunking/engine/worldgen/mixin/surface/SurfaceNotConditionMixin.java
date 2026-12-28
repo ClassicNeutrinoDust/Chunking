@@ -11,8 +11,6 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Constant-folds SurfaceRules.not(...) when its inner condition evaluates to a known chunk-constant
-// false or true sentinel.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$NotConditionSource")
 public abstract class SurfaceNotConditionMixin {
     @Shadow

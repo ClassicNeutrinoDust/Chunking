@@ -11,8 +11,6 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// Algebraically eliminates dead TestRule branches when ifTrue is constant-false or thenRun is
-// never-matching, and unwraps TestRule when ifTrue is constant-true.
 @Mixin(targets = "net.minecraft.world.level.levelgen.SurfaceRules$TestRuleSource")
 public abstract class SurfaceTestRuleSourceMixin {
     @Shadow

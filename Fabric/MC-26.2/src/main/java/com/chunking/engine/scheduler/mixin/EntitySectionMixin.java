@@ -9,9 +9,7 @@ import org.spongepowered.asm.mixin.Mixin;
 
 import java.util.stream.Stream;
 
-// Returns a snapshot stream from EntitySection.getEntities() only while inside
-// PersistentEntitySectionManager.updateChunkStatus so modded entity callbacks that mutate
-// section membership during chunk demotion/promotion never throw ConcurrentModificationException.
+// snapshot getEntities on status change (avoid CME)
 @Mixin(EntitySection.class)
 public abstract class EntitySectionMixin<T extends EntityAccess> {
     @org.spongepowered.asm.mixin.Shadow

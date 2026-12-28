@@ -7,7 +7,7 @@ import net.minecraft.world.level.block.Block;
 import java.util.List;
 import com.chunking.engine.chunk.access.block.BlockIdAccess;
 
-// Compact long[] block-ID bitset for O(1) lock-free TagKey<Block> membership checks.
+// block-ID bitset for lock-free TagKey<Block> checks
 public final class BlockTagBits {
     private static final long[] EMPTY = new long[0];
     private static volatile int tagEpoch = 1;

@@ -20,7 +20,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import java.util.ArrayDeque;
 import java.util.concurrent.Executor;
 
-// Widens PlayerTicketTracker max distance past 32 and dispatches player tickets synchronously.
+// widens ticket dist past 32, unthrottled dispatch
 @Mixin(DistanceManager.class)
 public abstract class DistanceManagerMixin {
     @Shadow

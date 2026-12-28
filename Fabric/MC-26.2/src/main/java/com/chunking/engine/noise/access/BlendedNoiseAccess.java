@@ -1,6 +1,5 @@
 package com.chunking.engine.noise.access;
 
-// Direct unboxed evaluation bridge onto BlendedNoise.
 public interface BlendedNoiseAccess {
     double chunking$computeFast(int bx, int by, int bz);
 

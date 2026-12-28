@@ -20,7 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Thread-safe block/jigsaw caches and lazy coarse XZ spatial index on StructureTemplate.Palette.
+// cached block/jigsaw lists and lazy XZ index
 @Mixin(StructureTemplate.Palette.class)
 public abstract class StructureTemplatePaletteMixin implements TemplateGrid.Access {
     @Shadow

@@ -5,9 +5,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 
-// Thread-local chunk biome grid populated in a single AVX2 column-batch pass for wrapper
-// BiomeSource delegates (e.g. Lithostitched InjectorBiomeSource wrapping MultiNoiseBiomeSource).
-// Wrapper injectors still run unmodified while delegate.getNoiseBiome() resolves in O(1).
+// TL chunk biome grid for wrapper sources
 public final class ActiveBiomeGrid {
     private static final ThreadLocal<ActiveBiomeGrid> TL = ThreadLocal.withInitial(ActiveBiomeGrid::new);
 

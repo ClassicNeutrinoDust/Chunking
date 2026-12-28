@@ -18,12 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongArray;
 
-// 3-tier bounded per-dimension cache of recently serialized SerializableChunkData snapshots. Separates
-// tiny early-status ProtoChunk snapshots (lightProtoMap, <= STRUCTURE_REFERENCES), heavier partial
-// ProtoChunk snapshots (heavyProtoMap, BIOMES..INITIALIZE_LIGHT), and completed FULL chunk snapshots
-// (fullMap) under padded striped LRU tables with a lock-free TierHints miss fast-path. Dynamically
-// tightens cache bounds and Old Gen eviction thresholds when active client rendering is detected
-// while preserving full capacities and multi-core scalability on dedicated servers.
+// 3-tier LRU of recent chunk snapshots with miss hints
 public final class RecentChunks {
     public record Entry(SerializableChunkData data, CompletableFuture<Void> serializeDone) {}
 
@@ -531,7 +526,7 @@ public final class RecentChunks {
         }
     }
 
-    // Returns 1 if cached as FULL, -1 if cached as partial ProtoChunk, 0 if absent.
+    // 1 = FULL, -1 = partial proto, 0 = miss
     public int peekChunkType(long packedPos) {
         if (this.lightProtoTable == null && this.heavyProtoTable == null && this.fullTable == null) {
             return 0;
@@ -547,7 +542,7 @@ public final class RecentChunks {
         return 0;
     }
 
-    // Atomically moves a cached snapshot out on load (one-shot ownership).
+    // pops snapshot on load (one-shot ownership)
     public LoadResult acquireForLoad(long packedPos) {
         if (this.lightProtoTable == null && this.heavyProtoTable == null && this.fullTable == null) {
             return null;
@@ -564,7 +559,7 @@ public final class RecentChunks {
                 return new LoadResult(hit.data(), hit.serializeDone(), false);
             }
         }
-        // Fallback if a concurrent put moved this chunk to another tier between hint read and remove.
+        // fallback if another thread moved tiers mid-remove
         if (hint != TIER_FULL && this.fullTable != null) {
             Entry full = this.fullTable.remove(packedPos);
             if (full != null) {
