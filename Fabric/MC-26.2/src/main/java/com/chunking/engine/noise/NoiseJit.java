@@ -411,9 +411,10 @@ public final class NoiseJit {
                 } else {
                     for (int i = 0; i < rawBindings.length; i++) {
                         if (templateBindings[i] != null && prev[i] != rawBindings[i]
-                                && !(prev[i].getClass() == rawBindings[i].getClass()
-                                        && prev[i] instanceof Record
-                                        && prev[i].equals(rawBindings[i]))) {
+                            && !(prev[i] != null
+                                    && prev[i].getClass() == rawBindings[i].getClass()
+                                    && prev[i] instanceof Record
+                                    && prev[i].equals(rawBindings[i]))) {
                             removePending(slotIdx, kind, ord, beardEmpty);
                             ok = false;
                             break;
