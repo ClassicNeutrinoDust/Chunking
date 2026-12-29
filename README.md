@@ -7,6 +7,12 @@ Chunking is a fabric mod made to improve the chunk generation, I/O, and loading 
 
 **Important: Because Chunking works deeply with multithreaded world generation and chunk I/O, always back up your worlds before installing**
 
+**Current release line:** `2.1.2`  
+**Author:** NeutrinoDust  
+**Environment:** Client and server and singleplayer  
+**Loaders:** Fabric  
+**Required dependency:** Fabric API only
+
 ## Requirements
 
 - Minecraft 26.2
