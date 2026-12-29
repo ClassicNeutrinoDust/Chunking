@@ -36,28 +36,29 @@ If you have decent PC to run games the use JVM arg ```-XX:+UseZGC``` to run mine
 
 You can change settings in-game from **Options -> Chunking...**, by pressing `F8`, or through Mod Menu. Everything is also saved to `config/chunking.properties` (created on first launch) and can be overridden with `-Dchunking.<key>=<value>`.
 
-| Key | Default | Range | What it does |
-|---|---:|---|---|
-| `worldgen_workers` | `0` (auto) | `0-256` | CPU threads used for generating chunks. `0` picks a count based on your CPU and RAM. |
-| `adaptive_governor` | `true` | `true/false` | Paces background chunk work to keep FPS and ticks steady while playing. Bypassed during Chunky pregen. |
-| `chunk_send_speed` | `100` | `50-200` | Chunk send speed as a percentage. `100` is the balanced default. |
-| `velocity_cone_scheduler` | `true` | `true/false` | Generates and sends chunks ahead of where you're moving first. |
-| `client_fps_optimizations` | `true` | `true/false` | Extra client pacing to reduce frame spikes during fast travel. |
-| `prefer_p_cores` | `true` | `true/false` | Keeps heavier work on performance cores first on hybrid CPUs. |
-| `parallel_status_tasks` | `true` | `true/false` | Runs safe chunk generation steps concurrently across workers. |
-| `simd_noise` | `true` | `true/false` | Faster terrain noise math with vanilla output. |
-| `native_acceleration` | `true` | `true/false` | Uses bundled native AVX2/NEON libraries when available; falls back to Java otherwise. |
-| `fast_density_compiler` | `true` | `true/false` | Compiles terrain formulas in memory to speed up chunk generation. |
-| `fast_surface_rules` | `true` | `true/false` | Speeds up biome surface placement (grass, sand, stone layers). |
-| `fast_lighting` | `true` | `true/false` | Enables built-in lighting optimizations (needs restart; skipped if ScalableLux or Starlight is loaded). |
-| `fast_async_saving` | `true` | `true/false` | Writes chunk data in the background to avoid save hitches. |
-| `fast_chunk_encoder` | `true` | `true/false` | Uses a lower-allocation chunk encoder when saving; falls back to vanilla for unusual or modded data. |
-| `idle_autosave` | `true` | `true/false` | Saves a chunk during calm idle ticks so periodic autosaves are lighter. |
-| `unload_unused_poi` | `true` | `true/false` | Unloads village/POI entries when faraway chunks unload. |
-| `full_chunk_radius` | `0` (auto) | `0` or `32-64` | Max render distance allowed on the slider. `0` picks a cap based on allocated RAM. |
-| `scale_dimension_fog` | `true` | `true/false` | Scales Nether and End fog out to match your render distance (yields to Voxy/Distant Horizons). |
-| `reduce_screen_blur` | `false` | `true/false` | Turns off background blur behind in-game menus. |
-| `live_benchmark_hud` | `false` | `true/false` | Shows the live FPS/MSPT/chunk overlay on startup (`F7` toggles it in-game). |
+| Key                        |    Default | Range          | What it does                                                                                                                                                                                           |
+| -------------------------- | ---------: | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `worldgen_workers`         | `0` (auto) | `0-256`        | CPU threads used for generating chunks. `0` picks a count based on your CPU and RAM.                                                                                                                   |
+| `adaptive_governor`        |     `true` | `true/false`   | Paces background chunk work to keep FPS and ticks steady while playing. Bypassed during Chunky pregen.                                                                                                 |
+| `chunk_send_speed`         |      `100` | `50-200`       | Chunk send speed as a percentage. `100` is the balanced default.                                                                                                                                       |
+| `velocity_cone_scheduler`  |     `true` | `true/false`   | Generates and sends chunks ahead of where you're moving first.                                                                                                                                         |
+| `client_fps_optimizations` |     `true` | `true/false`   | Extra client pacing to reduce frame spikes during fast travel.                                                                                                                                         |
+| `prefer_p_cores`           |     `true` | `true/false`   | Keeps heavier work on performance cores first on hybrid CPUs.                                                                                                                                          |
+| `parallel_status_tasks`    |     `true` | `true/false`   | Runs safe chunk generation steps concurrently across workers.                                                                                                                                          |
+| `simd_noise`               |     `true` | `true/false`   | Faster terrain noise math with vanilla output.                                                                                                                                                         |
+| `native_acceleration`      |     `true` | `true/false`   | Uses bundled native AVX2/NEON libraries when available; falls back to Java otherwise.                                                                                                                  |
+| `fast_density_compiler`    |     `true` | `true/false`   | Compiles terrain formulas in memory to speed up chunk generation.                                                                                                                                      |
+| `fast_surface_rules`       |     `true` | `true/false`   | Speeds up biome surface placement (grass, sand, stone layers).                                                                                                                                         |
+| `fast_lighting`            |     `true` | `true/false`   | Enables built-in lighting optimizations (needs restart; skipped if ScalableLux or Starlight is loaded).                                                                                                |
+| `fast_async_saving`        |     `true` | `true/false`   | Writes chunk data in the background to avoid save hitches.                                                                                                                                             |
+| `fast_chunk_encoder`       |     `true` | `true/false`   | Uses a lower-allocation chunk encoder when saving; falls back to vanilla for unusual or modded data.                                                                                                   |
+| `idle_autosave`            |     `true` | `true/false`   | Saves a chunk during calm idle ticks so periodic autosaves are lighter.                                                                                                                                |
+| `unload_unused_poi`        |     `true` | `true/false`   | Unloads village/POI entries when faraway chunks unload.                                                                                                                                                |
+| `full_chunk_radius`        | `0` (auto) | `0` or `32-64` | Max render distance allowed on the slider. `0` picks a cap based on allocated RAM.                                                                                                                     |
+| `scale_dimension_fog`      |     `true` | `true/false`   | Scales Nether and End fog out to match your render distance (yields to Voxy/Distant Horizons).                                                                                                         |
+| `reduce_screen_blur`       |    `false` | `true/false`   | Turns off background blur behind in-game menus.                                                                                                                                                        |
+| `live_benchmark_hud`       |    `false` | `true/false`   | Shows the live FPS/MSPT/chunk overlay on startup (`F7` toggles it in-game).                                                                                                                            |
+| `compression_level`        |        `1` | `1-9`          | Zlib compression level for saved chunks , smaller means little higher size of world files and higher means smalleer but little reduced CPS(1 = fastest, 4 = balanced, 6 = vanilla size, 9 = smallest). |
 
 ### Commands
 

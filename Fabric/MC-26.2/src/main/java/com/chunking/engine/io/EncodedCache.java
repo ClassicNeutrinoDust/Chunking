@@ -1,5 +1,6 @@
 package com.chunking.engine.io;
 
+import com.chunking.engine.base.config.ModConfig;
 import net.minecraft.nbt.ByteArrayTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
@@ -197,7 +198,8 @@ public final class EncodedCache {
         final FastByteOut rawNbt = new FastByteOut(32768);
         final DataOutputStream rawDos = new DataOutputStream(rawNbt);
         final FastByteOut out = new FastByteOut(16384);
-        final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        int deflaterLevel = ModConfig.COMPRESSION_LEVEL;
+        final Deflater deflater = new Deflater(deflaterLevel);
         final byte[] deflateBuf = new byte[8192];
         final Cleaner.Cleanable cleanable;
 
@@ -324,6 +326,11 @@ public final class EncodedCache {
     private static byte[] deflateScratchToFrame(EncoderScratch s) {
         s.out.resetForFrame(RegionFileVersion.VERSION_DEFLATE.getId());
         s.deflater.reset();
+        int targetLevel = ModConfig.COMPRESSION_LEVEL;
+        if (s.deflaterLevel != targetLevel) {
+            s.deflater.setLevel(targetLevel);
+            s.deflaterLevel = targetLevel;
+        }
         try {
             s.deflater.setInput(s.rawNbt.rawBuf(), 0, s.rawNbt.size());
             s.deflater.finish();

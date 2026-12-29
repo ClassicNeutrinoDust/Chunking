@@ -142,6 +142,19 @@ final class ClothSettingsScreen {
                 .setSaveConsumer(val -> ModConfig.FAST_CHUNK_ENCODER = val)
                 .build());
 
+        saving.addEntry(entries.startIntSlider(Component.literal("Chunk Compression Level"), ModConfig.COMPRESSION_LEVEL, 1, 9)
+                .setDefaultValue(1)
+                .setTextGetter(val -> switch (val) {
+                    case 1 -> Component.literal("1 (Fastest)");
+                    case 4 -> Component.literal("4 (Balanced)");
+                    case 6 -> Component.literal("6 (Vanilla)");
+                    case 9 -> Component.literal("9 (Smallest)");
+                    default -> Component.literal("Level " + val);
+                })
+                .setTooltip(Component.literal("Higher levels shrink world file size at a small CPU cost during saving. Safe to change anytime on existing or new worlds."))
+                .setSaveConsumer(ModConfig::setCompressionLevel)
+                .build());
+
         saving.addEntry(entries.startBooleanToggle(Component.literal("Smart Idle Autosave"), ModConfig.IDLE_AUTOSAVE)
                 .setDefaultValue(true)
                 .setTooltip(Component.literal("Quietly saves a chunk during calm idle moments so big autosaves feel smoother."))

@@ -13,10 +13,11 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-// fallback without Cloth - don't import Cloth here
+// fallback without Cloth - don't import Cloth here please :)
 public final class SettingsScreen extends Screen {
     private static final int[] RENDER_DISTANCE_STEPS = {0, 32, 40, 48, 56, 64};
     private static final int[] SEND_SPEED_STEPS = {50, 75, 100, 125, 150, 200};
+    private static final int[] COMPRESSION_STEPS = {1, 3, 4, 6, 9};
 
     private final Screen parent;
     private final int initialWorkers;
@@ -31,6 +32,7 @@ public final class SettingsScreen extends Screen {
     private boolean extraFpsSmoothing;
     private boolean fastSaving;
     private boolean fastChunkEncoder;
+    private int compressionLevel;
     private boolean idleAutosave;
     private boolean unloadUnusedPoi;
     private boolean fastTerrainMath;
@@ -52,6 +54,7 @@ public final class SettingsScreen extends Screen {
         this.extraFpsSmoothing = ModConfig.CLIENT_FPS_OPTIMIZATIONS;
         this.fastSaving = ModConfig.FAST_ASYNC_SAVING;
         this.fastChunkEncoder = ModConfig.FAST_CHUNK_ENCODER;
+        this.compressionLevel = ModConfig.COMPRESSION_LEVEL;
         this.idleAutosave = ModConfig.IDLE_AUTOSAVE;
         this.unloadUnusedPoi = ModConfig.UNLOAD_UNUSED_POI;
         this.fastTerrainMath = ModConfig.SIMD_NOISE;
@@ -124,6 +127,16 @@ public final class SettingsScreen extends Screen {
         return Component.literal("Threads: " + configured);
     }
 
+    private static Component compressionLabel(int level) {
+        return switch (level) {
+            case 1 -> Component.literal("Compression: 1 (Fast)");
+            case 4 -> Component.literal("Compression: 4 (Bal)");
+            case 6 -> Component.literal("Compression: 6 (Van)");
+            case 9 -> Component.literal("Compression: 9 (Min)");
+            default -> Component.literal("Compression: " + level);
+        };
+    }
+
     private static Component toggleLabel(String name, boolean on) {
         return Component.literal(name + ": " + (on ? "ON" : "OFF"));
     }
@@ -139,8 +152,8 @@ public final class SettingsScreen extends Screen {
         int colW = 160;
         int leftX = this.width / 2 - colW - 4;
         int rightX = this.width / 2 + 4;
-        int topY = Math.max(36, this.height / 6);
-        int rowH = 24;
+        int topY = Math.max(28, this.height / 6 - 6);
+        int rowH = 22;
         int maxWorkers = maxWorkerChoices();
 
         addRenderableWidget(Button.builder(
@@ -231,6 +244,11 @@ public final class SettingsScreen extends Screen {
                 this.unloadUnusedPoi = !this.unloadUnusedPoi;
                 btn.setMessage(toggleLabel("Free Village Mem", this.unloadUnusedPoi));
             }).bounds(rightX, r0 + rowH * 3, colW, 20).build());
+
+            addRenderableWidget(Button.builder(compressionLabel(this.compressionLevel), btn -> {
+                this.compressionLevel = nextStep(COMPRESSION_STEPS, this.compressionLevel);
+                btn.setMessage(compressionLabel(this.compressionLevel));
+            }).bounds(this.width / 2 - 80, r0 + rowH * 4, 160, 20).build());
         }
 
         addRenderableWidget(Button.builder(Component.literal("Reset Defaults"), btn -> {
@@ -240,6 +258,7 @@ public final class SettingsScreen extends Screen {
             this.extraFpsSmoothing = true;
             this.fastSaving = true;
             this.fastChunkEncoder = true;
+            this.compressionLevel = 1;
             this.idleAutosave = true;
             this.unloadUnusedPoi = true;
             this.fastTerrainMath = true;
@@ -251,9 +270,9 @@ public final class SettingsScreen extends Screen {
             this.clearMenuBg = false;
             this.liveHudOnLaunch = false;
             rebuildWidgets();
-        }).bounds(this.width / 2 - 75, r0 + rowH * 4 + 4, 150, 20).build());
+        }).bounds(this.width / 2 - 75, r0 + rowH * 5 + 2, 150, 20).build());
 
-        int bottomY = Math.min(this.height - 28, r0 + rowH * 5 + 14);
+        int bottomY = Math.min(this.height - 26, r0 + rowH * 6 + 16);
         addRenderableWidget(Button.builder(Component.literal("Done"), btn -> {
             saveAndApply();
             onClose();
@@ -268,6 +287,7 @@ public final class SettingsScreen extends Screen {
         ModConfig.CLIENT_FPS_OPTIMIZATIONS = this.extraFpsSmoothing;
         ModConfig.FAST_ASYNC_SAVING = this.fastSaving;
         ModConfig.FAST_CHUNK_ENCODER = this.fastChunkEncoder;
+        ModConfig.setCompressionLevel(this.compressionLevel);
         ModConfig.IDLE_AUTOSAVE = this.idleAutosave;
         ModConfig.UNLOAD_UNUSED_POI = this.unloadUnusedPoi;
         ModConfig.SIMD_NOISE = this.fastTerrainMath;
@@ -296,7 +316,7 @@ public final class SettingsScreen extends Screen {
         super.extractRenderState(graphics, mouseX, mouseY, a);
         graphics.centeredText(this.font, this.title, this.width / 2, 14, 0xFFFFFFFF);
         if (needsRestart()) {
-            int msgY = Math.min(this.height - 44, Math.max(36, this.height / 6) + 24 * 5 + 2);
+            int msgY = Math.min(this.height - 42, Math.max(28, this.height / 6 - 6) + 24 + 22 * 5 + 24);
             graphics.centeredText(
                     this.font,
                     Component.literal("Restart Minecraft to apply thread, lighting, or render changes."),

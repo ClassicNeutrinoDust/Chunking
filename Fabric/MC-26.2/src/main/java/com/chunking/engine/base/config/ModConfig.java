@@ -33,6 +33,7 @@ public final class ModConfig {
     public static volatile boolean ADAPTIVE_GOVERNOR;
     public static volatile boolean FAST_ASYNC_SAVING;
     public static volatile boolean FAST_CHUNK_ENCODER;
+    public static volatile int COMPRESSION_LEVEL = 1;    
     public static volatile boolean IDLE_AUTOSAVE;
     public static volatile boolean UNLOAD_UNUSED_POI;
     public static volatile boolean LIVE_BENCHMARK_HUD;
@@ -76,6 +77,7 @@ public final class ModConfig {
         ADAPTIVE_GOVERNOR = bool("chunking.adaptive_governor", "adaptive_governor", true);
         FAST_ASYNC_SAVING = bool("chunking.fast_async_saving", "fast_async_saving", true);
         FAST_CHUNK_ENCODER = bool("chunking.fast_chunk_encoder", "fast_chunk_encoder", true);
+        setCompressionLevel(integer("chunking.compression_level", "compression_level", 1, 1, 9));
         IDLE_AUTOSAVE = bool("chunking.idle_autosave", "idle_autosave", true);
         UNLOAD_UNUSED_POI = bool("chunking.unload_unused_poi", "unload_unused_poi", true);
         LIVE_BENCHMARK_HUD = bool("chunking.live_benchmark_hud", "live_benchmark_hud", false);
@@ -92,6 +94,10 @@ public final class ModConfig {
 
     public static void setChunkSendSpeed(int pct) {
         CHUNK_SEND_SPEED = Math.max(50, Math.min(200, pct));
+    }
+
+    public static void setCompressionLevel(int level) {
+        COMPRESSION_LEVEL = Math.max(1, Math.min(9, level));
     }
 
     public static void setConfiguredFullChunkRadius(int configured) {
@@ -256,6 +262,9 @@ public final class ModConfig {
                 + "# Uses a lighter way of packing chunk data when saving to cut RAM spikes.\n"
                 + "# Automatically falls back to vanilla saving for special or modded chunk data.\n"
                 + "fast_chunk_encoder=" + FAST_CHUNK_ENCODER + "\n\n"
+                + "# Zlib compression level for saved chunks (1 = fastest, 4 = balanced, 6 = vanilla size, 9 = smallest).\n"
+                + "# Safe to change anytime on existing or new worlds; applies immediately to newly saved chunks.\n"
+                + "compression_level=" + COMPRESSION_LEVEL + "\n\n"
                 + "# Quietly saves a chunk during calm idle moments so big autosaves hurt less.\n"
                 + "idle_autosave=" + IDLE_AUTOSAVE + "\n\n"
                 + "# Frees up village/POI memory when faraway chunks unload.\n"

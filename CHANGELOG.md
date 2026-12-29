@@ -15,3 +15,7 @@
 
 - fix: potential NullPointerException when validating modded density functions in NoiseJit.
 - fix: -Dchunking.p_core_mode=p_then_any JVM Arg being ignored on clients
+
+## 2.1.2-MC-26.2-BETA
+
+- add: added a config to change zlib compression level from 1 to 9

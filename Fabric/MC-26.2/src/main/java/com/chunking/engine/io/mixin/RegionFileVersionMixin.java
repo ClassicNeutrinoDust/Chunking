@@ -1,5 +1,6 @@
 package com.chunking.engine.io.mixin;
 
+import com.chunking.engine.base.config.ModConfig;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -18,7 +19,7 @@ public abstract class RegionFileVersionMixin {
     @Inject(method = "wrap(Ljava/io/OutputStream;)Ljava/io/OutputStream;", at = @At("HEAD"), cancellable = true)
     private void chunking$fastDeflateOutputWrap(OutputStream out, CallbackInfoReturnable<OutputStream> cir) {
         if ((Object) this == RegionFileVersion.VERSION_DEFLATE) {
-            Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+            Deflater deflater = new Deflater(ModConfig.COMPRESSION_LEVEL);
             DeflaterOutputStream compressed = new DeflaterOutputStream(out, deflater, 4096) {
                 private boolean ended;
 
