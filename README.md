@@ -3,7 +3,7 @@
 
 # What is Chunking?
 
-Chunking is a fabric mod made to improve the chunk generation, I/O, and loading performance of Minecraft 26.2. This is achieved by taking advantage of multiple CPU cores in parallel, compiling hot worldgen paths, and pacing live chunk streaming so gameplay stays responsive.It is made as superfast alternative to C2ME engine(you can view benchmarks below) and perform faster on low number of threads and with smoother MSPT and FPS.
+Chunking is a fabric mod made to improve the chunk generation, I/O, and loading performance of Minecraft 26.2. This is achieved by taking advantage of multiple CPU cores in parallel, compiling hot worldgen paths, and pacing live chunk streaming so gameplay stays responsive.It is made as superfast alternative to C2ME engine(you can view benchmarks in benchmark folder) and perform faster on low number of threads and with smoother MSPT and FPS.
 
 **Important: Because Chunking works deeply with multithreaded world generation and chunk I/O, always back up your worlds before installing**
 
