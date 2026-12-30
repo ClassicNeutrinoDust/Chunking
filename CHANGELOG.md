@@ -19,3 +19,7 @@
 ## 2.1.2-MC-26.2-BETA
 
 - add: added a config to change zlib compression level from 1 to 9
+
+## 2.1.3-MC-26.2-BETA (work in progress)
+
+- refactor: added McCompat/McClientCompat shims and sync core utils
