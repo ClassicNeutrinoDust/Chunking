@@ -32,9 +32,7 @@ public final class ChunkingMod implements ModInitializer {
         com.chunking.engine.io.SectionWriter.clearSessionCaches();
         com.chunking.engine.worldgen.structure.FastStructureDataFix.clearSessionCaches();
         com.chunking.engine.io.SectionReader.clearSessionCaches();
-        com.chunking.engine.worldgen.surface.FastSurface.clearSessionCaches();
-        com.chunking.engine.noise.JitSupport.clearSessionCaches();
-        com.chunking.engine.noise.NoiseJit.clearSessionCaches();
+        com.chunking.engine.version.McCompat.clearVersionWorldgenCaches();
     }
 
     @Override
@@ -57,7 +55,7 @@ public final class ChunkingMod implements ModInitializer {
         ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) -> {
             if (success) {
                 com.chunking.engine.chunk.BlockTagBits.invalidateTagCache();
-                com.chunking.engine.noise.NoiseJit.clearSessionCaches();
+                com.chunking.engine.version.McCompat.onDataPackReload();
             }
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {

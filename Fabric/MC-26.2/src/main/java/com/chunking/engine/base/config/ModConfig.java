@@ -33,7 +33,7 @@ public final class ModConfig {
     public static volatile boolean ADAPTIVE_GOVERNOR;
     public static volatile boolean FAST_ASYNC_SAVING;
     public static volatile boolean FAST_CHUNK_ENCODER;
-    public static volatile int COMPRESSION_LEVEL = 1;    
+    public static volatile int COMPRESSION_LEVEL = 1;
     public static volatile boolean IDLE_AUTOSAVE;
     public static volatile boolean UNLOAD_UNUSED_POI;
     public static volatile boolean LIVE_BENCHMARK_HUD;

@@ -29,11 +29,11 @@ public final class ChunkingClientMod implements ClientModInitializer {
             return;
         }
         KeyMapping toggleHudKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.chunking.toggle_hud", InputConstants.Type.KEYSYM, InputConstants.KEY_F7, KEY_CATEGORY));
+                "key.chunking.toggle_hud", com.chunking.engine.version.McClientCompat.keyboardInputType(), InputConstants.KEY_F7, KEY_CATEGORY));
         KeyMapping openSettingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.chunking.open_settings", InputConstants.Type.KEYSYM, InputConstants.KEY_F8, KEY_CATEGORY));
+                "key.chunking.open_settings", com.chunking.engine.version.McClientCompat.keyboardInputType(), InputConstants.KEY_F8, KEY_CATEGORY));
         KeyMapping resetHudKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.chunking.reset_hud", InputConstants.Type.KEYSYM, InputConstants.KEY_F9, KEY_CATEGORY));
+                "key.chunking.reset_hud", com.chunking.engine.version.McClientCompat.keyboardInputType(), InputConstants.KEY_F9, KEY_CATEGORY));
 
         DebugHud.setVisible(ModConfig.LIVE_BENCHMARK_HUD);
         DebugHud.setKeyMappings(toggleHudKey, resetHudKey);

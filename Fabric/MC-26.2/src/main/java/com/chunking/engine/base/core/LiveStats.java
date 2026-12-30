@@ -8,6 +8,7 @@ import com.chunking.engine.scheduler.MoveTracker;
 
 import java.util.Arrays;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.DoubleConsumer;
 
 public final class LiveStats {
     private static final LiveStats INSTANCE = new LiveStats();
@@ -94,6 +95,7 @@ public final class LiveStats {
     private double cachedFps01PctLow = 0.0D;
 
     private final Snapshot cachedSnapshot = new Snapshot();
+    private volatile DoubleConsumer frameSink;
 
     private LiveStats() {}
 
@@ -113,6 +115,30 @@ public final class LiveStats {
 
     public long totalServerChunksSent() {
         return serverSends.sum();
+    }
+
+    public long totalClientChunksLoaded() {
+        return clientLoads.sum();
+    }
+
+    public long totalFeaturesCompleted() {
+        return featureDone.sum();
+    }
+
+    public long totalNoiseCompleted() {
+        return noiseDone.sum();
+    }
+
+    public long totalSurfaceCompleted() {
+        return surfaceDone.sum();
+    }
+
+    public long totalBiomesCompleted() {
+        return biomesDone.sum();
+    }
+
+    public void setFrameSink(DoubleConsumer sink) {
+        this.frameSink = sink;
     }
 
     public void recordStageCompleted(StageTimer.Stage stage) {
@@ -145,6 +171,10 @@ public final class LiveStats {
         }
         if (dtMs > 5000.0D) {
             dtMs = 5000.0D;
+        }
+        DoubleConsumer sink = this.frameSink;
+        if (sink != null) {
+            sink.accept(dtMs);
         }
         this.frameRingMs[this.frameWriteIdx] = dtMs;
         this.frameWriteIdx = (this.frameWriteIdx + 1) & FRAME_RING_MASK;

@@ -13,7 +13,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-// fallback without Cloth - don't import Cloth here please :)
+// fallback without Cloth - don't import Cloth here
 public final class SettingsScreen extends Screen {
     private static final int[] RENDER_DISTANCE_STEPS = {0, 32, 40, 48, 56, 64};
     private static final int[] SEND_SPEED_STEPS = {50, 75, 100, 125, 150, 200};
