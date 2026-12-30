@@ -27,6 +27,11 @@ on:
         required: false
         type: boolean
         default: false
+      force_modrinth:
+        description: 'Upload to Modrinth even if the GitHub release already exists (use after a failed upload)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: build-and-release-${{ github.ref }}
@@ -109,6 +114,22 @@ jobs:
             *) echo "::error::curseforge_release_type must be release, beta or alpha."; exit 1 ;;
           esac
 
+          CF_DEPENDENCIES="$(prop curseforge_required_dependencies)"
+          MR_PROJECT_ID="$(prop modrinth_project_id)"
+          MR_DEPENDENCIES="$(prop modrinth_required_dependencies)"
+          if [ -z "$MR_DEPENDENCIES" ]; then
+            MR_DEPENDENCIES="$CF_DEPENDENCIES"
+          fi
+          MR_RELEASE_TYPE="$(prop modrinth_release_type)"
+          MR_RELEASE_TYPE="${MR_RELEASE_TYPE,,}"
+          if [ -z "$MR_RELEASE_TYPE" ]; then
+            MR_RELEASE_TYPE="$CF_RELEASE_TYPE"
+          fi
+          case "$MR_RELEASE_TYPE" in
+            release|beta|alpha) ;;
+            *) echo "::error::modrinth_release_type must be release, beta or alpha."; exit 1 ;;
+          esac
+
           {
             echo "dir=$PROJECT_DIR"
             echo "version=$MOD_VERSION"
@@ -119,10 +140,13 @@ jobs:
             echo "mc_version=$MC_VERSION"
             echo "cf_project_id=$(prop curseforge_project_id)"
             echo "cf_environments=$(prop curseforge_environments)"
-            echo "cf_dependencies=$(prop curseforge_required_dependencies)"
+            echo "cf_dependencies=$CF_DEPENDENCIES"
             echo "cf_release_type=$CF_RELEASE_TYPE"
+            echo "mr_project_id=$MR_PROJECT_ID"
+            echo "mr_dependencies=$MR_DEPENDENCIES"
+            echo "mr_release_type=$MR_RELEASE_TYPE"
           } >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | MC: $MC_VERSION | Tag: $TAG | CurseForge: $CF_RELEASE_TYPE"
+          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | MC: $MC_VERSION | Tag: $TAG | CurseForge: $CF_RELEASE_TYPE | Modrinth: ${MR_PROJECT_ID:-unset} ($MR_RELEASE_TYPE)"
 
       - name: Check existing release
         id: check
@@ -132,6 +156,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           UPDATE_EXISTING: ${{ inputs.update_existing || false }}
           FORCE_CURSEFORGE: ${{ inputs.force_curseforge || false }}
+          FORCE_MODRINTH: ${{ inputs.force_modrinth || false }}
+          MR_PROJECT_ID: ${{ steps.meta.outputs.mr_project_id }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             EXISTS="true"
@@ -153,9 +179,22 @@ jobs:
             CURSEFORGE="false"
           fi
 
+          # Modrinth gets new versions only; skip cleanly until modrinth_project_id is set
+          if [ -n "$MR_PROJECT_ID" ] && { [ "$EXISTS" = "false" ] || [ "$FORCE_MODRINTH" = "true" ]; }; then
+            MODRINTH="true"
+          elif [ "$FORCE_MODRINTH" = "true" ]; then
+            MODRINTH="true"
+          else
+            MODRINTH="false"
+            if [ -z "$MR_PROJECT_ID" ]; then
+              echo "Skipping Modrinth upload: modrinth_project_id is not set in gradle.properties yet."
+            fi
+          fi
+
           echo "exists=$EXISTS" >> "$GITHUB_OUTPUT"
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
           echo "curseforge=$CURSEFORGE" >> "$GITHUB_OUTPUT"
+          echo "modrinth=$MODRINTH" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 25
         uses: actions/setup-java@v4
@@ -190,7 +229,7 @@ jobs:
           if-no-files-found: error
 
       - name: Extract latest changelog entry
-        if: steps.check.outputs.should_release == 'true' || steps.check.outputs.curseforge == 'true'
+        if: steps.check.outputs.should_release == 'true' || steps.check.outputs.curseforge == 'true' || steps.check.outputs.modrinth == 'true'
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.meta.outputs.dir }}
@@ -322,6 +361,88 @@ jobs:
           print(f"MC {env['MC_VERSION']} | {env['LOADER']} | Java {env['JAVA_VERSION']} | {environments} | {env['CF_RELEASE_TYPE']}")
           PYEOF
 
+      - name: Prepare Modrinth metadata
+        if: steps.check.outputs.modrinth == 'true'
+        shell: bash
+        env:
+          MR_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MR_PROJECT_ID: ${{ steps.meta.outputs.mr_project_id }}
+          MR_DEPENDENCIES: ${{ steps.meta.outputs.mr_dependencies }}
+          MR_RELEASE_TYPE: ${{ steps.meta.outputs.mr_release_type }}
+          MC_VERSION: ${{ steps.meta.outputs.mc_version }}
+          MOD_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          env = os.environ
+          if not env["MR_TOKEN"]:
+              fail("Repository secret MODRINTH_TOKEN is missing.")
+          if not env["MR_PROJECT_ID"]:
+              fail("modrinth_project_id is missing in gradle.properties.")
+          if not env["MC_VERSION"]:
+              fail("minecraft_version is missing in gradle.properties.")
+
+          headers = {
+              "Authorization": env["MR_TOKEN"],
+              "User-Agent": "ClassicNeutrinoDust/Chunking/github-actions",
+          }
+
+          def api(path):
+              req = urllib.request.Request(f"https://api.modrinth.com/v2/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      return json.load(resp)
+              except urllib.error.HTTPError as e:
+                  fail(f"Modrinth API GET /{path} failed (HTTP {e.code}).")
+
+          project = api(f"project/{urllib.parse.quote(env['MR_PROJECT_ID'], safe='')}")
+          project_id = project.get("id")
+          if not project_id:
+              fail(f"Could not resolve Modrinth project '{env['MR_PROJECT_ID']}'.")
+
+          game_versions = api("tag/game_version")
+          if not any(v.get("version") == env["MC_VERSION"] for v in game_versions):
+              fail(f"Modrinth has no game version '{env['MC_VERSION']}'.")
+
+          deps = []
+          for dep in [d.strip() for d in env["MR_DEPENDENCIES"].split(",") if d.strip()]:
+              dep_proj = api(f"project/{urllib.parse.quote(dep, safe='')}")
+              dep_id = dep_proj.get("id")
+              if not dep_id:
+                  fail(f"Could not resolve Modrinth dependency '{dep}'.")
+              deps.append({"project_id": dep_id, "dependency_type": "required"})
+
+          metadata = {
+              "name": env["RELEASE_NAME"],
+              "version_number": env["MOD_VERSION"],
+              "changelog": Path("release_notes.md").read_text(encoding="utf-8"),
+              "dependencies": deps,
+              "game_versions": [env["MC_VERSION"]],
+              "version_type": env["MR_RELEASE_TYPE"],
+              "loaders": ["fabric"],
+              "featured": True,
+              "status": "listed",
+              "project_id": project_id,
+              "file_parts": ["file"],
+              "primary_file": "file",
+          }
+
+          Path("mr_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+          print(f"Modrinth project={project_id} | MC {env['MC_VERSION']} | fabric | {env['MR_RELEASE_TYPE']} | deps={len(deps)}")
+          PYEOF
+
       - name: Create or update GitHub Release
         if: steps.check.outputs.should_release == 'true'
         shell: bash
@@ -370,5 +491,25 @@ jobs:
           echo
           if [ "$HTTP_CODE" != "200" ]; then
             echo "::error::CurseForge upload failed (HTTP $HTTP_CODE). Fix the cause, then run the workflow manually with force_curseforge checked."
+            exit 1
+          fi
+
+      - name: Upload to Modrinth
+        if: steps.check.outputs.modrinth == 'true'
+        shell: bash
+        env:
+          MR_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          JAR_PATH: ${{ steps.build.outputs.jar_path }}
+        run: |
+          HTTP_CODE="$(curl -sS -o mr_response.json -w '%{http_code}' \
+            -H "Authorization: $MR_TOKEN" \
+            -H "User-Agent: ClassicNeutrinoDust/Chunking/github-actions" \
+            -F "data=<mr_metadata.json" \
+            -F "file=@$JAR_PATH" \
+            "https://api.modrinth.com/v2/version")"
+          cat mr_response.json
+          echo
+          if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "201" ]; then
+            echo "::error::Modrinth upload failed (HTTP $HTTP_CODE). Fix the cause, then run the workflow manually with force_modrinth checked."
             exit 1
           fi
