@@ -10,6 +10,10 @@ on:
       - '**/src/main/native/**'
   workflow_dispatch:
 
+concurrency:
+  group: build-natives-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-natives:
     strategy:
