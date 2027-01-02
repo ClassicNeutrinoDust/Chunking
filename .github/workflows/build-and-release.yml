@@ -10,6 +10,8 @@ on:
       - 'Benchmarks/**'
       - '.gitignore'
       - '.gitattributes'
+      - '.github/workflows/**'
+      - '**/src/main/native/**'
   workflow_dispatch:
     inputs:
       update_existing:
@@ -86,6 +88,10 @@ jobs:
           MOD_VERSION="$(prop mod_version)"
           ARCHIVES_NAME="$(prop archives_base_name)"
           MC_VERSION="$(prop minecraft_version)"
+          MC_VERSIONS="$(prop minecraft_versions)"
+          if [ -z "$MC_VERSIONS" ]; then
+            MC_VERSIONS="$MC_VERSION"
+          fi
           if [ -z "$MOD_VERSION" ]; then
             echo "::error::mod_version is missing in $PROPS_FILE"
             exit 1
@@ -138,6 +144,7 @@ jobs:
             echo "release_name=$RELEASE_NAME"
             echo "prerelease=$PRERELEASE"
             echo "mc_version=$MC_VERSION"
+            echo "mc_versions=$MC_VERSIONS"
             echo "cf_project_id=$(prop curseforge_project_id)"
             echo "cf_environments=$(prop curseforge_environments)"
             echo "cf_dependencies=$CF_DEPENDENCIES"
@@ -146,7 +153,7 @@ jobs:
             echo "mr_dependencies=$MR_DEPENDENCIES"
             echo "mr_release_type=$MR_RELEASE_TYPE"
           } >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | MC: $MC_VERSION | Tag: $TAG | CurseForge: $CF_RELEASE_TYPE | Modrinth: ${MR_PROJECT_ID:-unset} ($MR_RELEASE_TYPE)"
+          echo "Project: $PROJECT_DIR | Version: $MOD_VERSION | MC: $MC_VERSIONS | Tag: $TAG | CurseForge: $CF_RELEASE_TYPE | Modrinth: ${MR_PROJECT_ID:-unset} ($MR_RELEASE_TYPE)"
 
       - name: Check existing release
         id: check
@@ -293,6 +300,7 @@ jobs:
           CF_DEPENDENCIES: ${{ steps.meta.outputs.cf_dependencies }}
           CF_RELEASE_TYPE: ${{ steps.meta.outputs.cf_release_type }}
           MC_VERSION: ${{ steps.meta.outputs.mc_version }}
+          MC_VERSIONS: ${{ steps.meta.outputs.mc_versions }}
           JAVA_VERSION: '25'
           LOADER: 'Fabric'
           RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
@@ -313,7 +321,8 @@ jobs:
               fail("Repository secret CURSEFORGE_TOKEN is missing.")
           if not env["CF_PROJECT_ID"].isdigit():
               fail("curseforge_project_id (a number) is missing in gradle.properties.")
-          if not env["MC_VERSION"]:
+          mc_versions = [v.strip() for v in (env.get("MC_VERSIONS") or env["MC_VERSION"]).split(",") if v.strip()]
+          if not mc_versions:
               fail("minecraft_version is missing in gradle.properties.")
 
           def api(path):
@@ -338,8 +347,7 @@ jobs:
               return found[0]
 
           environments = [e.strip() for e in (env["CF_ENVIRONMENTS"] or "client,server").split(",") if e.strip()]
-          ids = [
-              version_id(env["MC_VERSION"], "minecraft-"),
+          ids = [version_id(v, "minecraft-") for v in mc_versions] + [
               version_id(env["LOADER"], "modloader"),
               version_id(f"Java {env['JAVA_VERSION']}", "java"),
           ] + [version_id(e, "environment") for e in environments]
@@ -358,7 +366,7 @@ jobs:
               }
 
           Path("cf_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
-          print(f"MC {env['MC_VERSION']} | {env['LOADER']} | Java {env['JAVA_VERSION']} | {environments} | {env['CF_RELEASE_TYPE']}")
+          print(f"MC {','.join(mc_versions)} | {env['LOADER']} | Java {env['JAVA_VERSION']} | {environments} | {env['CF_RELEASE_TYPE']}")
           PYEOF
 
       - name: Prepare Modrinth metadata
@@ -370,6 +378,7 @@ jobs:
           MR_DEPENDENCIES: ${{ steps.meta.outputs.mr_dependencies }}
           MR_RELEASE_TYPE: ${{ steps.meta.outputs.mr_release_type }}
           MC_VERSION: ${{ steps.meta.outputs.mc_version }}
+          MC_VERSIONS: ${{ steps.meta.outputs.mc_versions }}
           MOD_VERSION: ${{ steps.meta.outputs.version }}
           RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
         run: |
@@ -391,7 +400,8 @@ jobs:
               fail("Repository secret MODRINTH_TOKEN is missing.")
           if not env["MR_PROJECT_ID"]:
               fail("modrinth_project_id is missing in gradle.properties.")
-          if not env["MC_VERSION"]:
+          mc_versions = [v.strip() for v in (env.get("MC_VERSIONS") or env["MC_VERSION"]).split(",") if v.strip()]
+          if not mc_versions:
               fail("minecraft_version is missing in gradle.properties.")
 
           headers = {
@@ -413,8 +423,10 @@ jobs:
               fail(f"Could not resolve Modrinth project '{env['MR_PROJECT_ID']}'.")
 
           game_versions = api("tag/game_version")
-          if not any(v.get("version") == env["MC_VERSION"] for v in game_versions):
-              fail(f"Modrinth has no game version '{env['MC_VERSION']}'.")
+          available_versions = {v.get("version") for v in game_versions}
+          for mv in mc_versions:
+              if mv not in available_versions:
+                  fail(f"Modrinth has no game version '{mv}'.")
 
           deps = []
           for dep in [d.strip() for d in env["MR_DEPENDENCIES"].split(",") if d.strip()]:
@@ -429,7 +441,7 @@ jobs:
               "version_number": env["MOD_VERSION"],
               "changelog": Path("release_notes.md").read_text(encoding="utf-8"),
               "dependencies": deps,
-              "game_versions": [env["MC_VERSION"]],
+              "game_versions": mc_versions,
               "version_type": env["MR_RELEASE_TYPE"],
               "loaders": ["fabric"],
               "featured": True,
@@ -440,7 +452,7 @@ jobs:
           }
 
           Path("mr_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
-          print(f"Modrinth project={project_id} | MC {env['MC_VERSION']} | fabric | {env['MR_RELEASE_TYPE']} | deps={len(deps)}")
+          print(f"Modrinth project={project_id} | MC {','.join(mc_versions)} | fabric | {env['MR_RELEASE_TYPE']} | deps={len(deps)}")
           PYEOF
 
       - name: Create or update GitHub Release
