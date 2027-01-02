@@ -36,10 +36,10 @@ jobs:
             output: src/main/resources/natives/linux-aarch64/libchunking_neon.so
             toolchain: gcc-arm64
           - name: macos-aarch64
-            os: macos-latest
+            os: ubuntu-latest
             source: src/main/native/chunking_neon.cpp
             output: src/main/resources/natives/macos-aarch64/libchunking_neon.dylib
-            toolchain: clang-arm64
+            toolchain: zig-macos-arm64
 
     runs-on: ${{ matrix.os }}
 
@@ -99,14 +99,21 @@ jobs:
             "${{ matrix.source }}" -o "${{ matrix.output }}"
           strip --strip-unneeded "${{ matrix.output }}"
 
-      - name: Build macos-aarch64 (Clang ARM64)
-        if: matrix.toolchain == 'clang-arm64'
+      - name: Setup Zig (macos-aarch64)
+        if: matrix.toolchain == 'zig-macos-arm64'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.14.0'
+
+      - name: Build macos-aarch64 (Zig Clang ARM64)
+        if: matrix.toolchain == 'zig-macos-arm64'
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
           mkdir -p "$(dirname "${{ matrix.output }}")"
-          clang++ -O3 -std=c++17 -arch arm64 -ffp-contract=off -fno-exceptions -fno-rtti -shared -fPIC \
+          zig c++ -target aarch64-macos -O3 -std=c++17 -ffp-contract=off -fno-exceptions -fno-rtti -shared -fPIC \
+            -Wl,-install_name,@rpath/libchunking_neon.dylib \
             "${{ matrix.source }}" -o "${{ matrix.output }}"
-          strip -x "${{ matrix.output }}"
+          file "${{ matrix.output }}"
 
       - name: Upload native artifact
         uses: actions/upload-artifact@v4
