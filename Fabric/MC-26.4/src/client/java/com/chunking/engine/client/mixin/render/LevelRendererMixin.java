@@ -1,0 +1,285 @@
+package com.chunking.engine.client.mixin.render;
+
+import com.chunking.engine.client.ClientRuntime;
+import com.chunking.engine.client.access.LevelRendererVisibleAccess;
+import com.chunking.engine.base.MixinPlugin;
+import com.chunking.engine.scheduler.FrameGuard;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.resource.GraphicsResourceAllocator;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.PrioritizeChunkUpdates;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.chunk.RenderSectionRegion;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.state.OptionsRenderState;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import org.objectweb.asm.Opcodes;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
+// sets budget, defers sync compiles; keeps draw passes
+@Mixin(LevelRenderer.class)
+public abstract class LevelRendererMixin implements LevelRendererVisibleAccess {
+    @Unique
+    private int chunking$visibleVersion;
+
+    @Override
+    public int chunking$visibleVersion() {
+        return this.chunking$visibleVersion;
+    }
+
+    @Inject(method = "clearVisibleSections", at = @At("HEAD"), require = 0)
+    private void chunking$bumpVisibleVersion(CallbackInfo ci) {
+        this.chunking$visibleVersion++;
+    }
+    @Unique
+    private long chunking$syncCompileDeadlineNs;
+
+    @Unique
+    private int chunking$syncCompilesThisFrame;
+
+    @Unique
+    private int chunking$maxSyncCompilesThisFrame;
+
+    @Unique
+    private static boolean chunking$renderThreadPinned;
+
+    @Unique
+    private boolean chunking$boostedRenderPriority;
+
+    @Unique
+    private boolean chunking$gpuProbed;
+
+    @Unique
+    private static volatile boolean chunking$irisProbeInit;
+
+    @Unique
+    private static volatile VarHandle chunking$irisShadowActiveHandle;
+
+    @Unique
+    private static boolean chunking$isIrisShadowPass() {
+        if (!MixinPlugin.isIrisLoaded()) {
+            return false;
+        }
+        if (!chunking$irisProbeInit) {
+            chunking$irisProbeInit = true;
+            try {
+                Class<?> sr = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer");
+                chunking$irisShadowActiveHandle = MethodHandles.lookup().findStaticVarHandle(sr, "ACTIVE", boolean.class);
+            } catch (Throwable ignored) {
+                chunking$irisShadowActiveHandle = null;
+            }
+        }
+        VarHandle h = chunking$irisShadowActiveHandle;
+        if (h != null) {
+            try {
+                return (boolean) h.get();
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    @Inject(method = "compileSections", at = @At("HEAD"), require = 0)
+    private void chunking$beginCompileSectionsFrame(CameraRenderState cameraRenderState, CallbackInfo ci) {
+        if (MixinPlugin.isSodiumLoaded() || MixinPlugin.isVulkanModLoaded()) {
+            return;
+        }
+        this.chunking$syncCompilesThisFrame = 0;
+        ClientRuntime runtime = ClientRuntime.get();
+        FrameGuard gov = FrameGuard.get();
+        if (runtime.isMovingFast()
+                || runtime.isTurningFast()
+                || gov.isInitialWorldLoadWindow()
+                || gov.isFramePressured()
+                || gov.isInFrameHitch()
+                || ClientRuntime.isInLocalFrameSpike()
+                || ClientRuntime.isInGuiTransition()
+                || ClientRuntime.isStreamingBudgetExhausted()
+                || gov.level() != FrameGuard.Level.CALM) {
+            this.chunking$maxSyncCompilesThisFrame = 0;
+            this.chunking$syncCompileDeadlineNs = 0L;
+        } else {
+            long syncBudgetNs = ClientRuntime.remainingStreamingBudgetNs(600_000L);
+            if (syncBudgetNs < 150_000L) {
+                this.chunking$maxSyncCompilesThisFrame = 0;
+                this.chunking$syncCompileDeadlineNs = 0L;
+            } else {
+                this.chunking$maxSyncCompilesThisFrame = 1;
+                this.chunking$syncCompileDeadlineNs = System.nanoTime() + syncBudgetNs;
+            }
+        }
+    }
+
+    // don't let NEARBY force sync compile on new chunks
+    @WrapOperation(
+            method = "compileSections",
+            at = @At(
+                    value = "FIELD",
+                    target = "Lnet/minecraft/client/renderer/state/OptionsRenderState;prioritizeChunkUpdates:Lnet/minecraft/client/PrioritizeChunkUpdates;",
+                    opcode = Opcodes.GETFIELD
+            ),
+            require = 0
+    )
+    private PrioritizeChunkUpdates chunking$avoidStreamingSyncCompiles(
+            OptionsRenderState options,
+            Operation<PrioritizeChunkUpdates> original
+    ) {
+        PrioritizeChunkUpdates mode = original.call(options);
+        if (MixinPlugin.isSodiumLoaded() || MixinPlugin.isVulkanModLoaded()) {
+            return mode;
+        }
+        return mode == PrioritizeChunkUpdates.NEARBY ? PrioritizeChunkUpdates.PLAYER_AFFECTED : mode;
+    }
+
+    // offload compiles when busy; cap idle sync at 1/frame
+    @WrapOperation(
+            method = "compileSections",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;compileSync(Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;)V"
+            ),
+            require = 0
+    )
+    private void chunking$budgetSyncSectionCompile(
+            SectionRenderDispatcher.RenderSection section,
+            RenderSectionRegion region,
+            Operation<Void> original
+    ) {
+        if (MixinPlugin.isSodiumLoaded() || MixinPlugin.isVulkanModLoaded()) {
+            original.call(section, region);
+            return;
+        }
+        long nowNs = System.nanoTime();
+        if (this.chunking$syncCompilesThisFrame < this.chunking$maxSyncCompilesThisFrame
+                && nowNs < this.chunking$syncCompileDeadlineNs) {
+            this.chunking$syncCompilesThisFrame++;
+            original.call(section, region);
+            ClientRuntime.consumeStreamingBudget(System.nanoTime() - nowNs);
+        } else {
+            section.compileAsync(region);
+        }
+    }
+
+    @Unique
+    private long chunking$lastRenderPassNs;
+
+    @Unique
+    private long chunking$renderPassStartNs;
+
+    @Unique
+    private int chunking$renderPassDepth;
+
+    @Inject(method = "render", at = @At("HEAD"))
+    private void chunking$updateCameraAndGovernor(
+            GraphicsResourceAllocator allocator,
+            boolean renderBlockOutline,
+            CameraRenderState cameraRenderState,
+            GpuBufferSlice fogBuffer,
+            boolean renderDebug,
+            CallbackInfo ci
+    ) {
+        if (!this.chunking$boostedRenderPriority) {
+            this.chunking$boostedRenderPriority = true;
+            try {
+                // stay at NORM_PRIORITY unless opted in; always keep high-perf QoS to avoid Win11 EcoQoS stalls
+                com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
+                if (Boolean.parseBoolean(System.getProperty("chunking.client_render_boost", "false"))) {
+                    Thread cur = Thread.currentThread();
+                    int targetPrio = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
+                    if (cur.getPriority() != targetPrio) {
+                        cur.setPriority(targetPrio);
+                    }
+                    com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        chunking$renderThreadPinned = true;
+        if (!this.chunking$gpuProbed) {
+            this.chunking$gpuProbed = true;
+            com.chunking.engine.version.McClientCompat.probeIntegratedGpu();
+        }
+        if (this.chunking$renderPassDepth > 0) {
+            long nowCheck = System.nanoTime();
+            if (this.chunking$renderPassStartNs != 0L && (nowCheck - this.chunking$renderPassStartNs) > 1_000_000_000L) {
+                this.chunking$renderPassDepth = 0;
+                this.chunking$renderPassStartNs = 0L;
+            } else {
+                this.chunking$renderPassDepth++;
+                return;
+            }
+        }
+        if (ClientRuntime.isIrisShadowPass()) {
+            return;
+        }
+        long nowNs = System.nanoTime();
+        // skip mirror/extra passes so frame baseline stays clean
+        if (this.chunking$lastRenderPassNs != 0L && (nowNs - this.chunking$lastRenderPassNs) < 500_000L) {
+            return;
+        }
+        this.chunking$renderPassDepth = 1;
+        this.chunking$lastRenderPassNs = nowNs;
+        this.chunking$renderPassStartNs = nowNs;
+        Minecraft mc = Minecraft.getInstance();
+        FrameGuard gov = FrameGuard.get();
+        if (mc == null || mc.isWindowActive()) {
+            gov.onFrame(nowNs);
+        } else {
+            gov.onUnfocusedFrame(nowNs);
+        }
+        ClientRuntime.onRenderFrame(nowNs, gov.frameBaselineMs());
+        com.chunking.engine.base.core.LiveStats liveStats = com.chunking.engine.base.core.LiveStats.get();
+        if (com.chunking.engine.client.DebugHud.isVisible() || liveStats.hasFrameSink()) {
+            liveStats.onFrame(nowNs);
+        }
+
+        if (cameraRenderState == null || cameraRenderState.pos == null) {
+            return;
+        }
+        if (mc == null || mc.options == null || mc.level == null) {
+            return;
+        }
+
+        ClientRuntime.get().updateCameraMotion(
+                cameraRenderState.pos.x,
+                cameraRenderState.pos.y,
+                cameraRenderState.pos.z,
+                cameraRenderState.yRot,
+                cameraRenderState.xRot,
+                nowNs
+        );
+    }
+
+    @Inject(method = "render", at = @At("RETURN"))
+    private void chunking$endRenderPassTiming(CallbackInfo ci) {
+        if (this.chunking$renderPassDepth <= 0) {
+            return;
+        }
+        if (--this.chunking$renderPassDepth > 0) {
+            return;
+        }
+        long startNs = this.chunking$renderPassStartNs;
+        if (startNs != 0L) {
+            this.chunking$renderPassStartNs = 0L;
+            ClientRuntime.recordRenderPassDurationNs(System.nanoTime() - startNs);
+            ClientRuntime.beginFrameStreamingBudget(ClientRuntime.computeFrameStreamingBudgetNs(FrameGuard.get()));
+        }
+    }
+
+    @Inject(method = "resetLevelRenderData", at = @At("HEAD"))
+    private void chunking$onResetLevelRenderData(CallbackInfo ci) {
+        this.chunking$renderPassDepth = 0;
+        this.chunking$renderPassStartNs = 0L;
+        this.chunking$visibleVersion++;
+        ClientRuntime.get().onWorldReset();
+    }
+}
