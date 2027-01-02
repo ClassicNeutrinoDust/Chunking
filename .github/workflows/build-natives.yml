@@ -4,7 +4,7 @@ on:
   push:
     paths:
       - '**/src/main/native/**'
-      - '**/.github/workflows/build-natives.yml'
+      - '.github/workflows/build-natives.yml'
   pull_request:
     paths:
       - '**/src/main/native/**'
