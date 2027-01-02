@@ -18,6 +18,7 @@ import net.minecraft.server.level.ThrottlingChunkTaskDispatcher;
 import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -34,6 +35,7 @@ public abstract class PlayerTicketTrackerMixin implements PlayerTicketAccess {
 
     @Shadow
     @Final
+    @Mutable
     private Long2IntMap queueLevels;
 
     @Shadow
@@ -59,6 +61,9 @@ public abstract class PlayerTicketTrackerMixin implements PlayerTicketAccess {
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunking$captureOwner(DistanceManager owner, int maxDistance, CallbackInfo ci) {
         this.chunking$owner = owner;
+        if (this.queueLevels != null) {
+            this.queueLevels = it.unimi.dsi.fastutil.longs.Long2IntMaps.synchronize(this.queueLevels);
+        }
     }
 
     @Override

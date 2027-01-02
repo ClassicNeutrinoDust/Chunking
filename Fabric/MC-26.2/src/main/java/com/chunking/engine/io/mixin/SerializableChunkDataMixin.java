@@ -1,10 +1,12 @@
 package com.chunking.engine.io.mixin;
 
+import com.chunking.engine.base.MixinPlugin;
 import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.io.TickNbt;
 import com.chunking.engine.io.SectionReader;
 import com.chunking.engine.io.SectionWriter;
 import com.chunking.engine.io.UnloadSaveCtx;
+import com.chunking.engine.lighting.access.DataLayerCowAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -16,6 +18,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -60,7 +63,7 @@ public abstract class SerializableChunkDataMixin {
                     instance.put(key, encoded);
                     return;
                 }
-            } else if ("biomes".equals(key)) {
+            } else if ("biomes".equals(key) || "noise_biomes".equals(key)) {
                 CompoundTag encoded = SectionWriter.encodeBiomes((PalettedContainer<Holder<Biome>>) pc);
                 if (encoded != null) {
                     instance.put(key, encoded);
@@ -224,5 +227,27 @@ public abstract class SerializableChunkDataMixin {
             return section;
         }
         return original.call(section);
+    }
+
+    @WrapOperation(
+            method = "copyOf(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;)Lnet/minecraft/world/level/chunk/storage/SerializableChunkData;",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/chunk/DataLayer;copy()Lnet/minecraft/world/level/chunk/DataLayer;"
+            ),
+            require = 0
+    )
+    private static DataLayer chunking$cowCopyDataLayerOnSave(
+            DataLayer layer,
+            Operation<DataLayer> original
+    ) {
+        if (!MixinPlugin.isScalableLuxLoaded()
+                && !MixinPlugin.isMoonriseLoaded()
+                && (Object) layer instanceof DataLayerCowAccess cow) {
+            DataLayer wrapped = new DataLayer(cow.chunking$snapshotCowBytes());
+            ((DataLayerCowAccess) (Object) wrapped).chunking$markCowShared();
+            return wrapped;
+        }
+        return original.call(layer);
     }
 }

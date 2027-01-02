@@ -226,9 +226,42 @@ public final class LoadPacer {
         FrameGuard gov = FrameGuard.get();
         long budgetNs = computeTickBudgetNs(
                 live, TickBudget.lastRecordedTickMs(), gov.isServerTickPressured(), gov.level());
-        boolean forceBypass = !live || serverStopping || TickBudget.isInManagedBlock();
+        boolean hardBypass = !live || serverStopping;
+        boolean inManagedBlock = !hardBypass && TickBudget.isInManagedBlock();
+        if (inManagedBlock) {
+            long up = TaskQueue.urgentChunkPacked();
+            if (up != TaskQueue.NO_URGENT_CHUNK) {
+                int ux = net.minecraft.world.level.ChunkPos.getX(up);
+                int uz = net.minecraft.world.level.ChunkPos.getZ(up);
+                int matchIdx = -1;
+                int n = queue.ready.size();
+                for (int i = 0; i < n; i++) {
+                    PendingPromotion<?> item = queue.ready.get(i);
+                    int dx = item.chunkX - ux;
+                    int dz = item.chunkZ - uz;
+                    if (dx == 0 && dz == 0) {
+                        matchIdx = i;
+                        break;
+                    }
+                    if (matchIdx < 0 && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
+                        matchIdx = i;
+                    }
+                }
+                if (matchIdx < 0) {
+                    return false;
+                }
+                PendingPromotion<?> best = removeSwapLast(queue.ready, matchIdx);
+                long t0 = System.nanoTime();
+                decrementPending();
+                best.run();
+                queue.spentNsThisTick += Math.max(0L, System.nanoTime() - t0);
+                queue.drainedThisTick++;
+                return true;
+            }
+            return runBestIfAllowed(queue, budgetNs, true);
+        }
 
-        return runBestIfAllowed(queue, budgetNs, forceBypass);
+        return runBestIfAllowed(queue, budgetNs, hardBypass);
     }
 
     public static int drainBudgeted(Executor mainThreadExecutor, long budgetNs, boolean forceBypass) {
@@ -308,7 +341,7 @@ public final class LoadPacer {
                 continue;
             }
             advanceTickWindow(queue, tickStamp);
-            if (!live || stopping || TickBudget.isInManagedBlock()) {
+            if (!live || stopping) {
                 while (!queue.ready.isEmpty()) {
                     PendingPromotion<?> item = queue.ready.remove(queue.ready.size() - 1);
                     decrementPending();
@@ -339,7 +372,18 @@ public final class LoadPacer {
         if (motions.length == 0) {
             return;
         }
-        long deadlineNs = System.nanoTime() + 2_000_000L;
+        boolean fastTravel = false;
+        for (int m = 0; m < motions.length; m++) {
+            MoveTracker.PlayerMotion pm = motions[m];
+            if (pm != null && pm.speedXZ >= 0.15D) {
+                fastTravel = true;
+                break;
+            }
+        }
+        if (!fastTravel) {
+            return;
+        }
+        long deadlineNs = System.nanoTime() + 250_000L;
         int adjacentDrained = 0;
         for (int i = queue.ready.size() - 1; i >= 0; i--) {
             PendingPromotion<?> item = queue.ready.get(i);
@@ -352,7 +396,7 @@ public final class LoadPacer {
                         break;
                     }
                 }
-                if (!exactPlayerChunk && adjacentDrained >= 4 && System.nanoTime() >= deadlineNs) {
+                if (!exactPlayerChunk && (adjacentDrained >= 1 || System.nanoTime() >= deadlineNs)) {
                     continue;
                 }
                 removeSwapLast(queue.ready, i);
@@ -399,7 +443,7 @@ public final class LoadPacer {
                 }
                 int maxPerTick;
                 if (gov.isInitialWorldLoadWindow() && !fastMoving) {
-                    maxPerTick = 14;
+                    maxPerTick = 20;
                 } else if (gov.level() == FrameGuard.Level.SEVERE || TickBudget.lastRecordedTickMs() >= 38.0D) {
                     maxPerTick = veryFastMoving ? 14 : 10;
                 } else if (gov.level() == FrameGuard.Level.MILD
@@ -412,6 +456,11 @@ public final class LoadPacer {
                     maxPerTick = (gov.isClientRenderPipelineBusy() || gov.clientRenderLoad() >= 0.60F) ? 16 : 24;
                 } else {
                     maxPerTick = 18;
+                }
+                if (queue.ready.size() > 64
+                        && TickBudget.lastRecordedTickMs() < 15.0D
+                        && gov.level() == FrameGuard.Level.CALM) {
+                    maxPerTick = Math.max(maxPerTick, 28);
                 }
                 if (queue.drainedThisTick >= maxPerTick) {
                     return false;
@@ -438,6 +487,26 @@ public final class LoadPacer {
         int n = list.size();
         if (n == 0) {
             return -1;
+        }
+        long up = TaskQueue.urgentChunkPacked();
+        if (up != TaskQueue.NO_URGENT_CHUNK) {
+            int ux = net.minecraft.world.level.ChunkPos.getX(up);
+            int uz = net.minecraft.world.level.ChunkPos.getZ(up);
+            int nearIdx = -1;
+            for (int i = 0; i < n; i++) {
+                PendingPromotion<?> item = list.get(i);
+                int dx = item.chunkX - ux;
+                int dz = item.chunkZ - uz;
+                if (dx == 0 && dz == 0) {
+                    return i;
+                }
+                if (nearIdx < 0 && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
+                    nearIdx = i;
+                }
+            }
+            if (nearIdx >= 0) {
+                return nearIdx;
+            }
         }
         if (n == 1 || motions.length == 0) {
             return 0;

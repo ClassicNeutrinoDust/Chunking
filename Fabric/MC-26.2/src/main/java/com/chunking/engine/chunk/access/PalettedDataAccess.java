@@ -7,4 +7,10 @@ public interface PalettedDataAccess<T> {
     BitStorage chunking$storage();
 
     Palette<T> chunking$palette();
+
+    default boolean chunking$isCowShared() {
+        return false;
+    }
+
+    default void chunking$markCowShared() {}
 }

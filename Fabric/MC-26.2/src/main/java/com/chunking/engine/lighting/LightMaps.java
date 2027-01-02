@@ -9,11 +9,39 @@ import java.util.Arrays;
 // visible light tables; hold writeLock when mutating
 public final class LightMaps {
     private static final int INITIAL_CAP = 64;
+    private static final byte[][] HOMOGENOUS_BYTES = buildHomogenousBytes();
+
+    private static byte[][] buildHomogenousBytes() {
+        byte[][] tbl = new byte[16][DataLayer.SIZE];
+        for (int v = 1; v < 16; v++) {
+            Arrays.fill(tbl[v], (byte) ((v << 4) | v));
+        }
+        return tbl;
+    }
+
+    public static byte[] homogenousBytes(int val) {
+        return HOMOGENOUS_BYTES[val & 0xF];
+    }
+
+    public static int findHomogenousValue(byte[] bytes) {
+        if (bytes == null) {
+            return -1;
+        }
+        for (int v = 0; v < 16; v++) {
+            if (bytes == HOMOGENOUS_BYTES[v]) {
+                return v;
+            }
+        }
+        return -1;
+    }
 
     private LightMaps() {}
 
-    // copy 2048B directly to avoid getData() zero-fill race
+    // zero-copy CoW bytes or shared homogenous constant
     public static byte[] snapshotDataLayerBytes(DataLayer layer) {
+        if ((Object) layer instanceof com.chunking.engine.lighting.access.DataLayerCowAccess cow) {
+            return cow.chunking$snapshotCowBytes();
+        }
         if (layer.isDefinitelyHomogenous()) {
             byte[] bytes = new byte[DataLayer.SIZE];
             int val = layer.get(0, 0, 0) & 0xF;
@@ -41,12 +69,14 @@ public final class LightMaps {
         }
 
         private volatile State state;
+        private final int minCap;
         volatile boolean hasZero;
         volatile DataLayer zeroVal;
         int size;
 
         public ObjTable(int expected) {
             int cap = HashCommon.nextPowerOfTwo(Math.max(16, expected));
+            this.minCap = Math.max(INITIAL_CAP, cap);
             this.state = new State(cap);
         }
 
@@ -85,8 +115,8 @@ public final class LightMaps {
                 return this;
             }
             State s = this.state;
-            if (this.size == 0 && !this.hasZero && s.keys.length > INITIAL_CAP) {
-                s = new State(INITIAL_CAP);
+            if (this.size == 0 && !this.hasZero && s.keys.length > this.minCap) {
+                s = new State(this.minCap);
                 this.state = s;
             }
             long[] ks = s.keys;
@@ -118,8 +148,8 @@ public final class LightMaps {
             if (key == 0L) {
                 this.hasZero = false;
                 this.zeroVal = null;
-                if (this.size == 0 && this.state.keys.length > INITIAL_CAP) {
-                    this.state = new State(INITIAL_CAP);
+                if (this.size == 0 && this.state.keys.length > this.minCap) {
+                    this.state = new State(this.minCap);
                 }
                 return;
             }
@@ -139,12 +169,12 @@ public final class LightMaps {
                 pos = (pos + 1) & m;
             }
             this.size--;
-            if (this.size == 0 && !this.hasZero && ks.length > INITIAL_CAP) {
-                this.state = new State(INITIAL_CAP);
+            if (this.size == 0 && !this.hasZero && ks.length > this.minCap) {
+                this.state = new State(this.minCap);
                 return;
             }
-            if (ks.length > INITIAL_CAP && this.size < (ks.length >>> 3)) {
-                int newCap = Math.max(INITIAL_CAP, ks.length >>> 1);
+            if (ks.length > this.minCap && this.size < (ks.length >>> 3)) {
+                int newCap = Math.max(this.minCap, ks.length >>> 1);
                 State shrunk = new State(newCap);
                 long[] sks = shrunk.keys;
                 Object[] svs = shrunk.vals;
@@ -235,6 +265,7 @@ public final class LightMaps {
         }
 
         private volatile State state;
+        private final int minCap;
         volatile boolean hasZero;
         volatile int zeroVal;
         volatile int defaultReturnValue;
@@ -242,6 +273,7 @@ public final class LightMaps {
 
         public IntTable(int expected, int defaultReturnValue) {
             int cap = HashCommon.nextPowerOfTwo(Math.max(16, expected));
+            this.minCap = Math.max(INITIAL_CAP, cap);
             this.state = new State(cap);
             this.defaultReturnValue = defaultReturnValue;
         }
@@ -285,8 +317,8 @@ public final class LightMaps {
                 return this;
             }
             State s = this.state;
-            if (this.size == 0 && !this.hasZero && s.keys.length > INITIAL_CAP) {
-                s = new State(INITIAL_CAP);
+            if (this.size == 0 && !this.hasZero && s.keys.length > this.minCap) {
+                s = new State(this.minCap);
                 this.state = s;
             }
             long[] ks = s.keys;
@@ -318,8 +350,8 @@ public final class LightMaps {
             if (key == 0L) {
                 this.hasZero = false;
                 this.zeroVal = 0;
-                if (this.size == 0 && this.state.keys.length > INITIAL_CAP) {
-                    this.state = new State(INITIAL_CAP);
+                if (this.size == 0 && this.state.keys.length > this.minCap) {
+                    this.state = new State(this.minCap);
                 }
                 return;
             }
@@ -339,12 +371,12 @@ public final class LightMaps {
                 pos = (pos + 1) & m;
             }
             this.size--;
-            if (this.size == 0 && !this.hasZero && ks.length > INITIAL_CAP) {
-                this.state = new State(INITIAL_CAP);
+            if (this.size == 0 && !this.hasZero && ks.length > this.minCap) {
+                this.state = new State(this.minCap);
                 return;
             }
-            if (ks.length > INITIAL_CAP && this.size < (ks.length >>> 3)) {
-                int newCap = Math.max(INITIAL_CAP, ks.length >>> 1);
+            if (ks.length > this.minCap && this.size < (ks.length >>> 3)) {
+                int newCap = Math.max(this.minCap, ks.length >>> 1);
                 State shrunk = new State(newCap);
                 long[] sks = shrunk.keys;
                 int[] svs = shrunk.vals;

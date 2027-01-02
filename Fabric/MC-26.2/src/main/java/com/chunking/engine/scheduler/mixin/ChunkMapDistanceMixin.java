@@ -70,7 +70,7 @@ import java.util.function.Supplier;
 
 // ChunkMap light pool, lookup caches, unload cap
 @Mixin(ChunkMap.class)
-public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
+public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess, com.chunking.engine.scheduler.access.EmergencyUnloadAccess {
     @Unique
     private static final AtomicInteger CHUNKING$LIGHT_THREAD_IDS = new AtomicInteger(1);
 
@@ -195,6 +195,12 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
     protected abstract void saveChunksEagerly(BooleanSupplier hasTimeLeft);
 
     @Shadow
+    protected abstract void processUnloads(BooleanSupplier hasTimeLeft);
+
+    @Unique
+    private boolean chunking$inEmergencyUnload;
+
+    @Shadow
     private boolean saveChunkIfNeeded(ChunkHolder holder, long nowMs) {
         throw new AssertionError();
     }
@@ -221,6 +227,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         }
         this.visibleChunkMap = vis;
         this.chunking$visibleConcurrent = conc;
+        com.chunking.engine.scheduler.TaskQueue.registerEmergencyChunkMap(this);
     }
 
     @Inject(method = "getVisibleChunkIfPresent", at = @At("HEAD"), cancellable = true)
@@ -462,7 +469,9 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                     if (shared == null) {
                         boolean isClient = ModConfig.isClientEnvironment();
                         int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
-                        int threads = Math.max(2, Math.min(8, cpus / 2));
+                        int threads = isClient
+                                ? Math.max(2, Math.min(4, cpus / 4))
+                                : Math.max(2, Math.min(8, cpus / 2));
                         int prio = isClient
                                 ? com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true)
                                 : Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
@@ -476,6 +485,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                                     Thread t = new Thread(() -> {
                                         if (isClient) {
                                             com.chunking.engine.base.core.ThreadHints.enableClientBackgroundEcoQos();
+                                            com.chunking.engine.base.core.ThreadHints.preferBackgroundECoreCurrentThread();
                                         } else {
                                             com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
                                             com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
@@ -786,22 +796,30 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         }
         FrameGuard gov = FrameGuard.get();
         ConcurrentHashMap<Long, CompletableFuture<Void>> inFlight = this.chunking$inFlightSaves;
-        if (inFlight != null && inFlight.size() >= (gov.hasActiveClientFrames() ? 256 : 1024)) {
+        int maxInFlightSaves = gov.hasActiveClientFrames()
+                ? 512
+                : Math.max(1024, ModConfig.WORLDGEN_WORKERS * 32);
+        if (inFlight != null && inFlight.size() >= maxInFlightSaves) {
             return () -> false;
         }
         int pending = this.pendingUnloads.size() + this.toDrop.size();
+        double liveFree = gov.hasActiveClientFrames() ? chunking$liveHeapFreeFraction() : 1.0D;
+        double liveFreeThresh = FrameGuard.isConcurrentLowPauseGc() ? 0.10D : 0.25D;
         long budgetNs;
         if (gov.hasActiveClientFrames()) {
             if (pending > 2048) {
-                budgetNs = gov.isServerTickPressured() ? 2_000_000L : 3_000_000L;
+                budgetNs = gov.isServerTickPressured() ? 1_500_000L : 3_500_000L;
             } else if (pending > 512) {
-                budgetNs = gov.isServerTickPressured() ? 1_500_000L : 2_250_000L;
+                budgetNs = gov.isServerTickPressured() ? 1_100_000L : 2_500_000L;
             } else if (pending > 192) {
-                budgetNs = gov.isServerTickPressured() ? 1_000_000L : 1_500_000L;
+                budgetNs = gov.isServerTickPressured() ? 700_000L : 1_500_000L;
             } else if (gov.isServerTickPressured()) {
-                budgetNs = 500_000L;
+                budgetNs = 450_000L;
             } else {
                 budgetNs = pending > 64 ? 1_000_000L : 750_000L;
+            }
+            if (liveFree < liveFreeThresh) {
+                budgetNs = Math.max(budgetNs, 4_000_000L);
             }
         } else if (!this.level.players().isEmpty()) {
             double lastMs = TickBudget.lastRecordedTickMs();
@@ -823,7 +841,20 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                     : (pending > 96 ? 3_500_000L : 1_500_000L)));
         }
         final long deadlineNs = System.nanoTime() + budgetNs;
-        return () -> hasTimeLeft.getAsBoolean() && System.nanoTime() < deadlineNs;
+        final int maxUnloadsPerTick = gov.hasActiveClientFrames()
+                ? (liveFree < liveFreeThresh
+                        ? (pending > 1024 ? 36 : 28)
+                        : (pending > 2048 ? 48 : (pending > 1024 ? 36 : (pending > 512 ? 28 : (pending > 128 ? 16 : 10)))))
+                : (!this.level.players().isEmpty()
+                        ? (pending > 3072 ? 64 : 32)
+                        : Math.max(64, ModConfig.WORLDGEN_WORKERS * 4));
+        final int[] count = new int[1];
+        return () -> {
+            if (count[0]++ >= maxUnloadsPerTick) {
+                return false;
+            }
+            return hasTimeLeft.getAsBoolean() && System.nanoTime() < deadlineNs;
+        };
     }
 
     @WrapMethod(method = "save(Lnet/minecraft/world/level/chunk/ChunkAccess;)Z")
@@ -904,11 +935,13 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                         exec = chunking$sharedClientSaveSerializer;
                         if (exec == null) {
                             int prio = com.chunking.engine.scheduler.WorkerPool.workerThreadPriority(true);
-                            exec = new ThreadPoolExecutor(
-                                    4,
-                                    4,
-                                    0L,
-                                    TimeUnit.MILLISECONDS,
+                            int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+                            int saveThreads = Math.max(2, Math.min(3, cpus / 6));
+                            ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                                    saveThreads,
+                                    saveThreads,
+                                    60L,
+                                    TimeUnit.SECONDS,
                                     new java.util.concurrent.LinkedBlockingQueue<>(),
                                     r -> {
                                         Thread t = new Thread(() -> {
@@ -920,6 +953,8 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                                         return t;
                                     }
                             );
+                            pool.allowCoreThreadTimeOut(true);
+                            exec = pool;
                             chunking$sharedClientSaveSerializer = exec;
                         }
                     }
@@ -932,8 +967,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                         exec = chunking$sharedServerSaveSerializer;
                         if (exec == null) {
                             int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
-                            int maxSaveThreads = workers >= 48 ? 16 : (workers >= 32 ? 12 : 8);
-                            int threads = Math.max(2, Math.min(maxSaveThreads, (workers + 2) / 3));
+                            int threads = Math.max(2, Math.min(32, (workers + 2) / 3));
                             int prio = Thread.NORM_PRIORITY;
                             ThreadPoolExecutor pool = new ThreadPoolExecutor(
                                     threads,
@@ -1153,7 +1187,9 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
             int sz = this.pendingUnloads.size();
             FrameGuard gov = FrameGuard.get();
             if (gov.hasActiveClientFrames()) {
-                return 0;
+                return (!gov.isServerTickPressured() && sz > 2048)
+                        ? 2000 + Math.min(12, (sz - 2048) >> 6)
+                        : 0;
             }
             if (!this.level.players().isEmpty()) {
                 if (gov.isServerTickPressured() || TickBudget.lastRecordedTickMs() > 25.0D) {
@@ -1161,7 +1197,7 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
                 }
                 return sz > 1536 ? 2000 + Math.min(32, ((sz - 1536) >> 4) + 4) : 0;
             }
-            return sz > 1024 ? 2000 + Math.min(256, ((sz - 1024) >> 3) + 24) : 0;
+            return sz > 256 ? 2000 + Math.min(256, ((sz - 256) >> 3) + 24) : 0;
         }
         return queue.size();
     }
@@ -1178,13 +1214,13 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && LoadPacer.isLiveGameplay()
                 && FrameGuard.get().hasActiveClientFrames()) {
             int sz = this.chunksToEagerlySave.size();
-            if (sz > 64) {
+            if (sz > 4096) {
                 chunking$drainEagerChunksBounded(2);
-                return;
             }
-            if (sz > 0
+            // let MinecraftServerAutosaveMixin own stationary idle saves
+            if (!ModConfig.IDLE_AUTOSAVE && sz > 0
                     && !FrameGuard.get().isServerTickPressured()
-                    && TickBudget.lastRecordedTickMs() <= 20.0D
+                    && TickBudget.lastRecordedTickMs() <= 16.0D
                     && TaskQueue.inFlightCount() == 0) {
                 MoveTracker.PlayerMotion[] motions =
                         ChunkEngine.get().velocityTracker().getAnyActiveMotions();
@@ -1332,6 +1368,42 @@ public abstract class ChunkMapDistanceMixin implements IdleAutosaveAccess {
         if (player.chunkPosition().pack() != oldChunk
                 && (Object) this.level.getChunkSource() instanceof DistanceCoalesceAccess acc) {
             acc.chunking$resetDistanceCoalesce();
+        }
+    }
+
+    @Unique
+    private static double chunking$liveHeapFreeFraction() {
+        Runtime rt = Runtime.getRuntime();
+        long max = rt.maxMemory();
+        if (max <= 0L || max == Long.MAX_VALUE) {
+            return 1.0D;
+        }
+        long used = Math.max(0L, rt.totalMemory() - rt.freeMemory());
+        return Math.max(0.0D, Math.min(1.0D, (double) (max - used) / (double) max));
+    }
+
+    @Override
+    public void chunking$emergencyRelieveMemory(long urgentPacked) {
+        if (this.chunking$inProcessUnloads || this.chunking$inEmergencyUnload) {
+            return;
+        }
+        double liveFree = Math.min(FrameGuard.get().heapFreeHeadroom(), chunking$liveHeapFreeFraction());
+        RecentChunks rc = this.chunking$recentSavedData;
+        if (rc != null && liveFree < 0.25D) {
+            rc.clear();
+        }
+        if (this.pendingUnloads.size() <= 32 && liveFree >= 0.25D) {
+            return;
+        }
+        this.chunking$inEmergencyUnload = true;
+        try {
+            int maxEmergency = liveFree < 0.20D ? 48 : 24;
+            long deadlineNs = System.nanoTime() + (liveFree < 0.20D ? 4_000_000L : 2_500_000L);
+            int[] cnt = new int[1];
+            this.processUnloads(() -> cnt[0]++ < maxEmergency && System.nanoTime() < deadlineNs);
+        } catch (Throwable ignored) {
+        } finally {
+            this.chunking$inEmergencyUnload = false;
         }
     }
 

@@ -251,7 +251,8 @@ public abstract class StatusTasksMixin {
                 }
                 if (inner.isDone()) {
                     try {
-                        inner.join();
+                        ChunkAccess res = inner.join();
+                        chunking$filterTrappedFluidPostProcessing(res);
                         return inner;
                     } catch (Throwable t) {
                         CHUNKING$LOGGER.error("[Chunking] Worldgen stage FEATURES failed at {}: ", pos, t);
@@ -266,6 +267,8 @@ public abstract class StatusTasksMixin {
                 return inner.whenComplete((res, err) -> {
                     if (err != null) {
                         CHUNKING$LOGGER.error("[Chunking] Worldgen stage FEATURES failed at {}: ", pos, err);
+                    } else {
+                        chunking$filterTrappedFluidPostProcessing(res);
                     }
                     if (measure) {
                         profiler.record(StageTimer.Stage.FEATURES, System.nanoTime() - t0);
@@ -279,6 +282,102 @@ public abstract class StatusTasksMixin {
         }
         TaskQueue.captureStageFuture(stageFuture);
         cir.setReturnValue(stageFuture);
+    }
+
+    @Unique
+    private static void chunking$filterTrappedFluidPostProcessing(ChunkAccess chunk) {
+        if (chunk == null) {
+            return;
+        }
+        it.unimi.dsi.fastutil.shorts.ShortList[] post = chunk.getPostProcessing();
+        net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
+        if (post == null || sections == null) {
+            return;
+        }
+        int secCount = sections.length;
+        int minY = chunk.getMinY();
+        int maxY = chunk.getMaxY();
+        for (int s = 0; s < post.length && s < secCount; s++) {
+            it.unimi.dsi.fastutil.shorts.ShortList list = post[s];
+            if (list == null || list.isEmpty()) {
+                continue;
+            }
+            net.minecraft.world.level.chunk.LevelChunkSection sec = sections[s];
+            if (sec == null) {
+                continue;
+            }
+            int writeIdx = 0;
+            int n = list.size();
+            for (int i = 0; i < n; i++) {
+                short packed = list.getShort(i);
+                int lx = packed & 15;
+                int ly = (packed >>> 4) & 15;
+                int lz = (packed >>> 8) & 15;
+                int by = ((chunk.getMinSectionY() + s) << 4) + ly;
+                boolean drop = false;
+                if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14 && by > minY && by < maxY) {
+                    net.minecraft.world.level.block.state.BlockState st = sec.getBlockState(lx, ly, lz);
+                    if (st.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
+                        net.minecraft.world.level.material.FluidState fs = st.getFluidState();
+                        if (fs.isSource()) {
+                            net.minecraft.world.level.material.Fluid fluidType = fs.getType();
+                            int belowSecIdx = ly > 0 ? s : s - 1;
+                            int belowLy = ly > 0 ? ly - 1 : 15;
+                            net.minecraft.world.level.block.state.BlockState below =
+                                    sections[belowSecIdx].getBlockState(lx, belowLy, lz);
+                            if (chunking$isSealedBelow(below, fluidType)
+                                    && chunking$isSealedSide(sec.getBlockState(lx - 1, ly, lz), fluidType)
+                                    && chunking$isSealedSide(sec.getBlockState(lx + 1, ly, lz), fluidType)
+                                    && chunking$isSealedSide(sec.getBlockState(lx, ly, lz - 1), fluidType)
+                                    && chunking$isSealedSide(sec.getBlockState(lx, ly, lz + 1), fluidType)) {
+                                drop = true;
+                            }
+                        }
+                    }
+                }
+                if (!drop) {
+                    if (writeIdx != i) {
+                        list.set(writeIdx, packed);
+                    }
+                    writeIdx++;
+                }
+            }
+            if (writeIdx < n) {
+                list.size(writeIdx);
+            }
+        }
+    }
+
+    @Unique
+    private static boolean chunking$isSealedBelow(
+            net.minecraft.world.level.block.state.BlockState below,
+            net.minecraft.world.level.material.Fluid fluidType
+    ) {
+        if (below.isAir()
+                || below.is(net.minecraft.world.level.block.Blocks.MAGMA_BLOCK)
+                || below.is(net.minecraft.world.level.block.Blocks.SOUL_SAND)) {
+            return false;
+        }
+        net.minecraft.world.level.material.FluidState nfs = below.getFluidState();
+        if (!nfs.isEmpty()) {
+            return nfs.getType() == fluidType;
+        }
+        return !below.canBeReplaced();
+    }
+
+    @Unique
+    private static boolean chunking$isSealedSide(
+            net.minecraft.world.level.block.state.BlockState side,
+            net.minecraft.world.level.material.Fluid fluidType
+    ) {
+        if (side.isAir()) {
+            return false;
+        }
+        net.minecraft.world.level.material.FluidState nfs = side.getFluidState();
+        if (!nfs.isEmpty()) {
+            return nfs.getType() == fluidType;
+        }
+        return !side.canBeReplaced();
     }
 
     @Inject(method = "generateSpawn", at = @At("HEAD"), cancellable = true)

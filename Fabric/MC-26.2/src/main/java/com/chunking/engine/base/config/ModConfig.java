@@ -165,7 +165,7 @@ public final class ModConfig {
         } else if (cpus <= 8) {
             byCpu = cpus - Math.max(1, cpus / 4);
         } else {
-            int reserved = cpus <= 24 ? 4 : Math.max(4, Math.min(12, cpus / 10));
+            int reserved = cpus <= 24 ? 4 : (cpus >= 48 ? Math.max(8, Math.min(16, cpus / 8)) : Math.max(4, Math.min(12, cpus / 10)));
             byCpu = Math.min(256, Math.max(8, cpus - reserved));
         }
         // leave ~1 GB headroom on small heaps
@@ -175,14 +175,18 @@ public final class ModConfig {
                 : (int) Math.max(1L, Math.min(256L, maxHeapMb / 220L));
         int result = Math.max(1, Math.min(byCpu, byHeap));
         if (isClientEnvironment()) {
+            boolean lowHeap = maxHeapMb <= 4608L;
             int byClientCpu;
-            if (maxHeapMb <= 4608L) {
-                byClientCpu = Math.max(2, Math.min(4, cpus / 4));
-            } else if (cpus >= 16) {
-                int eCoreCount = com.chunking.engine.base.core.CpuTopology.get().eCoreCount();
-                byClientCpu = Math.max(cpus / 3, Math.min(10, eCoreCount));
+            if (cpus <= 4) {
+                byClientCpu = 1;
+            } else if (cpus <= 8) {
+                byClientCpu = lowHeap ? 2 : 3;
+            } else if (cpus <= 12) {
+                byClientCpu = lowHeap ? 3 : 4;
+            } else if (cpus <= 16) {
+                byClientCpu = lowHeap ? 4 : 5;
             } else {
-                byClientCpu = Math.max(2, cpus / 3);
+                byClientCpu = lowHeap ? 4 : 6;
             }
             int clientWorkers = Math.min(result, byClientCpu);
             return MixinPlugin.isLodModLoaded() ? Math.max(1, clientWorkers - 2) : clientWorkers;

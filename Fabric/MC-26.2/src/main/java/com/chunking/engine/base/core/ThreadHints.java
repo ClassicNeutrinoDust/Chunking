@@ -19,8 +19,9 @@ public final class ThreadHints {
     private static final int THREAD_PRIORITY_LOWEST = -2;
     private static final int THREAD_PRIORITY_BELOW_NORMAL = -1;
     private static final int THREAD_PRIORITY_NORMAL = 0;
+    private static final int THREAD_PRIORITY_ABOVE_NORMAL = 1;
     private static final String CLIENT_WORKER_PRIORITY_MODE =
-            System.getProperty("chunking.client_worker_priority", "normal").trim().toLowerCase(Locale.ROOT);
+            System.getProperty("chunking.client_worker_priority", "below_normal").trim().toLowerCase(Locale.ROOT);
     private static final int CLIENT_WINDOWS_PRIORITY = resolveClientWindowsPriority();
     private static final int CLIENT_JAVA_PRIORITY = resolveClientJavaPriority();
 
@@ -57,11 +58,14 @@ public final class ThreadHints {
     private static final String MODE_P_ALL = "p_all";
     private static final String MODE_HINT_ONLY = "hint_only";
 
+    private static final String CLIENT_MODE_HYBRID_SPLIT = "hybrid_split";
     private static final String CLIENT_MODE_HYBRID_ECORE = "hybrid_ecore";
     private static final String CLIENT_MODE_ECO_QOS = "eco_qos";
     private static final String CLIENT_MODE_HYBRID_RESERVE = "hybrid_reserve";
     private static final String CLIENT_MODE_E_CORES = "e_cores";
     private static final String CLIENT_MODE_UNPINNED = "unpinned";
+    private static final int CLIENT_P_WORKERS_OVERRIDE = Integer.getInteger("chunking.client_p_workers", -1);
+    private static final boolean CLIENT_PIN_MAIN = Boolean.parseBoolean(System.getProperty("chunking.client_pin_main", "false"));
 
     private static final String P_CORE_MODE = resolvePCoreMode();
     private static final String CLIENT_WORKER_AFFINITY = resolveClientWorkerAffinity();
@@ -203,6 +207,25 @@ public final class ThreadHints {
         setPowerThrottlingState(0);
     }
 
+    public static void boostClientRenderThread() {
+        preferHighPerformanceCurrentThread();
+        try {
+            Thread cur = Thread.currentThread();
+            int targetPrio = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
+            if (cur.getPriority() != targetPrio) {
+                cur.setPriority(targetPrio);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (WINDOWS_PRIORITY_AVAILABLE) {
+            setWindowsThreadPriority(THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        if (MACOS_QOS_AVAILABLE) {
+            setMacOsQos(QOS_CLASS_USER_INITIATED);
+        }
+        preferPCoreCurrentThread();
+    }
+
     public static void enableEcoQosCurrentThread() {
         try {
             Thread.currentThread().setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
@@ -211,9 +234,8 @@ public final class ThreadHints {
         setPowerThrottlingState(THREAD_POWER_THROTTLING_EXECUTION_SPEED);
     }
 
-    // keep EcoQoS off or Win11 stalls 20-120ms
+    // keep EcoQoS off or Win11 stalls 20-120ms; leave QoS default so background workers don't contend on P-cores with OpenGL
     public static void enableClientBackgroundEcoQos() {
-        preferHighPerformanceCurrentThread();
         try {
             Thread.currentThread().setPriority(CLIENT_JAVA_PRIORITY);
         } catch (Throwable ignored) {
@@ -227,7 +249,8 @@ public final class ThreadHints {
     }
 
     private static String resolvePCoreMode() {
-        // clients default hint_only for Win11 scheduler
+        // clients default hint_only for best all-around Win11 FPS/CPS;
+        // opt in via -Dchunking.p_core_mode=p_then_any to activate hybrid_split / hybrid_ecore
         String fallback = ModConfig.isClientEnvironment() ? MODE_HINT_ONLY : MODE_P_THEN_ANY;
         String raw = System.getProperty("chunking.p_core_mode", fallback);
         if (raw == null) {
@@ -241,12 +264,13 @@ public final class ThreadHints {
     }
 
     private static String resolveClientWorkerAffinity() {
-        String raw = System.getProperty("chunking.client_worker_affinity", CLIENT_MODE_HYBRID_ECORE);
+        String raw = System.getProperty("chunking.client_worker_affinity", CLIENT_MODE_HYBRID_SPLIT);
         if (raw == null) {
-            return CLIENT_MODE_HYBRID_ECORE;
+            return CLIENT_MODE_HYBRID_SPLIT;
         }
         String mode = raw.trim().toLowerCase(Locale.ROOT);
-        if (CLIENT_MODE_HYBRID_RESERVE.equals(mode)
+        if (CLIENT_MODE_HYBRID_SPLIT.equals(mode)
+                || CLIENT_MODE_HYBRID_RESERVE.equals(mode)
                 || CLIENT_MODE_HYBRID_ECORE.equals(mode)
                 || CLIENT_MODE_ECO_QOS.equals(mode)
                 || CLIENT_MODE_E_CORES.equals(mode)
@@ -254,7 +278,23 @@ public final class ThreadHints {
                 || MODE_P_THEN_ANY.equals(mode)) {
             return mode;
         }
-        return CLIENT_MODE_HYBRID_ECORE;
+        return CLIENT_MODE_HYBRID_SPLIT;
+    }
+
+    private static int resolveClientPWorkers(int totalWorkers, CpuTopology topology) {
+        if (CLIENT_P_WORKERS_OVERRIDE >= 0) {
+            return Math.min(totalWorkers, CLIENT_P_WORKERS_OVERRIDE);
+        }
+        if (totalWorkers <= 2) {
+            return totalWorkers;
+        }
+        if (topology.pCoreCount() >= 6) {
+            return Math.min(2, Math.max(1, totalWorkers / 3));
+        }
+        if (topology.pCoreCount() >= 4) {
+            return 1;
+        }
+        return 0;
     }
 
     public enum ServerAffinityAction {
@@ -337,6 +377,29 @@ public final class ThreadHints {
             return;
         }
         if (ModConfig.isClientEnvironment() && topology.isHybrid() && topology.eCoreCount() > 0) {
+            if (CLIENT_MODE_HYBRID_SPLIT.equals(CLIENT_WORKER_AFFINITY)) {
+                if (topology.eCoreCount() >= 4) {
+                    int pWorkers = resolveClientPWorkers(totalWorkers, topology);
+                    if (workerSlotIndex >= 0 && workerSlotIndex < pWorkers) {
+                        int[] pPrimary = topology.pCorePrimaryIds();
+                        int reservedP = pPrimary.length >= 6 ? 2 : (pPrimary.length >= 4 ? 1 : 0);
+                        int[] sparePPrim;
+                        if (pPrimary.length > reservedP) {
+                            int spareCount = pPrimary.length - reservedP;
+                            sparePPrim = new int[spareCount];
+                            System.arraycopy(pPrimary, reservedP, sparePPrim, 0, spareCount);
+                        } else {
+                            sparePPrim = pPrimary;
+                        }
+                        selectCpuIds(sparePPrim, QOS_CLASS_USER_INITIATED);
+                    } else {
+                        selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
+                    }
+                } else {
+                    clearCpuSelection(topology.allIds());
+                }
+                return;
+            }
             if (CLIENT_MODE_HYBRID_ECORE.equals(CLIENT_WORKER_AFFINITY)) {
                 if (topology.eCoreCount() >= 4 && workerSlotIndex < topology.eCoreCount()) {
                     selectCpuIds(topology.eCoreIds(), QOS_CLASS_UTILITY);
@@ -457,7 +520,8 @@ public final class ThreadHints {
     public static void preferPCoreCurrentThread() {
         preferHighPerformanceCurrentThread();
         if (ModConfig.isClientEnvironment()
-                && (CLIENT_MODE_ECO_QOS.equals(CLIENT_WORKER_AFFINITY)
+                && ((CLIENT_MODE_HYBRID_SPLIT.equals(CLIENT_WORKER_AFFINITY) && !CLIENT_PIN_MAIN)
+                || CLIENT_MODE_ECO_QOS.equals(CLIENT_WORKER_AFFINITY)
                 || CLIENT_MODE_UNPINNED.equals(CLIENT_WORKER_AFFINITY))) {
             return;
         }

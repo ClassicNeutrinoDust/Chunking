@@ -191,6 +191,13 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
         if (d == null) {
             return chunking$setBlockStateSlow(x, y, z, state, false);
         }
+        if (d.chunking$isCowShared()) {
+            palAcc.chunking$detachIfCow();
+            d = palAcc.chunking$dataAccess();
+            if (d == null) {
+                return chunking$setBlockStateSlow(x, y, z, state, false);
+            }
+        }
         BitStorage storage = d.chunking$storage();
         Palette<BlockState> palette = d.chunking$palette();
         if (!(storage instanceof SimpleBitStorage simple)) {
@@ -486,6 +493,26 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
     }
 
     @Override
+    @SuppressWarnings("unchecked")
+    public boolean chunking$tryFillUniformSolid(BlockState state) {
+        if (state == null || state.isAir() || state.isRandomlyTicking() || !state.getFluidState().isEmpty()) {
+            return false;
+        }
+        if ((Object) this.states instanceof PalettedContainerAccess<?> acc
+                && ((PalettedContainerAccess<BlockState>) acc).chunking$trySetUniformSingleValue(state)) {
+            this.nonEmptyBlockCount = 4096;
+            this.fluidCount = 0;
+            this.tickingBlockCount = 0;
+            this.tickingFluidCount = 0;
+            this.chunking$lastPalette = null;
+            this.chunking$lastState = null;
+            this.chunking$lastOldState = null;
+            return true;
+        }
+        return false;
+    }
+
+    @Override
     public void accept(BlockState oldState) {
         if (oldState.isAir()) {
             // cave/void air != AIR, so solid bumps count
@@ -644,6 +671,120 @@ public abstract class LevelChunkSectionMixin implements LevelChunkSectionAccess,
             }
         } else {
             this.biomes = srcBiomes;
+        }
+    }
+
+    @Override
+    public short chunking$nonEmptyBlockCount() { return this.nonEmptyBlockCount; }
+
+    @Override
+    public short chunking$fluidCount() { return this.fluidCount; }
+
+    @Override
+    public short chunking$tickingBlockCount() { return this.tickingBlockCount; }
+
+    @Override
+    public short chunking$tickingFluidCount() { return this.tickingFluidCount; }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void chunking$installFromLocalSnapshot(
+            PalettedDataAccess<BlockState> blockData,
+            PalettedDataAccess<Holder<Biome>> biomeData,
+            short nonEmpty,
+            short fluid,
+            short tickingBlock,
+            short tickingFluid,
+            net.minecraft.core.Registry<Biome> clientBiomes
+    ) {
+        if (blockData != null && (Object) this.states instanceof PalettedContainerAccess<?> dstAcc) {
+            ((PalettedContainerAccess<BlockState>) dstAcc).chunking$installDataFromLocal(blockData);
+        }
+        this.nonEmptyBlockCount = nonEmpty;
+        this.fluidCount = fluid;
+        this.tickingBlockCount = tickingBlock;
+        this.tickingFluidCount = tickingFluid;
+        this.chunking$lastPalette = null;
+        this.chunking$lastState = null;
+        this.chunking$lastOldState = null;
+        this.chunking$indexLayout = 0;
+
+        if (biomeData == null || !(this.biomes instanceof PalettedContainer<Holder<Biome>> dstBiomes)) {
+            return;
+        }
+        if (!((Object) dstBiomes instanceof PalettedContainerAccess<?> dBiomeAcc)) {
+            return;
+        }
+        PalettedContainerAccess<Holder<Biome>> dstBiomeAcc = (PalettedContainerAccess<Holder<Biome>>) dBiomeAcc;
+        if (clientBiomes == null) {
+            dstBiomeAcc.chunking$installDataFromLocal(biomeData);
+            return;
+        }
+        BitStorage bStorage = biomeData.chunking$storage();
+        Palette<Holder<Biome>> bPal = biomeData.chunking$palette();
+        if (bStorage instanceof ZeroBitStorage) {
+            Holder<Biome> s = bPal.valueFor(0);
+            Holder<Biome> d = s.unwrapKey()
+                    .flatMap(clientBiomes::get)
+                    .map(ref -> (Holder<Biome>) ref)
+                    .orElse(s);
+            if (dstBiomeAcc.chunking$trySetUniformSingleValue(d)) {
+                return;
+            }
+        } else if (bStorage instanceof SimpleBitStorage && bPal.getSize() <= 16
+                && com.chunking.engine.base.compat.ModCompat.isDenseLocalPalette(bPal)) {
+            boolean allSame = true;
+            int pSize = bPal.getSize();
+            for (int p = 0; p < pSize; p++) {
+                Holder<Biome> s = bPal.valueFor(p);
+                Holder<Biome> d = s.unwrapKey()
+                        .flatMap(clientBiomes::get)
+                        .map(ref -> (Holder<Biome>) ref)
+                        .orElse(s);
+                if (d != s) {
+                    allSame = false;
+                    break;
+                }
+            }
+            if (allSame) {
+                dstBiomeAcc.chunking$installDataFromLocal(biomeData);
+                return;
+            }
+        }
+        dstBiomeAcc.chunking$installDataFromLocal(biomeData);
+        Holder<Biome> lastSrc = null;
+        Holder<Biome> lastDst = null;
+        for (int y = 0; y < 4; y++) {
+            for (int z = 0; z < 4; z++) {
+                for (int x = 0; x < 4; x++) {
+                    Holder<Biome> s = dstBiomes.get(x, y, z);
+                    Holder<Biome> d;
+                    if (s == lastSrc) {
+                        d = lastDst;
+                    } else {
+                        d = s.unwrapKey()
+                                .flatMap(clientBiomes::get)
+                                .map(ref -> (Holder<Biome>) ref)
+                                .orElse(s);
+                        lastSrc = s;
+                        lastDst = d;
+                    }
+                    if (d != s) {
+                        dstBiomes.getAndSetUnchecked(x, y, z, d);
+                    }
+                }
+            }
+        }
+    }
+
+    @Inject(method = "getNoiseBiome", at = @At("HEAD"), cancellable = true)
+    @SuppressWarnings("unchecked")
+    private void chunking$fastUniformGetNoiseBiome(int x, int y, int z, CallbackInfoReturnable<Holder<Biome>> cir) {
+        if ((Object) this.biomes instanceof PalettedContainerAccess<?> rawAcc) {
+            Holder<Biome> single = ((PalettedContainerAccess<Holder<Biome>>) rawAcc).chunking$getSingleUniformValue();
+            if (single != null) {
+                cir.setReturnValue(single);
+            }
         }
     }
 }

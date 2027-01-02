@@ -52,10 +52,20 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
     private static final Logger CHUNKING$LOGGER = LoggerFactory.getLogger("Chunking");
 
     @Unique
-    private static final int CHUNKING$ACTIVE_STRIPES = 16;
+    private static final int CHUNKING$ACTIVE_STRIPES = chunking$computeActiveStripes();
 
     @Unique
     private static final int CHUNKING$ACTIVE_STRIPE_MASK = CHUNKING$ACTIVE_STRIPES - 1;
+
+    @Unique
+    private static int chunking$computeActiveStripes() {
+        int target = Math.max(16, Math.min(256, Runtime.getRuntime().availableProcessors() * 2));
+        int p = 1;
+        while (p < target) {
+            p <<= 1;
+        }
+        return p;
+    }
 
     @Unique
     private AtomicInteger chunking$inFlightBatches;
@@ -143,16 +153,13 @@ public abstract class TaskDispatcherMixin implements TaskDispatcherAccess {
                 if (gov.isInitialWorldLoadWindow()) {
                     return Math.max(16, Math.min(48, govCap * 4));
                 }
-                if (gov.level() == FrameGuard.Level.SEVERE) {
-                    return Math.max(8, Math.min(32, govCap * 2));
+                if (gov.level() == FrameGuard.Level.SEVERE || gov.isServerTickPressured()) {
+                    return Math.max(12, Math.min(40, govCap * 3));
                 }
                 if (gov.level() == FrameGuard.Level.MILD) {
-                    return Math.max(16, Math.min(64, govCap * 4));
+                    return Math.max(24, Math.min(80, govCap * 5));
                 }
-                if (gov.isServerTickPressured()) {
-                    return Math.max(8, Math.min(32, govCap * 2));
-                }
-                return Math.max(20, Math.min(80, govCap * 5));
+                return Math.max(32, Math.min(128, govCap * 8));
             }
             if (gov.isServerTickPressured()) {
                 return Math.max(8, Math.min(64, workers * 4));

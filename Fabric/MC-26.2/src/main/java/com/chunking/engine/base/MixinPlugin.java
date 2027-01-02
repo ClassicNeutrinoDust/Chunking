@@ -47,6 +47,7 @@ public final class MixinPlugin implements IMixinConfigPlugin {
             "BlockLightEngineMixin",
             "LayerLightSectionStorageMixin",
             "SkyLightSectionStorageMixin",
+            "DataLayerMixin",
             "DataLayerStorageMapMixin",
             "DataLayerStorageMapAccessor",
             "SkyDataLayerStorageMapAccessor",
@@ -63,7 +64,7 @@ public final class MixinPlugin implements IMixinConfigPlugin {
             "DataFixerTypeMixin", "WorldGenRegionMixin", "PalettedContainerLockMixin", "PalettedContainerMixin",
             "PalettedContainerDataMixin", "HeightmapMixin", "LevelChunkSectionMixin", "LevelRandomMixin",
             "CarvingMaskMixin", "ChunkAccessMixin", "LevelChunkPacketMixin", "ProtoChunkMixin", "BiomeManagerMixin", "OreFeatureMixin", "SimpleBlockFeatureMixin",
-            "TreeFeatureMixin", "WorldCarverMixin", "BiomeDecorationMixin", "StructureCheckMixin",
+            "TreeFeatureMixin", "WorldCarverMixin", "BiomeDecorationMixin", "StructureCheckMixin", "StructureTemplateManagerMixin",
             "StructurePlacementMixin", "JigsawPlacementMixin", "StructureStartMixin", "StructureStateMixin",
             "StructureTemplateMixin", "StructureTemplatePaletteMixin", "StructurePlaceSettingsMixin",
             "StructurePoolElementMixin", "StrongholdPiecesMixin", "StrongholdPieceWeightMixin",
@@ -93,7 +94,10 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 
     private static final Set<String> RENDERER_CONFLICTS = Set.of(
             "LevelExtractorMixin",
-            "SectionCompilerMixin"
+            "RenderRegionCacheMixin",
+            "SectionCompilerMixin",
+            "SectionCopyMixin",
+            "SectionUpdateTrackerMixin"
     );
 
     private static boolean isModLoadedSafe(String modId) {

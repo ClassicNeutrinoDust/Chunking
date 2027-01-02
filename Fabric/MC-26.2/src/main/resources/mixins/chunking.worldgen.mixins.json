@@ -58,6 +58,7 @@
     "structure.StructureTemplateMixin",
     "structure.StructureTemplatePaletteMixin",
     "structure.TemplateSourceMixin",
+    "structure.StructureTemplateManagerMixin",
     "structure.TransformationMixin",
     "structure.WoodlandMansionSimpleGridMixin",
     "surface.SurfaceAbovePrelimCondMixin",

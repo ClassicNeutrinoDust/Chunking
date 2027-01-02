@@ -51,17 +51,21 @@ public abstract class MinecraftServerAutosaveMixin {
             return;
         }
         int curTick = this.tickCount;
-        if (this.chunking$hasAutosaveTick && curTick == this.chunking$lastAutosaveTick) {
+        if (curTick < 1200) {
+            return;
+        }
+        int interval = 40;
+        if (this.chunking$hasAutosaveTick && (curTick - this.chunking$lastAutosaveTick) < interval) {
             return;
         }
         int activeWorldgen = TaskQueue.inFlightCount();
-        if (activeWorldgen > 2) {
+        if (activeWorldgen > 0 || ChunkEngine.get().featureLock().activeDispatchedCount() > 0) {
             return;
         }
         FrameGuard gov = FrameGuard.get();
         if (gov.level() != FrameGuard.Level.CALM
                 || gov.isServerTickPressured()
-                || TickBudget.lastRecordedTickMs() > 20.0D) {
+                || TickBudget.lastRecordedTickMs() > 12.0D) {
             return;
         }
         if (Util.getNanos() >= this.nextTickTimeNanos - 12_000_000L) {

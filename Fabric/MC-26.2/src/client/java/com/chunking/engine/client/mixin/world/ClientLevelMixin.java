@@ -27,6 +27,9 @@ public abstract class ClientLevelMixin {
     @Unique
     private long chunking$lastLightRunNs;
 
+    @Unique
+    private double chunking$lightRunEwmaNs;
+
     @WrapOperation(
             method = "update",
             at = @At(
@@ -39,13 +42,17 @@ public abstract class ClientLevelMixin {
             LevelLightEngine lightEngine,
             Operation<Integer> original
     ) {
-        long t0;
-        int result;
+        if (!lightEngine.hasLightWork()) {
+            this.chunking$lastLightRunNs = 0L;
+            this.chunking$lightRunEwmaNs *= 0.80D;
+            return original.call(lightEngine);
+        }
         // run whole BFS or sections flicker and rebuild
-        t0 = System.nanoTime();
-        result = original.call(lightEngine);
-        long elapsed = System.nanoTime() - t0;
-        this.chunking$lastLightRunNs = Math.max(0L, elapsed);
+        long t0 = System.nanoTime();
+        int result = original.call(lightEngine);
+        long elapsed = Math.max(0L, System.nanoTime() - t0);
+        this.chunking$lastLightRunNs = elapsed;
+        this.chunking$lightRunEwmaNs += 0.30D * (elapsed - this.chunking$lightRunEwmaNs);
         if (elapsed > 0L) {
             ClientRuntime.consumeStreamingBudget(elapsed);
             ClientRuntime.addLightRunNs(elapsed);
@@ -70,29 +77,45 @@ public abstract class ClientLevelMixin {
         long budgetNs;
 
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-            boolean heavyPrevLight = this.chunking$lastLightRunNs > 2_000_000L;
+            boolean scalableLux = com.chunking.engine.base.MixinPlugin.isScalableLuxLoaded();
+            boolean heavyPrevLight = scalableLux
+                    ? (this.chunking$lastLightRunNs > 2_000_000L || this.chunking$lightRunEwmaNs > 1_500_000.0D)
+                    : (this.chunking$lastLightRunNs > 2_000_000L || this.chunking$lightRunEwmaNs > 1_400_000.0D);
             boolean movingFast = ClientRuntime.get().isMovingFast();
-            double baseMs = Math.max(4.0D, gov.frameBaselineMs());
+            double baseMs = Math.max(2.2D, gov.frameBaselineMs());
             if (guiTransition) {
                 budgetNs = 120_000L;
                 target = 2;
+            } else if (gov.isColdStartShieldWindow()) {
+                budgetNs = 180_000L;
+                target = Math.min(qSize, 2);
             } else if (heavyPrevLight) {
                 budgetNs = 150_000L;
-                target = Math.min(qSize, 2);
+                target = Math.min(qSize, scalableLux ? 2 : 1);
             } else if (gov.isInFrameHitch() || localSpike) {
                 budgetNs = 160_000L;
                 target = Math.min(qSize, qSize > 128 ? 3 : 2);
             } else if (gov.isInitialWorldLoadWindow()) {
-                budgetNs = Math.max(200_000L, Math.min(400_000L, (long) (baseMs * 32_000.0D)));
-                target = Math.min(qSize, Math.max(2, Math.min(4, (int) Math.round(baseMs / 4.0D))));
-            } else {
-                budgetNs = Math.max(220_000L, Math.min(600_000L, (long) (baseMs * 40_000.0D)));
-                target = Math.max(3, Math.min(8, (int) Math.round(baseMs / 3.0D)));
+                budgetNs = Math.max(150_000L, Math.min(450_000L, (long) (baseMs * 35_000.0D)));
+                target = Math.min(qSize, Math.max(2, Math.min(5, (int) Math.round(baseMs / 4.0D))));
+            } else if (scalableLux) {
+                budgetNs = Math.max(350_000L, Math.min(600_000L, (long) (baseMs * 50_000.0D)));
+                target = Math.max(4, Math.min(8, (int) Math.round(baseMs / 2.5D)));
                 if (turningFast
                         || gov.level() == FrameGuard.Level.SEVERE
                         || gov.level() == FrameGuard.Level.MILD
                         || gov.isFramePressured()) {
-                    budgetNs = Math.max(180_000L, (budgetNs * 3L) / 4L);
+                    budgetNs = Math.max(200_000L, (budgetNs * 3L) / 4L);
+                    target = Math.max(3, (target * 3) / 4);
+                }
+            } else {
+                budgetNs = Math.max(200_000L, Math.min(550_000L, (long) (baseMs * 42_000.0D)));
+                target = Math.max(3, Math.min(6, (int) Math.round(baseMs / 3.2D)));
+                if (turningFast
+                        || gov.level() == FrameGuard.Level.SEVERE
+                        || gov.level() == FrameGuard.Level.MILD
+                        || gov.isFramePressured()) {
+                    budgetNs = Math.max(140_000L, (budgetNs * 3L) / 4L);
                     target = Math.max(2, (target * 3) / 4);
                 }
             }
@@ -105,19 +128,20 @@ public abstract class ClientLevelMixin {
                         && !localSpike
                         && !gov.isInFrameHitch()
                         && qSize > rampStart;
+                int maxRampTarget = scalableLux ? 16 : 12;
                 if (allowRamp) {
                     double ramp = Math.min(1.0D, (qSize - rampStart) / 384.0D);
-                    long rampCap = Math.min(1_100_000L, Math.max(850_000L, (long) (baseMs * 65_000.0D)));
-                    int rampTarget = Math.min(16, Math.max(8, target + (int) Math.round(ramp * 8.0D)));
+                    long rampCap = Math.min(750_000L, Math.max(400_000L, (long) (baseMs * 65_000.0D)));
+                    int rampTarget = Math.min(maxRampTarget, Math.max(target, target + (int) Math.round(ramp * 6.0D)));
                     long rampBudget = Math.round(budgetNs + ramp * (rampCap - budgetNs));
                     target = Math.min(qSize, Math.max(target, rampTarget));
                     budgetNs = Math.max(budgetNs, Math.min(rampCap, rampBudget));
                 }
                 if (qSize > 256 && !heavyPrevLight) {
-                    target = Math.min(qSize, Math.min(16, Math.max(target, qSize >> 4)));
+                    target = Math.min(qSize, Math.min(maxRampTarget, Math.max(target, qSize >> 5)));
                 }
                 long sharedNs = ClientRuntime.remainingStreamingBudgetNs(budgetNs);
-                long minFloor = qSize > 256 ? Math.min(budgetNs, 240_000L) : 120_000L;
+                long minFloor = qSize > 256 ? Math.min(budgetNs, 180_000L) : 80_000L;
                 budgetNs = Math.min(budgetNs, Math.max(minFloor, sharedNs));
             }
         } else {

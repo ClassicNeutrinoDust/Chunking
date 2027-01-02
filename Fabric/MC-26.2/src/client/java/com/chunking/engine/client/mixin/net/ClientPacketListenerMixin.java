@@ -4,6 +4,7 @@ import com.chunking.engine.chunk.access.net.LocalChunkPacketAccess;
 import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.base.MixinPlugin;
 import com.chunking.engine.chunk.net.LocalChunkTransfer;
+import com.chunking.engine.lighting.LightMaps;
 import com.chunking.engine.scheduler.FrameGuard;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -16,6 +17,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -55,6 +57,10 @@ public abstract class ClientPacketListenerMixin {
     ) {
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS
                 && (Object) packetData instanceof LocalChunkPacketAccess acc) {
+            if (acc.chunking$localSnapshot() != null
+                    || LocalChunkTransfer.decodeToken(acc.chunking$rawBuffer()) != 0L) {
+                return CHUNKING$EMPTY_READ_BUF;
+            }
             LevelChunkSection[] local = acc.chunking$localSections();
             if (local != null && this.level != null && local.length == this.level.getSectionsCount()) {
                 return CHUNKING$EMPTY_READ_BUF;
@@ -86,9 +92,15 @@ public abstract class ClientPacketListenerMixin {
         LevelChunk result;
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS
                 && (Object) packetData instanceof LocalChunkPacketAccess acc) {
-            LevelChunkSection[] local = acc.chunking$localSections();
-            if (local != null && this.level != null && local.length == this.level.getSectionsCount()) {
-                LocalChunkTransfer.setIncomingSections(local);
+            LocalChunkTransfer.LocalSectionSnapshot snap = acc.chunking$localSnapshot();
+            if (snap == null) {
+                long token = LocalChunkTransfer.decodeToken(acc.chunking$rawBuffer());
+                if (token != 0L) {
+                    snap = LocalChunkTransfer.peekLocalSnapshot(token);
+                }
+            }
+            if (snap != null && this.level != null && snap.length == this.level.getSectionsCount()) {
+                LocalChunkTransfer.setIncomingSnapshot(snap);
                 try {
                     result = original.call(instance, x, z, buf, heightmaps, blockEntities);
                 } finally {
@@ -96,7 +108,18 @@ public abstract class ClientPacketListenerMixin {
                     LocalChunkTransfer.setSkipSectionRead(false);
                 }
             } else {
-                result = original.call(instance, x, z, buf, heightmaps, blockEntities);
+                LevelChunkSection[] local = acc.chunking$localSections();
+                if (local != null && this.level != null && local.length == this.level.getSectionsCount()) {
+                    LocalChunkTransfer.setIncomingSections(local);
+                    try {
+                        result = original.call(instance, x, z, buf, heightmaps, blockEntities);
+                    } finally {
+                        LocalChunkTransfer.clearIncomingSections();
+                        LocalChunkTransfer.setSkipSectionRead(false);
+                    }
+                } else {
+                    result = original.call(instance, x, z, buf, heightmaps, blockEntities);
+                }
             }
         } else {
             result = original.call(instance, x, z, buf, heightmaps, blockEntities);
@@ -119,11 +142,60 @@ public abstract class ClientPacketListenerMixin {
             net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet,
             CallbackInfo ci
     ) {
-        if (packet != null
-                && (Object) packet.getChunkData() instanceof LocalChunkPacketAccess acc
-                && acc.chunking$localSections() != null) {
-            acc.chunking$clearLocalSections();
+        if (packet != null && (Object) packet.getChunkData() instanceof LocalChunkPacketAccess acc) {
+            long token = LocalChunkTransfer.decodeToken(acc.chunking$rawBuffer());
+            if (token != 0L) {
+                LocalChunkTransfer.removeLocalSnapshot(token);
+            }
+            if (acc.chunking$localSnapshot() != null || acc.chunking$localSections() != null) {
+                acc.chunking$clearLocalSections();
+            }
         }
+    }
+
+    @Inject(method = "applyLightData", at = @At("HEAD"), require = 0)
+    private void chunking$beginApplyLocalLight(CallbackInfo ci) {
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
+            LocalChunkTransfer.setApplyingLocalLight(true);
+        }
+    }
+
+    @Inject(method = "applyLightData", at = @At("RETURN"), require = 0)
+    private void chunking$endApplyLocalLight(CallbackInfo ci) {
+        LocalChunkTransfer.setApplyingLocalLight(false);
+    }
+
+    @WrapOperation(
+            method = "readSectionList",
+            at = @At(
+                    value = "NEW",
+                    target = "([B)Lnet/minecraft/world/level/chunk/DataLayer;"
+            ),
+            require = 0
+    )
+    private DataLayer chunking$wrapLocalLightDataLayer(byte[] bytes, Operation<DataLayer> original) {
+        if (LocalChunkTransfer.isApplyingLocalLight() && bytes != null && bytes.length == 2048) {
+            int hv = LightMaps.findHomogenousValue(bytes);
+            if (hv < 0) {
+                byte b0 = bytes[0];
+                if (b0 == 0 || b0 == (byte) 0xFF) {
+                    boolean uniform = true;
+                    for (int i = 1; i < 2048; i++) {
+                        if (bytes[i] != b0) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                    if (uniform) {
+                        hv = b0 == 0 ? 0 : 15;
+                    }
+                }
+            }
+            if (hv >= 0) {
+                return new DataLayer(hv);
+            }
+        }
+        return original.call(bytes);
     }
 
     @Inject(method = "handleForgetLevelChunk", at = @At("HEAD"))
@@ -165,6 +237,7 @@ public abstract class ClientPacketListenerMixin {
 
     @Inject(method = {"handleLogin", "handleRespawn"}, at = @At("HEAD"))
     private void chunking$clearNewlyLoadedChunks(CallbackInfo ci) {
+        LocalChunkTransfer.clearAllLocalSnapshots();
         if (this.chunking$newlyLoadedChunks != null) {
             this.chunking$newlyLoadedChunks.clear();
         }

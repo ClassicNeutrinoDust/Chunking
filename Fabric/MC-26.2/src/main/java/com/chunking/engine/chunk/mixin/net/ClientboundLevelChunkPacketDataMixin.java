@@ -47,6 +47,9 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
     private volatile LevelChunkSection[] chunking$localSections;
 
     @Unique
+    private volatile LocalChunkTransfer.LocalSectionSnapshot chunking$localSnapshot;
+
+    @Unique
     private volatile boolean chunking$bufferMaterialized;
 
     @Unique
@@ -58,13 +61,32 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
     }
 
     @Override
+    public LocalChunkTransfer.LocalSectionSnapshot chunking$localSnapshot() {
+        return this.chunking$localSnapshot;
+    }
+
+    @Override
+    public byte[] chunking$rawBuffer() {
+        return this.buffer;
+    }
+
+    @Override
     public void chunking$clearLocalSections() {
         this.chunking$localSections = null;
+        this.chunking$localSnapshot = null;
     }
 
     @Override
     public boolean chunking$isLocalPacket() {
         return this.chunking$localPacket;
+    }
+
+    @Override
+    public void chunking$ensureBufferMaterialized() {
+        if (!this.chunking$bufferMaterialized
+                && (this.chunking$localSnapshot != null || this.chunking$localSections != null)) {
+            this.chunking$materializeLocalBuffer();
+        }
     }
     @Unique
     private static final int CHUNKING$SCRATCH_INITIAL_CAPACITY = 32_768;
@@ -127,17 +149,9 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
         if (!ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
             return original.call(chunk);
         }
-        if (LocalChunkTransfer.isBuildingLocal()) {
-            LevelChunkSection[] src = chunk.getSections();
-            LevelChunkSection[] copy = new LevelChunkSection[src.length];
-            for (int i = 0; i < src.length; i++) {
-                copy[i] = src[i].copy();
-            }
-            this.chunking$localSections = copy;
-            this.chunking$localPacket = true;
-            this.chunking$bufferMaterialized = false;
-            CHUNKING$STASHED_BYTES.set(LocalChunkTransfer.EMPTY_BUFFER);
-            return 0;
+        if (LocalChunkTransfer.isBuildingLocal()
+                && !com.chunking.engine.version.McCompat.isPacketRecorderLoaded()) {
+            return chunking$tryBuildLocalSnapshot(chunk);
         }
         this.chunking$bufferMaterialized = true;
         FriendlyByteBuf scratch = CHUNKING$SCRATCH_BUF.get();
@@ -163,6 +177,81 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
                 scratch.clear();
             }
         }
+    }
+
+    @Unique
+    private int chunking$tryBuildLocalSnapshot(LevelChunk chunk) {
+        LevelChunkSection[] src = chunk.getSections();
+        int n = src.length;
+        @SuppressWarnings("unchecked")
+        com.chunking.engine.chunk.access.PalettedDataAccess<BlockState>[] blockData =
+                new com.chunking.engine.chunk.access.PalettedDataAccess[n];
+        @SuppressWarnings("unchecked")
+        com.chunking.engine.chunk.access.PalettedDataAccess<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>>[] biomeData =
+                new com.chunking.engine.chunk.access.PalettedDataAccess[n];
+        short[] counts = new short[n * 4];
+        net.minecraft.core.IdMap<BlockState> blockMap = null;
+        net.minecraft.core.IdMap<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomeMap = null;
+        boolean allSnap = true;
+        for (int i = 0; i < n; i++) {
+            LevelChunkSection sec = src[i];
+            if (sec == null
+                    || !((Object) sec.getStates() instanceof com.chunking.engine.chunk.access.PalettedContainerAccess<?> sAcc)
+                    || !((Object) sec.getBiomes() instanceof com.chunking.engine.chunk.access.PalettedContainerAccess<?> bAcc)) {
+                allSnap = false;
+                break;
+            }
+            @SuppressWarnings("unchecked")
+            var sPalAcc = (com.chunking.engine.chunk.access.PalettedContainerAccess<BlockState>) sAcc;
+            @SuppressWarnings("unchecked")
+            var bPalAcc = (com.chunking.engine.chunk.access.PalettedContainerAccess<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>>) bAcc;
+            if (blockMap == null && sPalAcc.chunking$strategy() != null) {
+                blockMap = sPalAcc.chunking$strategy().globalMap();
+            }
+            if (biomeMap == null && bPalAcc.chunking$strategy() != null) {
+                biomeMap = bPalAcc.chunking$strategy().globalMap();
+            }
+            com.chunking.engine.chunk.access.PalettedDataAccess<BlockState> sd = sPalAcc.chunking$dataAccess();
+            com.chunking.engine.chunk.access.PalettedDataAccess<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> bd = bPalAcc.chunking$dataAccess();
+            if (sd == null || bd == null) {
+                allSnap = false;
+                break;
+            }
+            sd.chunking$markCowShared();
+            bd.chunking$markCowShared();
+            blockData[i] = sd;
+            biomeData[i] = bd;
+            int base = i << 2;
+            if (sec instanceof com.chunking.engine.chunk.access.LevelChunkSectionAccess secAcc) {
+                counts[base] = secAcc.chunking$nonEmptyBlockCount();
+                counts[base + 1] = secAcc.chunking$fluidCount();
+                counts[base + 2] = secAcc.chunking$tickingBlockCount();
+                counts[base + 3] = secAcc.chunking$tickingFluidCount();
+            } else {
+                allSnap = false;
+                break;
+            }
+        }
+        if (allSnap && blockMap != null && biomeMap != null) {
+            LocalChunkTransfer.LocalSectionSnapshot snap =
+                    new LocalChunkTransfer.LocalSectionSnapshot(blockData, biomeData, counts, blockMap, biomeMap);
+            this.chunking$localSnapshot = snap;
+            this.chunking$localSections = null;
+            this.chunking$localPacket = true;
+            this.chunking$bufferMaterialized = true;
+            CHUNKING$STASHED_BYTES.set(LocalChunkTransfer.registerLocalSnapshot(snap));
+            return 0;
+        }
+        LevelChunkSection[] copy = new LevelChunkSection[n];
+        for (int i = 0; i < n; i++) {
+            copy[i] = src[i].copy();
+        }
+        this.chunking$localSections = copy;
+        this.chunking$localSnapshot = null;
+        this.chunking$localPacket = true;
+        this.chunking$bufferMaterialized = false;
+        CHUNKING$STASHED_BYTES.set(LocalChunkTransfer.EMPTY_BUFFER);
+        return 0;
     }
 
     @WrapOperation(
@@ -213,6 +302,40 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
         if (this.chunking$bufferMaterialized || this.buffer.length != 0) {
             return;
         }
+        LocalChunkTransfer.LocalSectionSnapshot snap = this.chunking$localSnapshot;
+        if (snap != null) {
+            FriendlyByteBuf scratch = CHUNKING$SCRATCH_BUF.get();
+            scratch.clear();
+            try {
+                short[] c = snap.counts;
+                for (int i = 0; i < snap.length; i++) {
+                    int base = i << 2;
+                    scratch.writeShort(c[base]);
+                    scratch.writeShort(c[base + 1]);
+                    var blkS = snap.blockData[i].chunking$storage();
+                    scratch.writeByte(blkS.getBits());
+                    snap.blockData[i].chunking$palette().write(scratch, snap.blockMap);
+                    scratch.writeFixedSizeLongArray(blkS.getRaw());
+                    var bioS = snap.biomeData[i].chunking$storage();
+                    scratch.writeByte(bioS.getBits());
+                    snap.biomeData[i].chunking$palette().write(scratch, snap.biomeMap);
+                    scratch.writeFixedSizeLongArray(bioS.getRaw());
+                }
+                int size = scratch.writerIndex();
+                byte[] bytes = new byte[size];
+                scratch.getBytes(0, bytes, 0, size);
+                this.buffer = bytes;
+                this.chunking$bufferMaterialized = true;
+            } finally {
+                if (scratch.capacity() > CHUNKING$SCRATCH_MAX_RETAIN) {
+                    CHUNKING$SCRATCH_BUF.remove();
+                    scratch.release();
+                } else {
+                    scratch.clear();
+                }
+            }
+            return;
+        }
         LevelChunkSection[] local = this.chunking$localSections;
         if (local != null) {
             FriendlyByteBuf scratch = CHUNKING$SCRATCH_BUF.get();
@@ -246,10 +369,23 @@ public abstract class ClientboundLevelChunkPacketDataMixin implements LocalChunk
 
     @Inject(method = "getReadBuffer", at = @At("HEAD"))
     private void chunking$materializeLocalBufferOnRead(CallbackInfoReturnable<FriendlyByteBuf> cir) {
+        if (LocalChunkTransfer.isSkipSectionRead() || LocalChunkTransfer.hasIncomingSections()) {
+            return;
+        }
+        long token = LocalChunkTransfer.decodeToken(this.buffer);
+        if (token != 0L) {
+            LocalChunkTransfer.LocalSectionSnapshot snap = LocalChunkTransfer.peekLocalSnapshot(token);
+            if (snap != null) {
+                this.chunking$localSnapshot = snap;
+                this.chunking$bufferMaterialized = false;
+                this.buffer = LocalChunkTransfer.EMPTY_BUFFER;
+                this.chunking$materializeLocalBuffer();
+                return;
+            }
+        }
         if (!this.chunking$bufferMaterialized
                 && this.buffer.length == 0
-                && this.chunking$localSections != null
-                && !LocalChunkTransfer.isSkipSectionRead()) {
+                && this.chunking$localSections != null) {
             this.chunking$materializeLocalBuffer();
         }
     }

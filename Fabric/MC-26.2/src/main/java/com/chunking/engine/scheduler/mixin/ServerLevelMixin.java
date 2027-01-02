@@ -28,6 +28,46 @@ public abstract class ServerLevelMixin {
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V",
+                    ordinal = 0
+            ),
+            index = 1,
+            require = 0
+    )
+    private int chunking$budgetBlockTicksPerServerTick(int vanillaMaxTicks) {
+        FrameGuard gov = FrameGuard.get();
+        double lastTickMs = TickBudget.lastRecordedTickMs();
+        if (lastTickMs > 35.0D) {
+            return Math.min(vanillaMaxTicks, 256);
+        }
+        if (lastTickMs > 22.0D || gov.isServerTickPressured()) {
+            return Math.min(vanillaMaxTicks, 512);
+        }
+        boolean fastMotion = false;
+        MoveTracker.PlayerMotion[] motions =
+                ChunkEngine.get().velocityTracker().getAnyActiveMotions();
+        if (motions != null) {
+            for (int i = 0; i < motions.length; i++) {
+                MoveTracker.PlayerMotion m = motions[i];
+                if (m != null && m.speedXZ >= 0.65D) {
+                    fastMotion = true;
+                    break;
+                }
+            }
+        }
+        int activeWorldgen = TaskQueue.inFlightCount()
+                + ChunkEngine.get().featureLock().activeDispatchedCount()
+                + (LoadPacer.hasPending() ? 1 : 0);
+        if (gov.isInitialWorldLoadWindow() || activeWorldgen > 0 || fastMotion) {
+            return Math.min(vanillaMaxTicks, 1024);
+        }
+        return vanillaMaxTicks;
+    }
+
+    @ModifyArg(
+            method = "tick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V",
                     ordinal = 1
             ),
             index = 1,

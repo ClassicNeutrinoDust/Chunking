@@ -54,6 +54,9 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
     @Final
     private Strategy<T> strategy;
 
+    @Shadow
+    protected abstract PalettedContainer.Data<T> createOrReuseData(PalettedContainer.Data<T> data, int bits);
+
     @Unique
     private static final MethodHandle CHUNKING$SINGLE_VAL_SETTER = chunking$resolveSingleValSetter();
 
@@ -193,13 +196,88 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
                 && s.getIndex(0, 1, 0) == 256;
     }
 
-    @Inject(method = "onResize", at = @At("HEAD"))
-    private void chunking$invalidateCacheOnResize(int bits, T objectAdded, CallbackInfoReturnable<Integer> cir) {
+    @Unique
+    private void chunking$clearCaches() {
         this.chunking$lastPalette = null;
         this.chunking$lastPrevPalette = null;
         this.chunking$hasPrevId = false;
         this.chunking$idCachePalette = null;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void chunking$detachIfCow() {
+        PalettedContainer.Data<T> cur = this.data;
+        if (cur != null && ((PalettedDataAccess<T>) (Object) cur).chunking$isCowShared()) {
+            this.data = cur.copy();
+            chunking$clearCaches();
+        }
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void chunking$installDataFromLocal(PalettedDataAccess<T> srcData) {
+        if (srcData == null) {
+            return;
+        }
+        srcData.chunking$markCowShared();
+        this.data = (PalettedContainer.Data<T>) (Object) srcData;
+        chunking$clearCaches();
+    }
+
+    @Inject(method = "onResize", at = @At("HEAD"))
+    private void chunking$invalidateCacheOnResize(int bits, T objectAdded, CallbackInfoReturnable<Integer> cir) {
+        chunking$detachIfCow();
+        chunking$clearCaches();
         this.chunking$resizedDuringIdFor = true;
+    }
+
+    @Inject(
+            method = {
+                    "getAndSet(IIILjava/lang/Object;)Ljava/lang/Object;",
+                    "getAndSetUnchecked(IIILjava/lang/Object;)Ljava/lang/Object;",
+                    "getAndSet(ILjava/lang/Object;)Ljava/lang/Object;"
+            },
+            at = @At("HEAD")
+    )
+    private void chunking$cowDetachOnGetAndSet(CallbackInfoReturnable<T> cir) {
+        chunking$detachIfCow();
+    }
+
+    @Inject(
+            method = {
+                    "set(IIILjava/lang/Object;)V",
+                    "set(ILjava/lang/Object;)V",
+                    "read(Lnet/minecraft/network/FriendlyByteBuf;)V"
+            },
+            at = @At("HEAD")
+    )
+    private void chunking$cowDetachOnSetOrRead(CallbackInfo ci) {
+        chunking$detachIfCow();
+    }
+
+    @Inject(method = "fillUnchecked", at = @At("HEAD"), require = 0)
+    private void chunking$cowDetachOnFillUnchecked(CallbackInfo ci) {
+        chunking$detachIfCow();
+    }
+
+    @WrapOperation(
+            method = "<init>(Lnet/minecraft/world/level/chunk/PalettedContainer;)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/chunk/PalettedContainer$Data;copy()Lnet/minecraft/world/level/chunk/PalettedContainer$Data;"
+            ),
+            require = 0
+    )
+    private PalettedContainer.Data<T> chunking$cowCopyData(
+            PalettedContainer.Data<T> srcData,
+            Operation<PalettedContainer.Data<T>> original
+    ) {
+        if ((Object) srcData instanceof PalettedDataAccess<?> acc) {
+            acc.chunking$markCowShared();
+            return srcData;
+        }
+        return original.call(srcData);
     }
 
     @Override
@@ -209,7 +287,16 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
         }
         try {
             PalettedDataAccess<T> d = chunking$data();
-            if (!(d.chunking$storage() instanceof ZeroBitStorage)) {
+            if (!(d.chunking$storage() instanceof ZeroBitStorage) || d.chunking$isCowShared()) {
+                PalettedContainer.Data<T> fresh = this.createOrReuseData(null, 0);
+                Palette<T> freshPal = ((PalettedDataAccess<T>) (Object) fresh).chunking$palette();
+                if (freshPal instanceof SingleValuePalette && CHUNKING$SINGLE_VAL_SETTER != null) {
+                    CHUNKING$SINGLE_VAL_SETTER.invokeExact((Object) freshPal, (Object) value);
+                    java.lang.invoke.VarHandle.releaseFence();
+                    this.data = fresh;
+                    chunking$clearCaches();
+                    return true;
+                }
                 return false;
             }
             Palette<T> pal = d.chunking$palette();
@@ -310,9 +397,18 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             Consumer<T> nonAirOverwriteHandler
     ) {
+        chunking$detachIfCow();
         PalettedDataAccess<T> d = chunking$data();
-        if (d.chunking$storage() instanceof ZeroBitStorage && d.chunking$palette().valueFor(0) == value) {
-            return 0;
+        if (d.chunking$storage() instanceof ZeroBitStorage) {
+            T curVal = d.chunking$palette().valueFor(0);
+            if (curVal == value) {
+                return 0;
+            }
+            if (cw == 16 && ch == 16 && localBaseX == 0 && localBaseY == 0 && localBaseZ == 0
+                    && curVal == airValue
+                    && chunking$trySetUniformSingleValue(value)) {
+                return 4096;
+            }
         }
         Palette<T> curPal = d.chunking$palette();
         int newId;
@@ -349,6 +445,32 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
         this.chunking$idCacheAirId = airId;
         this.chunking$idCacheDefVal = value;
         this.chunking$idCacheDefId = newId;
+        if (cw == 16 && ch == 16 && localBaseX == 0 && localBaseY == 0 && localBaseZ == 0 && chunking$isStandard4Bit(storage)) {
+            long[] raw = storage.getRaw();
+            long airWord = (long) airId * 0x1111111111111111L;
+            long newWord = (long) newId * 0x1111111111111111L;
+            boolean allAir = true;
+            boolean allNew = true;
+            for (int i = 0; i < 256; i++) {
+                long w = raw[i];
+                if (w != airWord) {
+                    allAir = false;
+                }
+                if (w != newWord) {
+                    allNew = false;
+                }
+                if (!allAir && !allNew) {
+                    break;
+                }
+            }
+            if (allNew) {
+                return 0;
+            }
+            if (allAir) {
+                Arrays.fill(raw, newWord);
+                return 4096;
+            }
+        }
         if (cw == 4 && (localBaseX & 3) == 0 && chunking$isStandard4Bit(storage)) {
             long[] raw = storage.getRaw();
             int shift = localBaseX << 2;
@@ -468,6 +590,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             Consumer<T> nonAirOverwriteHandler
     ) {
+        chunking$detachIfCow();
         PalettedDataAccess<T> d = chunking$data();
         Palette<T> curPal = d.chunking$palette();
         PaletteResize<T> resize = (PaletteResize<T>) (Object) this;
@@ -621,6 +744,7 @@ public abstract class PalettedContainerMixin<T> implements PalettedContainerAcce
             T airValue,
             int[] outExtraCounts
     ) {
+        chunking$detachIfCow();
         PalettedDataAccess<T> d = chunking$data();
         Palette<T> curPal = d.chunking$palette();
         PaletteResize<T> resize = (PaletteResize<T>) (Object) this;

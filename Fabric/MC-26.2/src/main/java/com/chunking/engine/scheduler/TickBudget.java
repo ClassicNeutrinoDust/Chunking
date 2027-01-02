@@ -9,7 +9,7 @@ import java.util.Arrays;
 public final class TickBudget {
     public static final float MAX_LOCAL_CHUNKS_PER_TICK = 64.0F;
     public static final float MAX_REMOTE_CHUNKS_PER_TICK = 48.0F;
-    public static final float LIVE_LOCAL_BATCH_CAP = 36.0F;
+    public static final float LIVE_LOCAL_BATCH_CAP = 48.0F;
     public static final float LIVE_REMOTE_BATCH_CAP = 32.0F;
 
     private static volatile double lastInstantTickMs = 5.0D;

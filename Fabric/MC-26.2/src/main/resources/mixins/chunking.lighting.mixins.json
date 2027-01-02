@@ -6,6 +6,7 @@
   "mixins": [
     "BlockLightEngineMixin",
     "ChunkSkyLightSourcesMixin",
+    "DataLayerMixin",
     "DataLayerStorageMapMixin",
     "LayerLightSectionStorageMixin",
     "LevelLightEngineMixin",

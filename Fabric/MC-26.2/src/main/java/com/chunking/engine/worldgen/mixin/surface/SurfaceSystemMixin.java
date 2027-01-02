@@ -40,7 +40,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 @Mixin(SurfaceSystem.class)
-public abstract class SurfaceSystemMixin {
+public abstract class SurfaceSystemMixin implements FastSurface.SurfaceExtensions {
     @Shadow
     @Final
     private BlockState defaultBlock;
@@ -185,7 +185,7 @@ public abstract class SurfaceSystemMixin {
                         noiseChunk,
                         ruleSource,
                         possibleBiomes,
-                        this.chunking$getSurfaceExtensions()
+                        this
                 );
             } else {
                 original.call(randomState, biomeManager, useLegacyRandom, generationContext, protoChunk, noiseChunk, ruleSource, possibleBiomes);
@@ -302,35 +302,30 @@ public abstract class SurfaceSystemMixin {
         return instance.getValue(x, y, z);
     }
 
+    @Override
     @Unique
-    private FastSurface.SurfaceExtensions chunking$surfaceExtensions;
+    public void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level) {
+        this.erodedBadlandsExtension(column, x, z, height, level);
+    }
 
+    @Override
     @Unique
-    private FastSurface.SurfaceExtensions chunking$getSurfaceExtensions() {
-        FastSurface.SurfaceExtensions ext = this.chunking$surfaceExtensions;
-        if (ext == null) {
-            ext = new FastSurface.SurfaceExtensions() {
-                @Override
-                public void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level) {
-                    erodedBadlandsExtension(column, x, z, height, level);
-                }
+    public void frozenOcean(
+            int minSurfaceLevel,
+            Biome biome,
+            BlockColumn column,
+            BlockPos.MutableBlockPos pos,
+            int x,
+            int z,
+            int height
+    ) {
+        this.frozenOceanExtension(minSurfaceLevel, biome, column, pos, x, z, height);
+    }
 
-                @Override
-                public void frozenOcean(
-                        int minSurfaceLevel,
-                        Biome biome,
-                        BlockColumn column,
-                        BlockPos.MutableBlockPos pos,
-                        int x,
-                        int z,
-                        int height
-                ) {
-                    frozenOceanExtension(minSurfaceLevel, biome, column, pos, x, z, height);
-                }
-            };
-            this.chunking$surfaceExtensions = ext;
-        }
-        return ext;
+    @Override
+    @Unique
+    public int chunking$getSurfaceDepth(int x, int z) {
+        return this.getSurfaceDepth(x, z);
     }
 
     /**

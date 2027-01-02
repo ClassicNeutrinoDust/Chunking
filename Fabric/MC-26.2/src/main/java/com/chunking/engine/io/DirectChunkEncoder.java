@@ -380,7 +380,7 @@ public final class DirectChunkEncoder {
             if (entities == null || !writeCompoundListEntry(dos, "entities", entities)) {
                 return false;
             }
-            long[] carvingMask = data.carvingMask();
+            long[] carvingMask = com.chunking.engine.version.McCompat.carvingMask(data);
             if (carvingMask != null) {
                 writeLongArrayEntry(dos, "carving_mask", carvingMask, carvingMask.length);
             }
@@ -465,7 +465,7 @@ public final class DirectChunkEncoder {
             }
 
             if (blockLight != null) {
-                byte[] blData = blockLight.getData();
+                byte[] blData = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(blockLight);
                 if (blData == null) {
                     return false;
                 }
@@ -473,7 +473,7 @@ public final class DirectChunkEncoder {
             }
 
             if (skyLight != null) {
-                byte[] slData = skyLight.getData();
+                byte[] slData = com.chunking.engine.lighting.LightMaps.snapshotDataLayerBytes(skyLight);
                 if (slData == null) {
                     return false;
                 }

@@ -616,6 +616,37 @@ public abstract class NoiseGeneratorMixin {
             noiseChunk.swapSlices();
         }
         noiseChunk.stopInterpolation();
+        if (bulkSolidEligible) {
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection sec = sections[i];
+                if (sec == null) {
+                    continue;
+                }
+                LevelChunkSectionAccess secAcc = (LevelChunkSectionAccess) sec;
+                if (secAcc.chunking$nonEmptyBlockCount() != 4096 || secAcc.chunking$fluidCount() != 0) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                com.chunking.engine.chunk.access.PalettedContainerAccess<BlockState> pca =
+                        (com.chunking.engine.chunk.access.PalettedContainerAccess<BlockState>) (Object) sec.getStates();
+                com.chunking.engine.chunk.access.PalettedDataAccess<BlockState> da = pca.chunking$dataAccess();
+                if (da == null || da.chunking$storage() instanceof net.minecraft.util.ZeroBitStorage) {
+                    continue;
+                }
+                net.minecraft.world.level.chunk.Palette<BlockState> pal = da.chunking$palette();
+                int ps = pal.getSize();
+                if (ps == 1 && pal.valueFor(0) == defaultBlock) {
+                    secAcc.chunking$tryFillUniformSolid(defaultBlock);
+                } else if (ps == 2) {
+                    BlockState b0 = pal.valueFor(0);
+                    BlockState b1 = pal.valueFor(1);
+                    if ((b0 == AIR && b1 == defaultBlock) || (b0 == defaultBlock && b1 == AIR)) {
+                        secAcc.chunking$tryFillUniformSolid(defaultBlock);
+                    }
+                }
+            }
+        }
         if (MixinPlugin.isLithiumLoaded()) {
             LevelChunkSection[] sections = chunk.getSections();
             for (int i = 0; i < sections.length; i++) {

@@ -13,6 +13,10 @@ public interface PalettedContainerAccess<T> {
         return null;
     }
 
+    default void chunking$detachIfCow() {}
+
+    default void chunking$installDataFromLocal(PalettedDataAccess<T> srcData) {}
+
     default boolean chunking$trySetUniformSingleValue(T value) {
         return false;
     }

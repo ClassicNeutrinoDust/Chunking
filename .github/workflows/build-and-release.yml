@@ -3,7 +3,7 @@ name: Build and Release
 on:
   push:
     branches:
-      - MC-26.2
+      - 'MC-*'
     paths-ignore:
       - 'README.md'
       - 'LICENSE'

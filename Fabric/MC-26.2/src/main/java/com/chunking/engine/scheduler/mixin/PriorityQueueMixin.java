@@ -209,7 +209,7 @@ public abstract class PriorityQueueMixin {
                     }
                 }
             }
-            for (int r = 2; r <= 3; r++) {
+            for (int r = 2; r <= 8; r++) {
                 for (int d = -r; d <= r; d++) {
                     for (int side = 0; side < 4; side++) {
                         int nx;

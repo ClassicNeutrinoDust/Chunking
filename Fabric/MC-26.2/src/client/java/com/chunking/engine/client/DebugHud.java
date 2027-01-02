@@ -31,6 +31,10 @@ public final class DebugHud {
 
     private DebugHud() {}
 
+    public static boolean isVisible() {
+        return visible;
+    }
+
     public static void setVisible(boolean show) {
         visible = show;
     }

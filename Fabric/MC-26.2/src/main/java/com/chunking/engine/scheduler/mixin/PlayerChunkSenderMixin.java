@@ -188,7 +188,7 @@ public abstract class PlayerChunkSenderMixin {
             float maxRate = chunking$clientMaxRate(gov, lastTickMs, speedSq);
             int sendPct = ModConfig.CHUNK_SEND_SPEED;
             if (sendPct != 100) {
-                maxRate = Mth.clamp(maxRate * (sendPct / 100.0F), 1.0F, MAX_LOCAL_CHUNKS_PER_TICK);
+                maxRate = Math.clamp(maxRate * (sendPct / 100.0F), 1.0F, MAX_LOCAL_CHUNKS_PER_TICK);
             }
             float minRate = Math.min(maxRate, speedSq >= 16.0D ? 4.0F : (speedSq >= 0.64D ? 2.0F : 1.0F));
             long now = System.nanoTime();
@@ -201,7 +201,7 @@ public abstract class PlayerChunkSenderMixin {
                     ? 1.0D
                     : Math.max(0.10D, Math.min(1.0D, (now - prev) / 50_000_000.0D));
             float scaledRate = (float) Math.max(minRate, Math.min(maxRate, Math.ceil(maxRate * elapsedTicks)));
-            this.desiredChunksPerTick = Mth.clamp(scaledRate, minRate, maxRate);
+            this.desiredChunksPerTick = Math.clamp(scaledRate, minRate, maxRate);
             this.batchQuota = Math.min(this.batchQuota, maxRate);
             this.maxUnacknowledgedBatches = nextMaxUnack;
             return;
@@ -261,8 +261,8 @@ public abstract class PlayerChunkSenderMixin {
         int sendPct = ModConfig.CHUNK_SEND_SPEED;
         if (sendPct != 100) {
             float mul = sendPct / 100.0F;
-            scaledQuota = Mth.clamp(scaledQuota * mul, 1.0F, cap);
-            adaptiveRate = Mth.clamp(adaptiveRate * mul, 1.0F, cap);
+            scaledQuota = Math.clamp(scaledQuota * mul, 1.0F, cap);
+            adaptiveRate = Math.clamp(adaptiveRate * mul, 1.0F, cap);
         }
 
         this.desiredChunksPerTick = scaledQuota;
@@ -285,19 +285,21 @@ public abstract class PlayerChunkSenderMixin {
         boolean ultraFast = speedSq >= 16.0D;
         boolean igpu = gov.isIntegratedGpu();
         float rate;
-        if (gov.isInitialWorldLoadWindow()) {
+        if (gov.isColdStartShieldWindow()) {
+            rate = igpu ? 3.5F : 6.0F;
+        } else if (gov.isInitialWorldLoadWindow()) {
             rate = igpu ? (movingFast ? 4.0F : 2.5F) : (movingFast ? 7.0F : 5.0F);
         } else if (gov.level() == FrameGuard.Level.SEVERE || tickMs > 40.0D) {
             rate = ultraFast ? 18.0F : (movingFast ? 10.0F : 6.0F);
         } else if (gov.level() == FrameGuard.Level.MILD || gov.isServerTickPressured() || tickMs > 28.0D) {
-            rate = ultraFast ? 24.0F : (veryFast ? 14.0F : (movingFast ? 11.5F : 8.0F));
+            rate = ultraFast ? 30.0F : (veryFast ? 18.0F : (movingFast ? 11.5F : 8.0F));
         } else {
             float calmRate = igpu
                     ? (ultraFast ? 14.0F : (veryFast ? 10.0F : (movingFast ? 7.0F : 4.5F)))
-                    : (ultraFast ? 30.0F : (veryFast ? 18.0F : (movingFast ? 13.0F : 7.0F)));
+                    : (ultraFast ? 40.0F : (veryFast ? 24.0F : (movingFast ? 15.0F : 7.0F)));
             float busyRate = igpu
                     ? (ultraFast ? 9.0F : (veryFast ? 6.5F : (movingFast ? 4.5F : 2.5F)))
-                    : (ultraFast ? 20.0F : (veryFast ? 12.0F : (movingFast ? 8.0F : 3.5F)));
+                    : (ultraFast ? 28.0F : (veryFast ? 16.0F : (movingFast ? 10.0F : 3.5F)));
             float t = Math.max(0.0F, Math.min(1.0F, (gov.clientRenderLoad() - 0.25F) / 0.60F));
             rate = calmRate + t * (busyRate - calmRate);
             rate = gov.isClientRenderPipelineBusy() ? Math.min(rate, busyRate) : rate;
@@ -310,11 +312,11 @@ public abstract class PlayerChunkSenderMixin {
         }
         int pktQ = gov.clientPacketQueueSize();
         int lightQ = gov.clientLightQueueSize();
-        if (pktQ >= 48 || lightQ >= 384) {
+        if (pktQ >= 160 || lightQ >= 1024) {
             float floor = ultraFast ? 4.0F : 2.0F;
             rate = Math.min(rate, Math.max(floor, rate * 0.50F));
-        } else if (pktQ >= 16 || lightQ >= 160) {
-            float qPressure = Math.max((pktQ - 16) / 32.0F, (lightQ - 160) / 224.0F);
+        } else if (pktQ >= 80 || lightQ >= 512) {
+            float qPressure = Math.max((pktQ - 80) / 80.0F, (lightQ - 512) / 512.0F);
             float qFactor = Math.max(0.50F, 1.0F - 0.50F * Math.min(1.0F, qPressure));
             rate = Math.max(ultraFast ? 4.0F : 2.0F, rate * qFactor);
         }
@@ -324,10 +326,13 @@ public abstract class PlayerChunkSenderMixin {
     @Unique
     private static int chunking$clientMaxUnack(FrameGuard gov, double tickMs, double speedSq) {
         boolean ultraFast = speedSq >= 16.0D;
-        if (gov.clientPacketQueueSize() >= 32 || gov.clientLightQueueSize() >= 256) {
+        if (gov.clientPacketQueueSize() >= 128 || gov.clientLightQueueSize() >= 768) {
             return ultraFast ? 2 : 1;
         }
         if (gov.isIntegratedGpu()) {
+            return 2;
+        }
+        if (gov.isColdStartShieldWindow()) {
             return 2;
         }
         if (gov.isInitialWorldLoadWindow()) {
@@ -336,7 +341,7 @@ public abstract class PlayerChunkSenderMixin {
         if (gov.level() != FrameGuard.Level.CALM || gov.isServerTickPressured() || tickMs > 28.0D) {
             return ultraFast ? 3 : 2;
         }
-        return ultraFast ? 4 : 2;
+        return ultraFast ? 6 : (speedSq >= 2.25D ? 3 : 2);
     }
 
     @Unique
@@ -366,7 +371,7 @@ public abstract class PlayerChunkSenderMixin {
                 float mult = speedSq >= 16.0D ? 3.0F : (speedSq >= 2.25D ? 2.5F : (speedSq >= 0.64D ? 2.0F : 1.4F));
                 float maxRate = chunking$clientMaxRate(gov, tickMs, speedSq);
                 float minRate = Math.min(maxRate, speedSq >= 16.0D ? 4.0F : (speedSq >= 0.64D ? 2.0F : 1.0F));
-                this.desiredChunksPerTick = Mth.clamp(desiredChunksPerTick * mult, minRate, maxRate);
+                this.desiredChunksPerTick = Math.clamp(desiredChunksPerTick * mult, minRate, maxRate);
                 this.maxUnacknowledgedBatches = chunking$clientMaxUnack(gov, tickMs, speedSq);
                 return;
             }
@@ -492,7 +497,7 @@ public abstract class PlayerChunkSenderMixin {
 
         if (this.chunking$lastEmptySendNs != 0L
                 && this.pendingChunks.size() == this.chunking$lastEmptyPendingSize
-                && (System.nanoTime() - this.chunking$lastEmptySendNs) < 30_000_000L) {
+                && (System.nanoTime() - this.chunking$lastEmptySendNs) < 8_000_000L) {
             cir.setReturnValue(List.of());
             return;
         }

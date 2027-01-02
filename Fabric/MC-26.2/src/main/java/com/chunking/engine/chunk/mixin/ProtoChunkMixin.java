@@ -139,6 +139,9 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
 
     @Unique
     private static boolean chunking$sameStandardSolidHeightmapProps(BlockState prev, BlockState state, boolean hasNoLeaves) {
+        if (prev == state) {
+            return true;
+        }
         if (!prev.isAir() && prev.blocksMotion() && !state.isAir() && state.blocksMotion()) {
             return !hasNoLeaves
                     || (!(prev.getBlock() instanceof LeavesBlock) && !(state.getBlock() instanceof LeavesBlock));
@@ -231,8 +234,13 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
                 Predicate<BlockState>[] preds = cached.preds();
                 for (int i = 0; i < len; i++) {
                     Predicate<BlockState> pred = preds[i];
-                    if (pred == null || pred.test(prev) != pred.test(state)
-                            || (pred.test(state) && y + 1 > hms[i].getFirstAvailable(lx, lz))) {
+                    if (pred == null) {
+                        hms[i].update(lx, y, lz, state);
+                        continue;
+                    }
+                    boolean stateMatches = pred.test(state);
+                    if (pred.test(prev) != stateMatches
+                            || (stateMatches && y + 1 > hms[i].getFirstAvailable(lx, lz))) {
                         hms[i].update(lx, y, lz, state);
                     }
                 }
@@ -297,9 +305,16 @@ public abstract class ProtoChunkMixin extends ChunkAccess implements ChunkAccess
                     allStandard = false;
                 }
                 count++;
-                if (prev != state && (pred == null || pred.test(prev) != pred.test(state)
-                        || (pred.test(state) && y + 1 > hm.getFirstAvailable(lx, lz)))) {
-                    hm.update(lx, y, lz, state);
+                if (prev != state) {
+                    if (pred == null) {
+                        hm.update(lx, y, lz, state);
+                    } else {
+                        boolean stateMatches = pred.test(state);
+                        if (pred.test(prev) != stateMatches
+                                || (stateMatches && y + 1 > hm.getFirstAvailable(lx, lz))) {
+                            hm.update(lx, y, lz, state);
+                        }
+                    }
                 }
             }
         }

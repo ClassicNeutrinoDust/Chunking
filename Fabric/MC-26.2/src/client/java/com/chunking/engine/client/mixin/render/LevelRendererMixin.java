@@ -1,6 +1,7 @@
 package com.chunking.engine.client.mixin.render;
 
 import com.chunking.engine.client.ClientRuntime;
+import com.chunking.engine.client.access.LevelRendererVisibleAccess;
 import com.chunking.engine.base.MixinPlugin;
 import com.chunking.engine.scheduler.FrameGuard;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -29,7 +30,19 @@ import java.lang.invoke.VarHandle;
 
 // sets budget, defers sync compiles; keeps draw passes
 @Mixin(LevelRenderer.class)
-public abstract class LevelRendererMixin {
+public abstract class LevelRendererMixin implements LevelRendererVisibleAccess {
+    @Unique
+    private int chunking$visibleVersion;
+
+    @Override
+    public int chunking$visibleVersion() {
+        return this.chunking$visibleVersion;
+    }
+
+    @Inject(method = "clearVisibleSections", at = @At("HEAD"), require = 0)
+    private void chunking$bumpVisibleVersion(CallbackInfo ci) {
+        this.chunking$visibleVersion++;
+    }
     @Unique
     private long chunking$syncCompileDeadlineNs;
 
@@ -80,6 +93,9 @@ public abstract class LevelRendererMixin {
 
     @Inject(method = "compileSections", at = @At("HEAD"), require = 0)
     private void chunking$beginCompileSectionsFrame(CameraRenderState cameraRenderState, CallbackInfo ci) {
+        if (MixinPlugin.isSodiumLoaded() || MixinPlugin.isVulkanModLoaded()) {
+            return;
+        }
         this.chunking$syncCompilesThisFrame = 0;
         ClientRuntime runtime = ClientRuntime.get();
         FrameGuard gov = FrameGuard.get();
@@ -173,55 +189,30 @@ public abstract class LevelRendererMixin {
             CameraRenderState cameraRenderState,
             Matrix4fc modelViewMatrix,
             GpuBufferSlice fogBuffer,
-            Vector4f skyColor,
-            boolean shouldRenderSky,
+            Vector4f fogColor,
+            boolean renderDebug,
             CallbackInfo ci
     ) {
         if (!this.chunking$boostedRenderPriority) {
             this.chunking$boostedRenderPriority = true;
             try {
-                // stay at NORM_PRIORITY to avoid Windows stalls
+                com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
+                // stay at NORM_PRIORITY / OS default QoS unless opted in to avoid Windows/OpenGL contention
                 if (Boolean.parseBoolean(System.getProperty("chunking.client_render_boost", "false"))) {
                     Thread cur = Thread.currentThread();
                     int targetPrio = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
                     if (cur.getPriority() != targetPrio) {
                         cur.setPriority(targetPrio);
                     }
+                    com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
                 }
-                com.chunking.engine.base.core.ThreadHints.preferHighPerformanceCurrentThread();
             } catch (Throwable ignored) {
             }
         }
-        if (!chunking$renderThreadPinned) {
-            chunking$renderThreadPinned = true;
-            try {
-                com.chunking.engine.base.core.ThreadHints.preferPCoreCurrentThread();
-            } catch (Throwable ignored) {
-            }
-        }
+        chunking$renderThreadPinned = true;
         if (!this.chunking$gpuProbed) {
             this.chunking$gpuProbed = true;
-            try {
-                com.mojang.blaze3d.systems.GpuDevice dev = com.mojang.blaze3d.systems.RenderSystem.tryGetDevice();
-                if (dev != null) {
-                    com.mojang.blaze3d.systems.DeviceInfo info = dev.getDeviceInfo();
-                    if (info != null) {
-                        com.mojang.blaze3d.systems.DeviceType type = info.type();
-                        boolean igpu = FrameGuard.classifyIntegratedGpu(
-                                info.vendorName(),
-                                info.name(),
-                                type == com.mojang.blaze3d.systems.DeviceType.INTEGRATED
-                                        || type == com.mojang.blaze3d.systems.DeviceType.CPU,
-                                type == com.mojang.blaze3d.systems.DeviceType.DISCRETE
-                        );
-                        FrameGuard.get().setIntegratedGpu(igpu);
-                        com.chunking.engine.ChunkingMod.LOGGER.info(
-                                "Chunking GPU profile: {} ({}, type={}) -> {}",
-                                info.name(), info.vendorName(), type, igpu ? "iGPU-optimized" : "discrete");
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
+            com.chunking.engine.version.McClientCompat.probeIntegratedGpu();
         }
         if (this.chunking$renderPassDepth > 0) {
             long nowCheck = System.nanoTime();
@@ -244,18 +235,22 @@ public abstract class LevelRendererMixin {
         this.chunking$renderPassDepth = 1;
         this.chunking$lastRenderPassNs = nowNs;
         this.chunking$renderPassStartNs = nowNs;
-        Minecraft mcFrame = Minecraft.getInstance();
+        Minecraft mc = Minecraft.getInstance();
         FrameGuard gov = FrameGuard.get();
-        if (mcFrame == null || mcFrame.isWindowActive()) {
+        if (mc == null || mc.isWindowActive()) {
             gov.onFrame(nowNs);
+        } else {
+            gov.onUnfocusedFrame(nowNs);
         }
         ClientRuntime.onRenderFrame(nowNs, gov.frameBaselineMs());
-        com.chunking.engine.base.core.LiveStats.get().onFrame(nowNs);
+        com.chunking.engine.base.core.LiveStats liveStats = com.chunking.engine.base.core.LiveStats.get();
+        if (com.chunking.engine.client.DebugHud.isVisible() || liveStats.hasFrameSink()) {
+            liveStats.onFrame(nowNs);
+        }
 
         if (cameraRenderState == null || cameraRenderState.pos == null) {
             return;
         }
-        Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.options == null || mc.level == null) {
             return;
         }
@@ -290,6 +285,7 @@ public abstract class LevelRendererMixin {
     private void chunking$onResetLevelRenderData(CallbackInfo ci) {
         this.chunking$renderPassDepth = 0;
         this.chunking$renderPassStartNs = 0L;
+        this.chunking$visibleVersion++;
         ClientRuntime.get().onWorldReset();
     }
 }

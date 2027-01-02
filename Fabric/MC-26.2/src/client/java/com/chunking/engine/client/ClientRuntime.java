@@ -270,11 +270,11 @@ public final class ClientRuntime {
                     frameLoad = absLoad;
                 }
             }
-            float pktLoad = clientPacketQueueSize > 8
-                    ? Math.min(1.0F, (clientPacketQueueSize - 8) / 24.0F)
+            float pktLoad = clientPacketQueueSize > 32
+                    ? Math.min(0.60F, (clientPacketQueueSize - 32) / 96.0F)
                     : 0.0F;
-            float lightLoad = clientLightQueueSize > 256
-                    ? Math.min(0.65F, (clientLightQueueSize - 256) / 512.0F)
+            float lightLoad = clientLightQueueSize > 512
+                    ? Math.min(0.55F, (clientLightQueueSize - 512) / 1024.0F)
                     : 0.0F;
             // treat render pass as busy past 82% duty cycle
             long dutyDenomNs = Math.max(ewma, 16_666_667L);
@@ -331,29 +331,29 @@ public final class ClientRuntime {
         boolean movingFast = rt.isMovingFast();
 
         if (ModConfig.CLIENT_FPS_OPTIMIZATIONS) {
-            long baselineNs = (long) (Math.max(4.0D, gov.frameBaselineMs()) * 1_000_000.0D);
+            long baselineNs = (long) (Math.max(2.2D, gov.frameBaselineMs()) * 1_000_000.0D);
             if (initialLoad) {
                 long scaled = (long) (baselineNs * 0.16D);
-                return Math.max(550_000L, Math.min(1_300_000L, scaled));
+                return Math.max(380_000L, Math.min(1_300_000L, scaled));
             }
             if (lvl == FrameGuard.Level.SEVERE || hitch) {
                 long scaled = (long) (baselineNs * 0.14D);
-                return Math.max(450_000L, Math.min(1_100_000L, scaled));
+                return Math.max(280_000L, Math.min(1_100_000L, scaled));
             }
             if (lvl == FrameGuard.Level.MILD || gov.isFramePressured() || localSpike) {
                 long scaled = (long) (baselineNs * 0.20D);
-                return Math.max(650_000L, Math.min(2_400_000L, scaled));
+                return Math.max(360_000L, Math.min(2_400_000L, scaled));
             }
             if (turningFast) {
                 long scaled = (long) (baselineNs * 0.20D);
-                return Math.max(650_000L, Math.min(2_400_000L, scaled));
+                return Math.max(360_000L, Math.min(2_400_000L, scaled));
             }
             if (movingFast) {
                 long scaled = (long) (baselineNs * 0.24D);
-                return Math.max(850_000L, Math.min(3_500_000L, scaled));
+                return Math.max(500_000L, Math.min(3_500_000L, scaled));
             }
             long scaled = (long) (baselineNs * 0.22D);
-            return Math.max(750_000L, Math.min(2_800_000L, scaled));
+            return Math.max(420_000L, Math.min(2_800_000L, scaled));
         }
 
         long baselineNs = (long) (Math.max(4.0D, gov.frameBaselineMs()) * 1_000_000.0D);
@@ -413,6 +413,10 @@ public final class ClientRuntime {
 
     public static boolean isStreamingBudgetExhausted() {
         return streamingBudgetTotalNs > 0L && streamingBudgetSpentNs >= streamingBudgetTotalNs;
+    }
+
+    public double smoothedSpeedBps() {
+        return this.smoothedSpeedBps;
     }
 
     public boolean isMovingFast() {

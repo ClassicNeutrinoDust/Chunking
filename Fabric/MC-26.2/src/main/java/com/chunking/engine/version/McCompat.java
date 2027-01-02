@@ -45,6 +45,16 @@ public final class McCompat {
         return pkt.getChunkData();
     }
 
+    public static net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData lightData(
+            ClientboundLevelChunkWithLightPacket pkt) {
+        return pkt.getLightData();
+    }
+
+    public static java.util.List<byte[]> skyUpdates(
+            net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData data) {
+        return data.getSkyUpdates();
+    }
+
     public static long[] carvingMask(SerializableChunkData data) {
         return data.carvingMask();
     }

@@ -518,7 +518,7 @@ public final class AreaLock {
             if (up != TaskQueue.NO_URGENT_CHUNK) {
                 int ux = ChunkPos.getX(up);
                 int uz = ChunkPos.getZ(up);
-                if (Math.max(Math.abs((long) req.chunkX - (long) ux), Math.abs((long) req.chunkZ - (long) uz)) <= 1L) {
+                if (Math.max(Math.abs((long) req.chunkX - (long) ux), Math.abs((long) req.chunkZ - (long) uz)) <= 2L) {
                     this.r1UrgentQueue.offer(req);
                     return;
                 }
@@ -566,7 +566,7 @@ public final class AreaLock {
                 urgentMask &= urgentMask - 1;
                 ConcurrentLinkedQueue<AreaRequest<?>> q = this.r1Queues[c];
                 AreaRequest<?> head = q.peek();
-                if (head != null && Math.max(Math.abs((long) head.chunkX - (long) ux), Math.abs((long) head.chunkZ - (long) uz)) <= 1L) {
+                if (head != null && Math.max(Math.abs((long) head.chunkX - (long) ux), Math.abs((long) head.chunkZ - (long) uz)) <= 8L) {
                     AreaRequest<?> req = q.poll();
                     if (req != null) {
                         this.activeR1Color = c;

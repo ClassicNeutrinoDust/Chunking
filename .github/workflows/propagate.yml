@@ -1,0 +1,60 @@
+name: Propagate Parent to Version Branches
+
+on:
+  push:
+    branches:
+      - Parent
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'Benchmarks/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  propagate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge Parent into active MC-* branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config merge.ours.driver true
+          git config merge.renameLimit 999999
+
+          git fetch origin --prune
+          BRANCHES=$(git for-each-ref --format='%(refname:short)' 'refs/remotes/origin/MC-*' | sed 's|^origin/||' | sort -V)
+          echo "Target branches: $BRANCHES"
+
+          for BR in $BRANCHES; do
+            echo "::group::Syncing Parent -> $BR"
+            git checkout -B "$BR" "origin/$BR"
+            if git merge --no-edit origin/Parent -m "sync shared files from Parent [skip ci]"; then
+              if [ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$BR")" ]; then
+                git push origin "$BR"
+                echo "Updated $BR cleanly."
+              else
+                echo "$BR is already up to date."
+              fi
+            else
+              echo "::warning::Conflict merging Parent into $BR — aborting direct push."
+              git merge --abort
+              SYNC_BR="sync/parent-to-${BR}"
+              git checkout -B "$SYNC_BR" "origin/$BR"
+              git push -f origin "$SYNC_BR" || true
+              gh pr create --base "$BR" --head "$SYNC_BR" \
+                --title "Sync Parent into $BR" \
+                --body "Conflict merging Parent into $BR. Please resolve locally." || true
+            fi
+            echo "::endgroup::"
+          done

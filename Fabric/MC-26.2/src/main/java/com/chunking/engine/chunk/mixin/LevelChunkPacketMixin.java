@@ -30,6 +30,32 @@ public abstract class LevelChunkPacketMixin {
             )
     )
     private void chunking$installLocalSections(CallbackInfo ci) {
+        LocalChunkTransfer.LocalSectionSnapshot snap = LocalChunkTransfer.consumeIncomingSnapshot();
+        if (snap != null) {
+            LevelChunk self = (LevelChunk) (Object) this;
+            LevelChunkSection[] dst = ((ChunkAccess) self).getSections();
+            if (dst != null && dst.length == snap.length) {
+                net.minecraft.core.Registry<net.minecraft.world.level.biome.Biome> clientBiomes = null;
+                try {
+                    clientBiomes = self.getLevel().registryAccess()
+                            .lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+                } catch (Throwable ignored) {
+                }
+                short[] c = snap.counts;
+                for (int i = 0; i < snap.length; i++) {
+                    LevelChunkSection dstSec = dst[i];
+                    if (dstSec instanceof com.chunking.engine.chunk.access.LevelChunkSectionAccess acc) {
+                        int base = i << 2;
+                        acc.chunking$installFromLocalSnapshot(
+                                snap.blockData[i], snap.biomeData[i],
+                                c[base], c[base + 1], c[base + 2], c[base + 3],
+                                clientBiomes);
+                    }
+                }
+                LocalChunkTransfer.setSkipSectionRead(true);
+            }
+            return;
+        }
         LevelChunkSection[] incoming = LocalChunkTransfer.consumeIncomingSections();
         if (incoming != null) {
             LevelChunk self = (LevelChunk) (Object) this;

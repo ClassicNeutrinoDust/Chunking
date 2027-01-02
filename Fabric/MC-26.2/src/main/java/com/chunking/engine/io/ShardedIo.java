@@ -166,7 +166,7 @@ public final class ShardedIo {
         this.folder = folder;
         this.shards = new Shard[count];
         this.shardMask = count - 1;
-        int perShardRegionCache = Math.max(32, 256 / count);
+        int perShardRegionCache = count <= 8 ? Math.max(32, 256 / count) : Math.max(8, 256 / count);
         for (int i = 0; i < count; i++) {
             RegionFileStorage storage = (i == 0) ? primaryStorage : new RegionFileStorage(info, folder, sync);
             if ((Object) storage instanceof RegionStorageAccess access) {

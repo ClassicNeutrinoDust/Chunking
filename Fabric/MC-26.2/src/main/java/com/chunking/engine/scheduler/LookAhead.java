@@ -69,9 +69,15 @@ public final class LookAhead {
         double dz = chunkZ - playerChunkZ;
         double distSq = dx * dx + dz * dz;
         double dist = Math.sqrt(distSq);
-        double cone = dist - bias * (dx * hx + dz * hz);
+        double dot = dx * hx + dz * hz;
         if (distSq <= 6.25D) {
+            double cone = dist - bias * dot;
             return Math.min(dist * 0.5D, cone);
+        }
+        double cone = dist - bias * dot;
+        // push rear chunks back during fast travel
+        if (bias >= 0.55D && dist > 5.0D && dot < -0.30D * dist) {
+            return cone + 24.0D + (dist * 0.5D);
         }
         return cone;
     }

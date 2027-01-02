@@ -3573,6 +3573,10 @@ public final class FastSurface extends SurfaceRules {
     public interface SurfaceExtensions {
         void erodedBadlands(BlockColumn column, int x, int z, int height, LevelHeightAccessor level);
 
+        default int chunking$getSurfaceDepth(int x, int z) {
+            throw new UnsupportedOperationException("chunking$getSurfaceDepth");
+        }
+
         void frozenOcean(
                 int minSurfaceLevel,
                 Biome biome,
@@ -3603,6 +3607,7 @@ public final class FastSurface extends SurfaceRules {
     private static final BlockState SNOW_BLOCK_STATE = Blocks.SNOW_BLOCK.defaultBlockState();
 
     private static final ThreadLocal<BlockState[]> COLUMN_BUFFER = new ThreadLocal<>();
+    private static final ThreadLocal<int[]> MIN_SURF_Y_TL = ThreadLocal.withInitial(() -> new int[256]);
 
     private static final MethodHandle CTX_CTOR;
 
@@ -3831,7 +3836,27 @@ public final class FastSurface extends SurfaceRules {
             COLUMN_BUFFER.set(colBuf);
         }
 
-        BlockColumn fastCol = new BlockColumn() {
+        boolean hasErodedBadlands = false;
+        boolean hasFrozenOcean = false;
+        if (possibleBiomes == null || possibleBiomes.isEmpty()) {
+            hasErodedBadlands = true;
+            hasFrozenOcean = true;
+        } else {
+            for (Holder<Biome> b : possibleBiomes) {
+                if (!hasErodedBadlands && b.is(Biomes.ERODED_BADLANDS)) {
+                    hasErodedBadlands = true;
+                }
+                if (!hasFrozenOcean && (b.is(Biomes.FROZEN_OCEAN) || b.is(Biomes.DEEP_FROZEN_OCEAN))) {
+                    hasFrozenOcean = true;
+                }
+                if (hasErodedBadlands && hasFrozenOcean) {
+                    break;
+                }
+            }
+        }
+        boolean needTopBiome = hasErodedBadlands || hasFrozenOcean;
+
+        BlockColumn fastCol = needTopBiome ? new BlockColumn() {
             @Override
             public BlockState getBlock(int y) {
                 return pc.getBlockState(colPos.setY(y));
@@ -3843,7 +3868,7 @@ public final class FastSurface extends SurfaceRules {
                     pc.setBlockState(colPos.setY(y), state, 0);
                 }
             }
-        };
+        } : null;
 
         Function<BlockPos, Holder<Biome>> fastBiomeFn = wrapFastBiomeLookup(
                 biomeManager, possibleBiomes, sections, minSecY, baseX, baseZ);
@@ -3884,32 +3909,204 @@ public final class FastSurface extends SurfaceRules {
                 && defIsFastSolid
                 && canDirectSectionWrite(flatBelowFast.uniformFillState);
 
-        for (int lx = 0; lx < 16; lx++) {
-            int wx = baseX + lx;
-            colPos.setX(wx);
-            for (int lz = 0; lz < 16; lz++) {
-                int wz = baseZ + lz;
-                colPos.setZ(wz);
+        int[] preMinSurfYs = null;
+        long bulkReplacedMask = 0L;
+        long bulkUniformMask = 0L;
+        boolean[] bulkReplacedArr = null;
+        boolean[] bulkUniformArr = null;
+        BlockState bulkFillState = null;
+
+        if (fastDirectUniformFill
+                && flatBelowFast.uniformFillState != null
+                && flatBelowFast.uniformFillState != defBlock
+                && !flatBelowFast.uniformFillState.isAir()
+                && !flatBelowFast.uniformFillState.isRandomlyTicking()
+                && flatBelowFast.uniformFillState.getFluidState().isEmpty()) {
+            bulkFillState = flatBelowFast.uniformFillState;
+            int uMinBulk = Math.max(minY, flatBelowFast.uniformFillMinY);
+            int uMaxBulk = Math.min(maxY, Math.min(flatBelowFast.uniformFillMaxY, flatBelowFast.belowPrelimMaxY - 1));
+            if (uMaxBulk >= uMinBulk + 15) {
+                int[] minSurfBuf = MIN_SURF_Y_TL.get();
+                int chunkMinSurfY = Integer.MAX_VALUE;
+                double p00 = noiseChunk.preliminarySurfaceLevel(baseX, baseZ);
+                double p10 = noiseChunk.preliminarySurfaceLevel(baseX + 16, baseZ);
+                double p01 = noiseChunk.preliminarySurfaceLevel(baseX, baseZ + 16);
+                double p11 = noiseChunk.preliminarySurfaceLevel(baseX + 16, baseZ + 16);
+                for (int lz = 0; lz < 16; lz++) {
+                    int wz = baseZ + lz;
+                    int zOff = lz << 4;
+                    double dz = (lz) / 16.0F;
+                    for (int lx = 0; lx < 16; lx++) {
+                        int wx = baseX + lx;
+                        int prelim = Mth.floor(Mth.lerp2((lx) / 16.0F, dz, p00, p10, p01, p11));
+                        int ms = prelim + extensions.chunking$getSurfaceDepth(wx, wz) - 8;
+                        minSurfBuf[zOff | lx] = ms;
+                        if (ms < chunkMinSurfY) {
+                            chunkMinSurfY = ms;
+                        }
+                    }
+                }
+                preMinSurfYs = minSurfBuf;
+                int maxBulkSecIdx = sections.length;
+                if (maxBulkSecIdx > 64) {
+                    bulkReplacedArr = new boolean[maxBulkSecIdx];
+                    bulkUniformArr = new boolean[maxBulkSecIdx];
+                }
+                for (int sIdx = 0; sIdx < maxBulkSecIdx; sIdx++) {
+                    int secMinY = (minSecY + sIdx) << 4;
+                    int secMaxY = secMinY + 15;
+                    if (secMinY < uMinBulk || secMaxY > uMaxBulk || secMaxY >= chunkMinSurfY) {
+                        continue;
+                    }
+                    LevelChunkSection sec = sections[sIdx];
+                    if (sec == null || sec.hasOnlyAir()) {
+                        continue;
+                    }
+                    LevelChunkSectionAccess secAcc = (LevelChunkSectionAccess) sec;
+                    @SuppressWarnings("unchecked")
+                    PalettedContainerAccess<BlockState> pca = (PalettedContainerAccess<BlockState>) (Object) sec.getStates();
+                    BlockState uniform = pca.chunking$getSingleUniformValue();
+                    if (uniform == defBlock) {
+                        if (secAcc.chunking$tryFillUniformSolid(bulkFillState)) {
+                            if (bulkReplacedArr != null) {
+                                bulkReplacedArr[sIdx] = true;
+                                bulkUniformArr[sIdx] = true;
+                            } else {
+                                long bit = 1L << sIdx;
+                                bulkReplacedMask |= bit;
+                                bulkUniformMask |= bit;
+                            }
+                        }
+                        continue;
+                    }
+                    if (uniform != null) {
+                        continue;
+                    }
+                    PalettedDataAccess<BlockState> dataAcc = pca.chunking$dataAccess();
+                    if (dataAcc == null || dataAcc.chunking$isCowShared()) {
+                        continue;
+                    }
+                    Palette<BlockState> pal = dataAcc.chunking$palette();
+                    if (secAcc.chunking$nonEmptyBlockCount() == 4096 && secAcc.chunking$fluidCount() == 0) {
+                        int ps = pal.getSize();
+                        if ((ps == 1 && pal.valueFor(0) == defBlock)
+                                || (ps == 2 && ((pal.valueFor(0) == AIR_STATE && pal.valueFor(1) == defBlock)
+                                || (pal.valueFor(0) == defBlock && pal.valueFor(1) == AIR_STATE)))) {
+                            if (secAcc.chunking$tryFillUniformSolid(bulkFillState)) {
+                                if (bulkReplacedArr != null) {
+                                    bulkReplacedArr[sIdx] = true;
+                                    bulkUniformArr[sIdx] = true;
+                                } else {
+                                    long bit = 1L << sIdx;
+                                    bulkReplacedMask |= bit;
+                                    bulkUniformMask |= bit;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    BitStorage bsStorage = dataAcc.chunking$storage();
+                    if (bsStorage instanceof SimpleBitStorage sbs
+                            && sbs.getBits() == 4
+                            && com.chunking.engine.base.compat.ModCompat.isDenseLocalPalette(pal)) {
+                        long[] raw = sbs.getRaw();
+                        if (raw != null && raw.length == 256) {
+                            int ps = pal.getSize();
+                            int defId = -1;
+                            int fillId = -1;
+                            for (int pi = 0; pi < ps; pi++) {
+                                BlockState v = pal.valueFor(pi);
+                                if (v == defBlock) {
+                                    defId = pi;
+                                } else if (v == bulkFillState) {
+                                    fillId = pi;
+                                }
+                            }
+                            if (defId < 0) {
+                                if (bulkReplacedArr != null) {
+                                    bulkReplacedArr[sIdx] = true;
+                                } else {
+                                    bulkReplacedMask |= (1L << sIdx);
+                                }
+                                continue;
+                            }
+                            if (fillId < 0 && ps < 16) {
+                                @SuppressWarnings("unchecked")
+                                int assigned = pal.idFor(bulkFillState, (net.minecraft.world.level.chunk.PaletteResize<BlockState>) (Object) sec.getStates());
+                                if (assigned >= 0 && assigned < 16) {
+                                    fillId = assigned;
+                                }
+                            }
+                            if (fillId >= 0 && fillId < 16) {
+                                long defPat = (long) defId * 0x1111111111111111L;
+                                long fillLong = (long) fillId;
+                                for (int wi = 0; wi < 256; wi++) {
+                                    long w = raw[wi];
+                                    long x = w ^ defPat;
+                                    long nz = (x | ((x & 0x7777777777777777L) + 0x7777777777777777L)) & 0x8888888888888888L;
+                                    long match = ~nz & 0x8888888888888888L;
+                                    if (match != 0L) {
+                                        long out = w;
+                                        do {
+                                            int shift = Long.numberOfTrailingZeros(match) - 3;
+                                            out = (out & ~(0xFL << shift)) | (fillLong << shift);
+                                            match &= match - 1L;
+                                        } while (match != 0L);
+                                        raw[wi] = out;
+                                    }
+                                }
+                                if (bulkReplacedArr != null) {
+                                    bulkReplacedArr[sIdx] = true;
+                                } else {
+                                    bulkReplacedMask |= (1L << sIdx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int lz = 0; lz < 16; lz++) {
+            int wz = baseZ + lz;
+            colPos.setZ(wz);
+            int zOff = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int wx = baseX + lx;
+                colPos.setX(wx);
 
                 int initTopY = pc.getHeight(Heightmap.Types.WORLD_SURFACE_WG, lx, lz) + 1;
-                Holder<Biome> topBiome = fastBiomeFn.apply(biomePos.set(wx, useLegacyRandom ? 0 : initTopY, wz));
+                Holder<Biome> topBiome = needTopBiome
+                        ? fastBiomeFn.apply(biomePos.set(wx, useLegacyRandom ? 0 : initTopY, wz))
+                        : null;
                 int topY = initTopY;
-                if (topBiome.is(Biomes.ERODED_BADLANDS)) {
+                if (hasErodedBadlands && topBiome != null && topBiome.is(Biomes.ERODED_BADLANDS)) {
                     extensions.erodedBadlands(fastCol, wx, wz, initTopY, pc);
                     topY = pc.getHeight(Heightmap.Types.WORLD_SURFACE_WG, lx, lz) + 1;
                 }
 
                 ctxAcc.chunking$updateXZ(wx, wz);
-                int minSurfY = flatBelowFast != null ? ctxAcc.chunking$getMinSurfaceLevel() : Integer.MIN_VALUE;
+                int minSurfY = flatBelowFast != null
+                        ? (preMinSurfYs != null ? preMinSurfYs[zOff | lx] : ctxAcc.chunking$getMinSurfaceLevel())
+                        : Integer.MIN_VALUE;
 
                 int fillTopY = Math.min(topY, maxY);
                 if (fillTopY >= minY) {
                     int maxSecIdx = (fillTopY >> 4) - minSecY;
-                    int colXZ = (lz << 4) | lx;
+                    int colXZ = zOff | lx;
                     for (int sIdx = 0; sIdx <= maxSecIdx; sIdx++) {
                         LevelChunkSection sec = sections[sIdx];
                         int secBaseIdx = sIdx << 4;
                         int maxLy = (sIdx == maxSecIdx) ? (fillTopY & 15) : 15;
+                        boolean isBulkUniform = bulkUniformArr != null
+                                ? bulkUniformArr[sIdx]
+                                : (sIdx < 64 && (bulkUniformMask & (1L << sIdx)) != 0L);
+                        if (isBulkUniform) {
+                            for (int ly = 0; ly <= maxLy; ly++) {
+                                colBuf[secBaseIdx + ly] = bulkFillState;
+                            }
+                            continue;
+                        }
                         if (sec.hasOnlyAir()) {
                             for (int ly = 0; ly <= maxLy; ly++) {
                                 colBuf[secBaseIdx + ly] = AIR_STATE;
@@ -4053,8 +4250,16 @@ public final class FastSurface extends SurfaceRules {
                                 if (fillState != defBlock) {
                                     if (fastDirectUniformFill) {
                                         for (int by = uMax; by >= uMin; by--) {
+                                            int sIdx = (by >> 4) - minSecY;
+                                            boolean isBulk = bulkReplacedArr != null
+                                                    ? bulkReplacedArr[sIdx]
+                                                    : (sIdx < 64 && (bulkReplacedMask & (1L << sIdx)) != 0L);
+                                            if (isBulk) {
+                                                by = (minSecY + sIdx) << 4;
+                                                continue;
+                                            }
                                             if (colBuf[by - minY] == defBlock) {
-                                                ((LevelChunkSectionAccess) sections[(by >> 4) - minSecY]).chunking$setBlockStateUnchecked(lx, by & 15, lz, fillState);
+                                                ((LevelChunkSectionAccess) sections[sIdx]).chunking$setBlockStateUnchecked(lx, by & 15, lz, fillState);
                                             }
                                         }
                                     } else {
@@ -4098,7 +4303,8 @@ public final class FastSurface extends SurfaceRules {
                     }
                 }
 
-                if (topBiome.is(Biomes.FROZEN_OCEAN) || topBiome.is(Biomes.DEEP_FROZEN_OCEAN)) {
+                if (hasFrozenOcean && topBiome != null
+                        && (topBiome.is(Biomes.FROZEN_OCEAN) || topBiome.is(Biomes.DEEP_FROZEN_OCEAN))) {
                     extensions.frozenOcean(ctxAcc.chunking$getMinSurfaceLevel(), topBiome.value(), fastCol, biomePos, wx, wz, initTopY);
                 }
             }

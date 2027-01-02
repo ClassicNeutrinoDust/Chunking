@@ -103,6 +103,10 @@ public final class LiveStats {
         return INSTANCE;
     }
 
+    public boolean hasFrameSink() {
+        return this.frameSink != null;
+    }
+
     public void recordClientChunkLoaded() {
         clientLoads.increment();
     }

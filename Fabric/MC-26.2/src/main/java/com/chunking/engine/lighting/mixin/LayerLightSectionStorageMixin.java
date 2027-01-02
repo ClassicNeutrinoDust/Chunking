@@ -1,7 +1,9 @@
 package com.chunking.engine.lighting.mixin;
 
+import com.chunking.engine.base.config.ModConfig;
 import com.chunking.engine.lighting.mixin.accessor.DataLayerStorageMapAccessor;
 import com.chunking.engine.lighting.mixin.accessor.SkyDataLayerStorageMapAccessor;
+import com.chunking.engine.lighting.access.DataLayerCowAccess;
 import com.chunking.engine.lighting.access.LightUpdatingAccess;
 import com.chunking.engine.lighting.access.LightVisibleLockAccess;
 import com.chunking.engine.lighting.LightMaps;
@@ -141,7 +143,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunking$initOptimisticTables(CallbackInfo ci) {
         this.chunking$visibleLock = new StampedLock();
-        this.chunking$visObjTable = new LightMaps.ObjTable(4096);
+        this.chunking$visObjTable = new LightMaps.ObjTable(ModConfig.isClientEnvironment() ? 16384 : 4096);
         this.chunking$visLowestY = Integer.MAX_VALUE;
         this.chunking$lastWrittenSecPos = Long.MAX_VALUE;
         this.chunking$lastReadSecPos = Long.MAX_VALUE;
@@ -244,12 +246,19 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
 
     @Override
     public DataLayer chunking$getOrCopyWritableLayer(long secPos) {
-        if (secPos == this.chunking$lastWrittenSecPos && this.chunking$lastWrittenLayer != null) {
+        if (secPos == this.chunking$lastWrittenSecPos && this.chunking$lastWrittenLayer != null
+                && !((Object) this.chunking$lastWrittenLayer instanceof DataLayerCowAccess cow && cow.chunking$isCowShared())) {
             return this.chunking$lastWrittenLayer;
         }
-        DataLayer dataLayer = this.changedSections.add(secPos)
-                ? this.updatingSectionData.copyDataLayer(secPos)
-                : this.updatingSectionData.getLayer(secPos);
+        DataLayer dataLayer;
+        if (this.changedSections.add(secPos)) {
+            dataLayer = this.updatingSectionData.copyDataLayer(secPos);
+        } else {
+            dataLayer = this.updatingSectionData.getLayer(secPos);
+            if ((Object) dataLayer instanceof DataLayerCowAccess cow && cow.chunking$isCowShared()) {
+                dataLayer = this.updatingSectionData.copyDataLayer(secPos);
+            }
+        }
         this.chunking$lastWrittenSecPos = secPos;
         this.chunking$lastWrittenLayer = dataLayer;
         this.chunking$lastReadSecPos = secPos;
@@ -380,16 +389,22 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
         boolean interior = lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15;
 
         DataLayer dataLayer;
-        if (secPos == this.chunking$lastWrittenSecPos && this.chunking$lastWrittenLayer != null) {
+        if (secPos == this.chunking$lastWrittenSecPos && this.chunking$lastWrittenLayer != null
+                && !((Object) this.chunking$lastWrittenLayer instanceof DataLayerCowAccess cow && cow.chunking$isCowShared())) {
             dataLayer = this.chunking$lastWrittenLayer;
             dataLayer.set(lx, ly, lz, level);
             if (interior) {
                 return;
             }
         } else {
-            dataLayer = this.changedSections.add(secPos)
-                    ? this.updatingSectionData.copyDataLayer(secPos)
-                    : this.updatingSectionData.getLayer(secPos);
+            if (this.changedSections.add(secPos)) {
+                dataLayer = this.updatingSectionData.copyDataLayer(secPos);
+            } else {
+                dataLayer = this.updatingSectionData.getLayer(secPos);
+                if ((Object) dataLayer instanceof DataLayerCowAccess cow && cow.chunking$isCowShared()) {
+                    dataLayer = this.updatingSectionData.copyDataLayer(secPos);
+                }
+            }
             this.chunking$lastWrittenSecPos = secPos;
             this.chunking$lastWrittenLayer = dataLayer;
             this.chunking$lastReadSecPos = secPos;
@@ -473,23 +488,32 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
         chunking$clearSectionCaches();
         this.hasInconsistencies = false;
         if (!this.toRemove.isEmpty()) {
+            Long2ObjectOpenHashMap<DataLayer> rawRem = this.chunking$rawQueuedSections;
             synchronized (this.queuedSections) {
                 LongIterator toRemIt = this.toRemove.iterator();
                 while (toRemIt.hasNext()) {
                     long pos = toRemIt.nextLong();
-                    DataLayer queued = this.queuedSections.remove(pos);
+                    DataLayer queued = rawRem != null ? rawRem.remove(pos) : this.queuedSections.remove(pos);
                     DataLayer existing = this.updatingSectionData.removeLayer(pos);
                     if (this.columnsToRetainQueuedDataFor.contains(SectionPos.getZeroNode(pos))) {
                         if (queued != null) {
-                            this.queuedSections.put(pos, queued);
+                            if (rawRem != null) {
+                                rawRem.put(pos, queued);
+                            } else {
+                                this.queuedSections.put(pos, queued);
+                            }
                             this.chunking$queuedPendingCheck.add(pos);
                         } else if (existing != null) {
-                            this.queuedSections.put(pos, existing);
+                            if (rawRem != null) {
+                                rawRem.put(pos, existing);
+                            } else {
+                                this.queuedSections.put(pos, existing);
+                            }
                             this.chunking$queuedPendingCheck.add(pos);
                         }
                     }
                 }
-                this.chunking$queuedSize = this.queuedSections.size();
+                this.chunking$queuedSize = rawRem != null ? rawRem.size() : this.queuedSections.size();
             }
             this.updatingSectionData.clearCache();
             LongIterator remIt2 = this.toRemove.iterator();
@@ -592,6 +616,7 @@ public abstract class LayerLightSectionStorageMixin<M extends DataLayerStorageMa
                         }
                     }
                     this.changedSections.clear();
+                    vis.clearCache();
                 }
 
                 if (isSky && hasDirtyCols) {

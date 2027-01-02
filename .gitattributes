@@ -6,3 +6,8 @@
 *.so binary
 *.dylib binary
 *.jar binary
+CHANGELOG.md merge=ours
+gradle.properties merge=ours
+Fabric/*/gradle.properties merge=ours
+Fabric/*/build.gradle merge=ours
+Fabric/*/src/main/resources/fabric.mod.json merge=ours

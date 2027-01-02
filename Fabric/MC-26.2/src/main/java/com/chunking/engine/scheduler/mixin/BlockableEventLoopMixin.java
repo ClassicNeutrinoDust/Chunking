@@ -47,6 +47,17 @@ public abstract class BlockableEventLoopMixin {
                     } catch (Throwable ignored) {
                     }
                 }
+                final long blockStartNs = System.nanoTime();
+                final BooleanSupplier baseStop = stopCondition;
+                BooleanSupplier valveStop = () -> {
+                    if (baseStop.getAsBoolean()) {
+                        return true;
+                    }
+                    TaskQueue.maybeTriggerEmergencyRelieve(blockStartNs);
+                    return false;
+                };
+                original.call(valveStop);
+                return;
             }
             original.call(stopCondition);
         } finally {

@@ -55,9 +55,12 @@ public abstract class PalettedContainerLockMixin<T> {
             method = {
                     "<init>(Lnet/minecraft/world/level/chunk/Strategy;Lnet/minecraft/world/level/chunk/Configuration;Lnet/minecraft/util/BitStorage;Lnet/minecraft/world/level/chunk/Palette;)V",
                     "<init>(Lnet/minecraft/world/level/chunk/PalettedContainer;)V",
-                    "<init>(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;)V"
+                    "<init>(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;)V",
+                    "<init>(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;I)V",
+                    "<init>(Lnet/minecraft/world/level/chunk/Strategy;I)V"
             },
-            at = @At(value = "NEW", target = "(Ljava/lang/String;)Lnet/minecraft/util/ThreadingDetector;")
+            at = @At(value = "NEW", target = "(Ljava/lang/String;)Lnet/minecraft/util/ThreadingDetector;"),
+            require = 0
     )
     private ThreadingDetector chunking$reuseNoopThreadingDetector(String name) {
         return CHUNKING$ENABLE_THREADING_DETECTOR ? new ThreadingDetector(name) : CHUNKING$SHARED_NOOP_DETECTOR;

@@ -13,6 +13,27 @@ public final class DirtySectionSelector {
         return horizSq * 16.0D + scaledDy * scaledDy;
     }
 
+    // forward camera cone gets 0.55x weight, behind camera gets 2.5x
+    public static double scoreSectionWithLook(
+            double dx, double dy, double dz,
+            double lx, double ly, double lz
+    ) {
+        double base = scoreSection(dx, dy, dz);
+        double lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq <= 16.0D * 16.0D) {
+            return base * 0.5D;
+        }
+        double invLen = 1.0D / Math.sqrt(lenSq);
+        double dot = (dx * lx + dy * ly + dz * lz) * invLen;
+        if (dot > 0.25D) {
+            return base * 0.55D;
+        }
+        if (dot < -0.20D) {
+            return base * 2.5D;
+        }
+        return base;
+    }
+
     public static <T> void siftDownMax(double[] scores, T[] items, int size, int idx) {
         double s = scores[idx];
         T item = items[idx];

@@ -16,6 +16,7 @@ import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -30,26 +31,32 @@ import java.util.List;
 public abstract class ClientboundLightUpdatePacketDataMixin {
     @Shadow
     @Final
+    @Mutable
     private BitSet skyYMask;
 
     @Shadow
     @Final
+    @Mutable
     private BitSet blockYMask;
 
     @Shadow
     @Final
+    @Mutable
     private BitSet emptySkyYMask;
 
     @Shadow
     @Final
+    @Mutable
     private BitSet emptyBlockYMask;
 
     @Shadow
     @Final
+    @Mutable
     private List<byte[]> skyUpdates;
 
     @Shadow
     @Final
+    @Mutable
     private List<byte[]> blockUpdates;
 
     @Shadow
@@ -105,6 +112,59 @@ public abstract class ClientboundLightUpdatePacketDataMixin {
                 lightEngine, LightLayer.BLOCK, blockChangedLightSectionFilter,
                 this.blockYMask, this.emptyBlockYMask, this.blockUpdates
         );
+        if (com.chunking.engine.chunk.net.LocalChunkTransfer.isBuildingLocal()
+                && !com.chunking.engine.version.McCompat.isPacketRecorderLoaded()) {
+            // Transfer ownership directly instead of cloning 4 BitSets + copying 2 ArrayLists.
+            var snap = new com.chunking.engine.chunk.net.LocalChunkTransfer.LocalLightSnapshot(
+                    this.skyYMask,
+                    this.blockYMask,
+                    this.emptySkyYMask,
+                    this.emptyBlockYMask,
+                    this.skyUpdates,
+                    this.blockUpdates
+            );
+            byte[] token = com.chunking.engine.chunk.net.LocalChunkTransfer.registerLocalLight(snap);
+            this.skyYMask = new BitSet();
+            this.blockYMask = new BitSet();
+            this.emptySkyYMask = new BitSet();
+            this.emptyBlockYMask = new BitSet();
+            List<byte[]> tokenList = new java.util.ArrayList<>(1);
+            tokenList.add(token);
+            this.skyUpdates = tokenList;
+            this.blockUpdates = new java.util.ArrayList<>(0);
+        }
+    }
+
+    @Inject(
+            method = "<init>(Lnet/minecraft/network/FriendlyByteBuf;II)V",
+            at = @At("RETURN")
+    )
+    private void chunking$unwrapLocalLightToken(
+            net.minecraft.network.FriendlyByteBuf buf,
+            int x,
+            int z,
+            CallbackInfo ci
+    ) {
+        if (this.skyUpdates != null && this.skyUpdates.size() == 1
+                && (this.blockUpdates == null || this.blockUpdates.isEmpty())
+                && this.skyYMask.isEmpty() && this.blockYMask.isEmpty()
+                && this.emptySkyYMask.isEmpty() && this.emptyBlockYMask.isEmpty()) {
+            long token = com.chunking.engine.chunk.net.LocalChunkTransfer.decodeLightToken(this.skyUpdates.get(0));
+            if (token != 0L) {
+                var snap = com.chunking.engine.chunk.net.LocalChunkTransfer.takeLocalLight(token);
+                if (snap != null) {
+                    this.skyYMask = snap.skyYMask;
+                    this.blockYMask = snap.blockYMask;
+                    this.emptySkyYMask = snap.emptySkyYMask;
+                    this.emptyBlockYMask = snap.emptyBlockYMask;
+                    this.skyUpdates = snap.skyUpdates;
+                    this.blockUpdates = snap.blockUpdates;
+                } else {
+                    // don't leave a 12-byte token in skyUpdates
+                    this.skyUpdates.clear();
+                }
+            }
+        }
     }
 
     @Unique
@@ -184,9 +244,8 @@ public abstract class ClientboundLightUpdatePacketDataMixin {
             )
     )
     private DataLayer chunking$skipDataLayerCopyWrapper(DataLayer layer, Operation<DataLayer> original) {
-        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS
-                && !MixinPlugin.isScalableLuxLoaded()
-                && !MixinPlugin.isMoonriseLoaded()) {
+        // ScalableLux SWMRNibbleArray.toVanillaNibble() already returns a freshly cloned DataLayer
+        if (ModConfig.CLIENT_FPS_OPTIMIZATIONS && !MixinPlugin.isMoonriseLoaded()) {
             return layer;
         }
         return original.call(layer);

@@ -30,6 +30,9 @@ public abstract class PalettedContainerDataMixin<T> implements PalettedDataAcces
     @Final
     private Palette<T> palette;
 
+    @Unique
+    private volatile boolean chunking$cowShared;
+
     @Override
     public BitStorage chunking$storage() {
         return this.storage;
@@ -38,6 +41,19 @@ public abstract class PalettedContainerDataMixin<T> implements PalettedDataAcces
     @Override
     public Palette<T> chunking$palette() {
         return this.palette;
+    }
+
+    @Override
+    public boolean chunking$isCowShared() {
+        return this.chunking$cowShared;
+    }
+
+    @Override
+    public void chunking$markCowShared() {
+        if (!this.chunking$cowShared) {
+            this.chunking$cowShared = true;
+            java.lang.invoke.VarHandle.releaseFence();
+        }
     }
 
     /**

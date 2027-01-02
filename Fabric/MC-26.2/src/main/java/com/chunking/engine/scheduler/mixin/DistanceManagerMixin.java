@@ -73,7 +73,7 @@ public abstract class DistanceManagerMixin {
     ) {
         int workers = Math.max(1, ModConfig.WORLDGEN_WORKERS);
         if (ModConfig.isClientEnvironment()) {
-            int paced = Math.max(6, Math.min(256, workers * 3));
+            int paced = Math.max(24, Math.min(256, workers * 8));
             return original.call(executor, dispatchExecutor, paced);
         }
         int paced = Math.max(6, Math.min(512, workers * 4));

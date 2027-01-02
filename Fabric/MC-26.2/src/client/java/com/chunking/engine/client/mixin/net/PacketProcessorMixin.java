@@ -125,6 +125,11 @@ public abstract class PacketProcessorMixin {
             }
         }
         if (this.chunking$deferredChunks != null) {
+            for (QueuedPacketAccess item : this.chunking$deferredChunks) {
+                if (item != null && item.chunking$packet() instanceof ClientboundLevelChunkWithLightPacket cp) {
+                    com.chunking.engine.chunk.net.LocalChunkTransfer.releaseLocalChunkPacket(cp);
+                }
+            }
             this.chunking$deferredChunks.clear();
         }
         if (this.chunking$deferredKeys != null) {
@@ -301,31 +306,47 @@ public abstract class PacketProcessorMixin {
 
     @Unique
     private void chunking$drainDeferredUntilKeyHandled(long targetKey) {
-        long startNs = System.nanoTime();
         ArrayDeque<QueuedPacketAccess> sidecar = this.chunking$deferredChunks;
-        while (!this.closed && sidecar != null && !sidecar.isEmpty() && chunking$isKeyDeferred(targetKey)) {
-            QueuedPacketAccess nextDeferred = sidecar.pollFirst();
-            if (nextDeferred == null) {
+        if (sidecar == null || sidecar.isEmpty() || !chunking$isKeyDeferred(targetKey)) {
+            return;
+        }
+        long startNs = System.nanoTime();
+        QueuedPacketAccess newest = null;
+        java.util.Iterator<QueuedPacketAccess> it = sidecar.iterator();
+        while (it.hasNext()) {
+            QueuedPacketAccess item = it.next();
+            if (item == null) {
                 continue;
             }
-            Packet<?> p = nextDeferred.chunking$packet();
+            Packet<?> p = item.chunking$packet();
             if (p instanceof ClientboundLevelChunkWithLightPacket cp) {
-                long key = ChunkPos.pack(cp.getX(), cp.getZ());
-                if (chunking$consumeTombstone(key)) {
-                    continue;
+                long key = ChunkPos.pack(
+                        com.chunking.engine.version.McCompat.chunkX(cp),
+                        com.chunking.engine.version.McCompat.chunkZ(cp));
+                if (key == targetKey) {
+                    it.remove();
+                    if (newest != null && newest.chunking$packet() instanceof ClientboundLevelChunkWithLightPacket prevCp) {
+                        com.chunking.engine.chunk.net.LocalChunkTransfer.releaseLocalChunkPacket(prevCp);
+                    }
+                    newest = item;
                 }
-                if (this.chunking$deferredChunkCount > 0) {
-                    this.chunking$deferredChunkCount--;
-                }
-                chunking$decrementDeferredKey(key);
-                chunking$tombstoneTrailingContKey(key);
-                nextDeferred.chunking$handle();
-                if (!chunking$isKeyDeferred(key)) {
-                    chunking$drainTrailing(key, 500_000L, CHUNKING$MAX_TRAILING_PER_FRAME);
-                }
-            } else {
-                nextDeferred.chunking$handle();
             }
+        }
+        Long2IntOpenHashMap tombs = this.chunking$tombstonedKeys;
+        if (tombs != null) {
+            tombs.remove(targetKey);
+        }
+        Long2IntOpenHashMap keys = this.chunking$deferredKeys;
+        if (keys != null) {
+            int removed = keys.remove(targetKey);
+            if (removed > 0) {
+                this.chunking$deferredChunkCount = Math.max(0, this.chunking$deferredChunkCount - removed);
+            }
+        }
+        if (newest != null) {
+            chunking$tombstoneTrailingContKey(targetKey);
+            newest.chunking$handle();
+            chunking$drainTrailing(targetKey, 500_000L, CHUNKING$MAX_TRAILING_PER_FRAME);
         }
         long elapsed = System.nanoTime() - startNs;
         if (elapsed > 0L) {
@@ -435,7 +456,9 @@ public abstract class PacketProcessorMixin {
     @Unique
     private long chunking$dependentChunkKey(Packet<?> pkt) {
         if (pkt instanceof ClientboundLightUpdatePacket lightPkt) {
-            return ChunkPos.pack(lightPkt.getX(), lightPkt.getZ());
+            return ChunkPos.pack(
+                    com.chunking.engine.version.McCompat.lightX(lightPkt),
+                    com.chunking.engine.version.McCompat.lightZ(lightPkt));
         }
         if (pkt instanceof ClientboundBlockUpdatePacket blockPkt) {
             BlockPos bp = blockPkt.getPos();
@@ -485,12 +508,48 @@ public abstract class PacketProcessorMixin {
         boolean hasPendingUnloads = this.chunking$pendingUnloads != null && !this.chunking$pendingUnloads.isEmpty();
         Object head = this.packetsToBeHandled.peek();
         if (head == null && !hasDeferred && !hasTrailingCont && !hasPendingUnloads) {
-            ClientRuntime.recordClientPacketQueueSize(0);
+            if (ClientRuntime.clientPacketQueueSize() != 0) {
+                ClientRuntime.recordClientPacketQueueSize(0);
+            }
             ci.cancel();
             return;
         }
         if (head != null && !(head instanceof QueuedPacketAccess)) {
             return;
+        }
+        // Fast path: when no chunk/unload backlog exists and head is a non-chunk packet,
+        // drain non-chunk packets directly without computing chunk-streaming budgets.
+        if (!hasDeferred && !hasTrailingCont && !hasPendingUnloads) {
+            while (!this.closed) {
+                Object peeked = this.packetsToBeHandled.peek();
+                if (peeked == null) {
+                    if (ClientRuntime.clientPacketQueueSize() != 0) {
+                        ClientRuntime.recordClientPacketQueueSize(0);
+                    }
+                    ci.cancel();
+                    return;
+                }
+                if (!(peeked instanceof QueuedPacketAccess qa)) {
+                    return;
+                }
+                Packet<?> pk = qa.chunking$packet();
+                if (pk instanceof ClientboundLevelChunkWithLightPacket
+                        || pk instanceof ClientboundForgetLevelChunkPacket
+                        || pk instanceof ClientboundChunkBatchStartPacket
+                        || pk instanceof ClientboundChunkBatchFinishedPacket) {
+                    break;
+                }
+                this.packetsToBeHandled.poll();
+                qa.chunking$handle();
+                if (mc.level != this.chunking$lastLevel) {
+                    chunking$clearSidecar(mc.level != null && this.chunking$lastLevel != null);
+                    this.chunking$lastLevel = mc.level;
+                    if (mc.level == null) {
+                        ci.cancel();
+                        return;
+                    }
+                }
+            }
         }
 
         boolean guiTransition = ClientRuntime.isInGuiTransition();
@@ -502,7 +561,7 @@ public abstract class PacketProcessorMixin {
         boolean frameHitch = gov.isInFrameHitch() || ClientRuntime.isInLocalFrameSpike();
         boolean movingFast = ClientRuntime.get().isMovingFast();
         boolean turningFast = ClientRuntime.get().isTurningFast();
-        double baseMs = Math.max(4.0D, gov.frameBaselineMs());
+        double baseMs = Math.max(2.2D, gov.frameBaselineMs());
 
         if (guiTransition || frameHitch) {
             budgetNs = 500_000L;
@@ -512,16 +571,19 @@ public abstract class PacketProcessorMixin {
             double pct = movingFast ? 150_000.0D : 115_000.0D;
             long scaledNs = (long) (baseMs * pct);
             if (turningFast || gov.level() == FrameGuard.Level.SEVERE) {
-                budgetNs = Math.max(550_000L, Math.min(2_000_000L, scaledNs));
+                budgetNs = Math.max(260_000L, Math.min(2_000_000L, scaledNs));
                 maxChunks = Math.max(2, Math.min(5, (int) Math.round(baseMs / 4.5D)));
             } else {
-                budgetNs = Math.max(700_000L, Math.min(2_600_000L, scaledNs));
+                budgetNs = Math.max(360_000L, Math.min(2_600_000L, scaledNs));
                 maxChunks = movingFast
-                        ? Math.max(3, Math.min(8, (int) Math.round(baseMs / 3.2D)))
+                        ? Math.max(2, Math.min(8, (int) Math.round(baseMs / 2.8D)))
                         : Math.max(2, Math.min(5, (int) Math.round(baseMs / 4.5D)));
             }
-            if (gov.isInitialWorldLoadWindow()) {
-                budgetNs = Math.min(budgetNs, Math.max(650_000L, (long) (baseMs * 110_000.0D)));
+            if (gov.isColdStartShieldWindow()) {
+                budgetNs = Math.min(budgetNs, 450_000L);
+                maxChunks = 2;
+            } else if (gov.isInitialWorldLoadWindow()) {
+                budgetNs = Math.min(budgetNs, Math.max(320_000L, (long) (baseMs * 115_000.0D)));
                 maxChunks = Math.min(maxChunks, 3);
             }
             minChunks = 1;
@@ -546,17 +608,19 @@ public abstract class PacketProcessorMixin {
                 && !turningFast
                 && chunkBacklog > 12) {
             double ramp = Math.min(1.0D, (chunkBacklog - 12) / 32.0D);
-            long capRamp = Math.min(2_800_000L, Math.max(1_100_000L, (long) (baseMs * 185_000.0D)));
+            long capRamp = Math.min(2_800_000L, Math.max(400_000L, (long) (baseMs * 185_000.0D)));
             budgetNs = Math.max(budgetNs, Math.round(budgetNs + ramp * (capRamp - budgetNs)));
             maxChunks = maxChunks + (int) Math.round(ramp * (movingFast ? 4.0D : 2.0D));
         }
         // remote catch-up (batch ACK runs on Netty thread)
-        if (chunkBacklog > 96) {
-            int extra = Math.min(24, (chunkBacklog - 96) / 8 + 4);
+        if (!guiTransition && !frameHitch && !gov.isInitialWorldLoadWindow() && chunkBacklog > 96) {
+            int extra = Math.min(8, (chunkBacklog - 96) / 24 + 2);
             maxChunks = Math.max(maxChunks, maxChunks + extra);
-            budgetNs = Math.max(budgetNs, 4_000_000L);
-            if (chunkBacklog > 256) {
-                minChunks = Math.max(minChunks, Math.min(32, chunkBacklog - 128));
+            long catchupBudget = Math.max(600_000L, Math.min(2_000_000L, (long) (baseMs * 250_000.0D)));
+            budgetNs = Math.max(budgetNs, catchupBudget);
+            if (chunkBacklog > 384) {
+                int minCap = baseMs < 3.0D ? 3 : 6;
+                minChunks = Math.max(minChunks, Math.min(minCap, (chunkBacklog - 384) / 64 + 2));
             }
         }
         // shared across runTick calls in one frame
@@ -571,6 +635,8 @@ public abstract class PacketProcessorMixin {
         long chunkSpentNs = 0L;
         long prevChunkEndNs = 0L;
         int trailingHandled = 0;
+        int forgetsHandled = 0;
+        long forgetSpentNs = 0L;
 
         // lane 0: finish leftover trailing packets first
         ArrayDeque<QueuedPacketAccess> trailingCont = this.chunking$trailingContinuation;
@@ -600,15 +666,30 @@ public abstract class PacketProcessorMixin {
             }
         }
 
+        // Drain pending chunk unloads BEFORE deferred chunks so Sodium frees arena slots first
+        boolean sodiumLoaded = com.chunking.engine.base.MixinPlugin.isSodiumLoaded();
+        boolean drainedUnloadsBeforeLane1 = false;
+        if (hasPendingUnloads && sodiumLoaded) {
+            long ut0 = System.nanoTime();
+            chunking$drainPendingUnloads(16, 450_000L);
+            long uElapsed = Math.max(0L, System.nanoTime() - ut0);
+            forgetSpentNs += uElapsed;
+            chunkSpentNs += uElapsed;
+            drainedUnloadsBeforeLane1 = true;
+        }
+
         // Lane 1: drain deferred chunks within budget
         ArrayDeque<QueuedPacketAccess> sidecar = this.chunking$deferredChunks;
         while (!this.closed && sidecar != null && !sidecar.isEmpty()) {
             QueuedPacketAccess nextDeferred = sidecar.peekFirst();
             Packet<?> p = nextDeferred.chunking$packet();
             if (p instanceof ClientboundLevelChunkWithLightPacket cp) {
-                long key = ChunkPos.pack(cp.getX(), cp.getZ());
+                long key = ChunkPos.pack(
+                        com.chunking.engine.version.McCompat.chunkX(cp),
+                        com.chunking.engine.version.McCompat.chunkZ(cp));
                 if (chunking$consumeTombstone(key)) {
                     sidecar.pollFirst();
+                    com.chunking.engine.chunk.net.LocalChunkTransfer.releaseLocalChunkPacket(cp);
                     continue;
                 }
                 if (chunksHandled >= minChunks && (chunksHandled >= maxChunks || chunkSpentNs >= budgetNs)) {
@@ -619,6 +700,7 @@ public abstract class PacketProcessorMixin {
                     this.chunking$deferredChunkCount--;
                 }
                 chunking$decrementDeferredKey(key);
+                chunking$cancelPendingUnload(key);
                 long t0 = prevChunkEndNs != 0L ? prevChunkEndNs : System.nanoTime();
                 chunking$tombstoneTrailingContKey(key);
                 nextDeferred.chunking$handle();
@@ -661,7 +743,10 @@ public abstract class PacketProcessorMixin {
             }
             Packet<?> pkt = acc.chunking$packet();
             if (pkt instanceof ClientboundLevelChunkWithLightPacket cp) {
-                long key = ChunkPos.pack(cp.getX(), cp.getZ());
+                long key = ChunkPos.pack(
+                        com.chunking.engine.version.McCompat.chunkX(cp),
+                        com.chunking.engine.version.McCompat.chunkZ(cp));
+                chunking$cancelPendingUnload(key);
                 boolean sidecarNonEmpty = this.chunking$deferredChunks != null && !this.chunking$deferredChunks.isEmpty();
                 if (sidecarNonEmpty || (chunksHandled >= minChunks && (chunksHandled >= maxChunks || chunkSpentNs >= budgetNs))) {
                     chunking$enqueueDeferred(acc, key, true);
@@ -694,10 +779,33 @@ public abstract class PacketProcessorMixin {
                 boolean currentlyLoaded = mc.level != null
                         && mc.level.getChunkSource().getChunk(fx, fz, false) != null;
                 if (!tombstoned || currentlyLoaded) {
-                    // run Forget now so drop order stays strict
-                    acc.chunking$handle();
+                    int forgetCap = sodiumLoaded
+                            ? 16
+                            : ((turningFast || frameHitch || guiTransition || gov.isInitialWorldLoadWindow()) ? 2 : 4);
+                    long forgetBudgetNs = sodiumLoaded ? 450_000L : 250_000L;
+                    if (forgetsHandled < forgetCap
+                            && forgetSpentNs < forgetBudgetNs
+                            && (this.chunking$pendingUnloads == null || this.chunking$pendingUnloads.isEmpty())) {
+                        long ft0 = System.nanoTime();
+                        acc.chunking$handle();
+                        long fElapsed = Math.max(0L, System.nanoTime() - ft0);
+                        forgetSpentNs += fElapsed;
+                        chunkSpentNs += fElapsed;
+                        forgetsHandled++;
+                    } else {
+                        chunking$enqueuePendingUnload(key, acc);
+                    }
                 }
             } else {
+                if (pkt instanceof ClientboundSetChunkCacheCenterPacket
+                        && this.chunking$pendingUnloads != null && !this.chunking$pendingUnloads.isEmpty()) {
+                    // Drain pending unloads BEFORE shifting viewCenter so ClientChunkCache.drop() never skips them
+                    long ut0 = System.nanoTime();
+                    chunking$drainPendingUnloads(Integer.MAX_VALUE, Long.MAX_VALUE);
+                    long uElapsed = Math.max(0L, System.nanoTime() - ut0);
+                    forgetSpentNs += uElapsed;
+                    chunkSpentNs += uElapsed;
+                }
                 if (pkt instanceof ClientboundChunksBiomesPacket biomesPkt && this.chunking$deferredChunkCount > 0) {
                     for (ClientboundChunksBiomesPacket.ChunkBiomeData entry : biomesPkt.chunkBiomeData()) {
                         long k = entry.pos().pack();
@@ -712,7 +820,12 @@ public abstract class PacketProcessorMixin {
                     if (hasCont) {
                         ArrayDeque<QueuedPacketAccess> tc = this.chunking$trailingContinuation;
                         LongArrayFIFOQueue tcKeys = this.chunking$trailingContKeyQueue;
-                        while (!this.closed && !tc.isEmpty()) {
+                        long ackStart = System.nanoTime();
+                        int ackCount = 0;
+                        while (!this.closed && !tc.isEmpty() && ackCount < 64) {
+                            if (ackCount > 0 && (System.nanoTime() - ackStart) >= 500_000L) {
+                                break;
+                            }
                             QueuedPacketAccess dep = tc.pollFirst();
                             long dk = (tcKeys != null && !tcKeys.isEmpty()) ? tcKeys.dequeueLong() : Long.MIN_VALUE;
                             if (dk != Long.MIN_VALUE) {
@@ -723,6 +836,7 @@ public abstract class PacketProcessorMixin {
                             }
                             if (dep != null) {
                                 dep.chunking$handle();
+                                ackCount++;
                             }
                         }
                     }
@@ -791,11 +905,25 @@ public abstract class PacketProcessorMixin {
             }
         }
 
-        if (turningFast || frameHitch || guiTransition || gov.isInitialWorldLoadWindow()) {
-            chunking$drainPendingUnloads(2, 150_000L);
-        } else {
-            int unloadSize = this.chunking$pendingUnloads != null ? this.chunking$pendingUnloads.size() : 0;
-            chunking$drainPendingUnloads(unloadSize > 64 ? 12 : 8, 350_000L);
+        if (!drainedUnloadsBeforeLane1 && chunkSpentNs < budgetNs) {
+            if (turningFast || frameHitch || guiTransition || gov.isInitialWorldLoadWindow()) {
+                long ut0 = System.nanoTime();
+                chunking$drainPendingUnloads(2, 150_000L);
+                chunkSpentNs += Math.max(0L, System.nanoTime() - ut0);
+            } else {
+                int unloadSize = this.chunking$pendingUnloads != null ? this.chunking$pendingUnloads.size() : 0;
+                long ut0 = System.nanoTime();
+                if (baseMs < 2.5D) {
+                    int cap = unloadSize > 128 ? 8 : (unloadSize > 48 ? 4 : 2);
+                    long uBudget = unloadSize > 128 ? 350_000L : 180_000L;
+                    chunking$drainPendingUnloads(cap, uBudget);
+                } else {
+                    int cap = unloadSize > 128 ? 16 : (unloadSize > 48 ? 8 : 4);
+                    long uBudget = unloadSize > 128 ? 600_000L : 300_000L;
+                    chunking$drainPendingUnloads(cap, uBudget);
+                }
+                chunkSpentNs += Math.max(0L, System.nanoTime() - ut0);
+            }
         }
         ClientRuntime.recordClientPacketQueueSize(this.chunking$deferredChunkCount);
         if (chunkSpentNs > 0L) {

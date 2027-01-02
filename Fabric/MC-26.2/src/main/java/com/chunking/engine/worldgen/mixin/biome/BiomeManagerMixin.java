@@ -134,13 +134,15 @@ public abstract class BiomeManagerMixin {
         if (ModConfig.SIMD_NOISE && src != null) {
             if (this.chunking$cacheableSource) {
                 ChunkAccess center = this.chunking$centerChunk;
-                if (center != null && this.chunking$centerHasBiomes
-                        && (qx & 3) < 3 && (qz & 3) < 3
-                        && (qx >> 2) == this.chunking$centerChunkX
-                        && (qz >> 2) == this.chunking$centerChunkZ) {
-                    Holder<Biome> single = chunking$tryUniformSectionBiome(center, qy);
-                    if (single != null) {
-                        return single;
+                if (center != null && this.chunking$centerHasBiomes) {
+                    if (src == center
+                            || ((qx & 3) < 3 && (qz & 3) < 3
+                                    && (qx >> 2) == this.chunking$centerChunkX
+                                    && (qz >> 2) == this.chunking$centerChunkZ)) {
+                        Holder<Biome> single = chunking$tryUniformSectionBiome(center, qy);
+                        if (single != null) {
+                            return single;
+                        }
                     }
                 }
                 QuartCache cache = (QuartCache) com.chunking.engine.scheduler.WorkerPool.getWorkerQuartCache();
@@ -335,7 +337,7 @@ public abstract class BiomeManagerMixin {
 
     @Unique
     private static final class QuartCache {
-        private static final int CACHE_SIZE = 256;
+        private static final int CACHE_SIZE = 1024;
 
         WeakReference<BiomeManager.NoiseBiomeSource> sourceRef;
         long seed;
@@ -436,7 +438,7 @@ public abstract class BiomeManagerMixin {
                 int nry,
                 int nrz
         ) {
-            int slot = (nrx & 3) | ((nrz & 3) << 2) | ((nry & 15) << 4);
+            int slot = (nrx & 7) | ((nrz & 7) << 3) | ((nry & 15) << 6);
             long key = packQuart(nrx, nry, nrz);
             Holder<Biome> cached = this.values[slot];
             if (cached != null && this.keys[slot] == key) {

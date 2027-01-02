@@ -72,7 +72,7 @@ public final class FrameGuard {
     // ZGC/Shenandoah sit near 80% old-gen normally
     static final double CONCURRENT_GC_HEAP_HEADROOM_MILD = 0.16D;
     static final double CONCURRENT_GC_HEAP_HEADROOM_SEVERE = 0.10D;
-    static final double CONCURRENT_GC_ALLOC_MULTIPLIER = 1.30D;
+    static final double CONCURRENT_GC_ALLOC_MULTIPLIER = 2.25D;
     static final boolean CONCURRENT_LOW_PAUSE_GC = detectConcurrentLowPauseGc();
     private static final int INITIAL_CALM_STREAK_TARGET = 35;
     private static final long INITIAL_LOAD_MIN_NS = 3_000_000_000L;
@@ -162,11 +162,14 @@ public final class FrameGuard {
     }
 
     private volatile long lastFrameNs;
+    private volatile long lastAnyFrameNs;
     private volatile long renderedFrameCount;
     private volatile double lastFrameDtMs = 16.7D;
     private volatile int initialWorldLoadFrames;
     private volatile boolean initialLoadPending;
+    private volatile long initialLoadStartNs;
     private volatile long initialLoadFirstFrameNs;
+    private volatile long unfocusedInitialSinceNs;
     private volatile long initialWorldLoadMinUntilNs;
     private volatile long initialWorldLoadUntilNs;
     private volatile int initialCalmStreak;
@@ -235,7 +238,15 @@ public final class FrameGuard {
     public void onFrame(long nowNs) {
         long prev = this.lastFrameNs;
         this.lastFrameNs = nowNs;
+        this.lastAnyFrameNs = nowNs;
         this.renderedFrameCount++;
+        if (this.initialLoadPending && this.initialLoadFirstFrameNs == 0L) {
+            this.initialLoadFirstFrameNs = nowNs;
+            this.unfocusedInitialSinceNs = 0L;
+            this.initialWorldLoadMinUntilNs = nowNs + INITIAL_LOAD_MIN_NS;
+            this.initialWorldLoadUntilNs = nowNs + INITIAL_LOAD_MAX_NS;
+            this.initialCalmStreak = 0;
+        }
         if (prev == 0L) {
             return;
         }
@@ -269,6 +280,7 @@ public final class FrameGuard {
         }
         if (this.initialLoadPending && this.initialLoadFirstFrameNs == 0L) {
             this.initialLoadFirstFrameNs = nowNs;
+            this.unfocusedInitialSinceNs = 0L;
             this.initialWorldLoadMinUntilNs = nowNs + INITIAL_LOAD_MIN_NS;
             this.initialWorldLoadUntilNs = nowNs + INITIAL_LOAD_MAX_NS;
             this.initialCalmStreak = 0;
@@ -293,7 +305,7 @@ public final class FrameGuard {
         double hitchThreshold = ModConfig.CLIENT_FPS_OPTIMIZATIONS
                 ? Math.max(22.0D, Math.max(this.baselineMs * 1.85D + 4.0D, this.frameEwmaMs * 1.55D))
                 : Math.max(20.0D, this.baselineMs * 1.65D + 3.0D);
-        if (this.warmupFrames >= 10 && dtMs > hitchThreshold) {
+        if (this.warmupFrames >= 2 && dtMs > hitchThreshold) {
             this.hitchCooldownFrames = 4;
             this.hitchCooldownUntilNs = nowNs + 100_000_000L;
             this.initialCalmStreak = 0;
@@ -317,7 +329,7 @@ public final class FrameGuard {
             }
             if (this.initialWorldLoadUntilNs != 0L) {
                 double calmCeiling = Math.max(12.0D, Math.min(20.0D, this.baselineMs * 1.45D));
-                if (!isInFrameHitch() && dtMs <= calmCeiling && this.clientPacketQueueSize <= 6 && this.clientLightQueueSize <= 64) {
+                if (!isInFrameHitch() && dtMs <= calmCeiling && this.clientPacketQueueSize <= 64 && this.clientLightQueueSize <= 512) {
                     if (this.initialCalmStreak < INITIAL_CALM_STREAK_TARGET) {
                         this.initialCalmStreak++;
                     }
@@ -416,7 +428,9 @@ public final class FrameGuard {
     }
 
     public void setClientRenderPipelineBusy(boolean busy) {
-        this.clientRenderPipelineBusy = busy;
+        if (this.clientRenderPipelineBusy != busy) {
+            this.clientRenderPipelineBusy = busy;
+        }
     }
 
     public boolean isClientRenderPipelineBusy() {
@@ -432,7 +446,10 @@ public final class FrameGuard {
     }
 
     public void setClientPacketQueueSize(int size) {
-        this.clientPacketQueueSize = Math.max(0, size);
+        int v = Math.max(0, size);
+        if (this.clientPacketQueueSize != v) {
+            this.clientPacketQueueSize = v;
+        }
     }
 
     public int clientPacketQueueSize() {
@@ -440,7 +457,10 @@ public final class FrameGuard {
     }
 
     public void setClientLightQueueSize(int size) {
-        this.clientLightQueueSize = Math.max(0, size);
+        int v = Math.max(0, size);
+        if (this.clientLightQueueSize != v) {
+            this.clientLightQueueSize = v;
+        }
     }
 
     public int clientLightQueueSize() {
@@ -475,7 +495,7 @@ public final class FrameGuard {
             if (isInitialWorldLoadWindow()) {
                 return 700_000L;
             }
-            long prop = Math.max(700_000L, Math.min(1_400_000L, (long) (Math.max(4.0D, this.baselineMs) * 180_000.0D)));
+            long prop = Math.max(250_000L, Math.min(1_400_000L, (long) (Math.max(1.25D, this.baselineMs) * 180_000.0D)));
             return switch (effective) {
                 case CALM -> (isInFrameHitch() || isServerTickPressured()) ? Math.min(prop, 600_000L) : prop;
                 case MILD -> Math.min(prop, 600_000L);
@@ -518,12 +538,44 @@ public final class FrameGuard {
     // smooths initial burst on world load
     public void notifyWorldLoadStart() {
         this.initialLoadPending = true;
+        this.initialLoadStartNs = System.nanoTime();
         this.initialLoadFirstFrameNs = 0L;
+        this.unfocusedInitialSinceNs = 0L;
         this.initialWorldLoadFrames = 0;
         this.initialWorldLoadMinUntilNs = 0L;
         this.initialWorldLoadUntilNs = 0L;
         this.initialCalmStreak = 0;
         this.clientElasticCap.set(Math.max(2, (Math.max(2, this.maxWorkers) + 1) / 2));
+    }
+
+    // advance initial-load shield even when unfocused so Alt-Tab never locks throttling forever
+    public void onUnfocusedFrame(long nowNs) {
+        this.lastAnyFrameNs = nowNs;
+        if (!this.initialLoadPending || this.initialLoadFirstFrameNs != 0L) {
+            return;
+        }
+        long since = this.unfocusedInitialSinceNs;
+        if (since == 0L) {
+            this.unfocusedInitialSinceNs = nowNs;
+            return;
+        }
+        if ((nowNs - since) >= 4_000_000_000L) {
+            this.initialLoadPending = false;
+        }
+    }
+
+    private boolean hasAnyRecentClientFrames(long nowNs) {
+        long last = this.lastAnyFrameNs;
+        return last != 0L && (nowNs - last) < FRAME_STALE_NS;
+    }
+
+    private boolean isInitialLoadTimedOut(long nowNs) {
+        long start = this.initialLoadStartNs;
+        if (start != 0L && (nowNs - start) > 12_000_000_000L) {
+            this.initialLoadPending = false;
+            return true;
+        }
+        return false;
     }
 
     public long renderedFrameCount() {
@@ -536,11 +588,20 @@ public final class FrameGuard {
     }
 
     public boolean isClientJoiningOrActive() {
+        long now = System.nanoTime();
         return hasActiveClientFrames()
-                || (ModConfig.isClientEnvironment() && this.initialLoadPending && TickBudget.hasOnlinePlayers());
+                || hasAnyRecentClientFrames(now)
+                || (ModConfig.isClientEnvironment()
+                && this.initialLoadPending
+                && !isInitialLoadTimedOut(now)
+                && TickBudget.hasOnlinePlayers());
     }
 
     public boolean isInitialWorldLoadWindow() {
+        long now = System.nanoTime();
+        if (this.initialLoadPending && isInitialLoadTimedOut(now)) {
+            return false;
+        }
         if (ModConfig.isClientEnvironment()
                 && this.initialLoadPending
                 && this.initialLoadFirstFrameNs == 0L
@@ -550,7 +611,6 @@ public final class FrameGuard {
         if (!hasActiveClientFrames()) {
             return false;
         }
-        long now = System.nanoTime();
         long minUntil = this.initialWorldLoadMinUntilNs;
         if (minUntil != 0L && now < minUntil) {
             return true;
@@ -563,6 +623,18 @@ public final class FrameGuard {
             this.initialLoadPending = false;
         }
         return false;
+    }
+
+    public boolean isColdStartShieldWindow() {
+        long now = System.nanoTime();
+        if (this.initialLoadPending && isInitialLoadTimedOut(now)) {
+            return false;
+        }
+        if (ModConfig.isClientEnvironment() && this.initialLoadPending && this.initialLoadFirstFrameNs == 0L) {
+            return true;
+        }
+        long first = this.initialLoadFirstFrameNs;
+        return first != 0L && hasActiveClientFrames() && (now - first) < 1_000_000_000L;
     }
 
     public boolean isInFrameHitch() {
@@ -625,7 +697,17 @@ public final class FrameGuard {
                 }
                 if (isInitialWorldLoadWindow()) {
                     if (!hasActiveClientFrames()) {
-                        return w;
+                        return Math.max(2, (w + 1) / 2);
+                    }
+                    long firstFrame = this.initialLoadFirstFrameNs;
+                    if (firstFrame != 0L) {
+                        long elapsedNs = System.nanoTime() - firstFrame;
+                        if (elapsedNs < 1_500_000_000L) {
+                            return Math.max(2, Math.min(elastic, Math.max(3, (w + 1) / 2)));
+                        }
+                        if (elapsedNs < 3_000_000_000L) {
+                            return Math.max(2, Math.min(elastic, Math.max(3, (w + 1) / 2)));
+                        }
                     }
                     int initMax = this.calmIntervals >= 3 ? Math.max(3, (w * 2) / 3) : Math.max(2, (w + 1) / 2);
                     return Math.max(2, Math.min(elastic, initMax));
@@ -757,8 +839,21 @@ public final class FrameGuard {
     }
 
     public boolean isAllocationSevere() {
-        return (hasActiveClientFrames() || TickBudget.hasOnlinePlayers())
-                && this.allocEwmaMbPerSec > effectiveAllocSevereMbPerSec();
+        if (!(hasActiveClientFrames() || TickBudget.hasOnlinePlayers())
+                || this.allocEwmaMbPerSec <= effectiveAllocSevereMbPerSec()) {
+            return false;
+        }
+        if (CONCURRENT_LOW_PAUSE_GC && hasActiveClientFrames()) {
+            return this.heapFreeHeadroom < 0.08D
+                    || this.lastGcFraction > 0.06D
+                    || isFramePressured()
+                    || isServerTickPressured();
+        }
+        return true;
+    }
+
+    public static boolean isConcurrentLowPauseGc() {
+        return CONCURRENT_LOW_PAUSE_GC;
     }
 
     public double heapFreeHeadroom() {
@@ -770,15 +865,25 @@ public final class FrameGuard {
     }
 
     public boolean isHeapHeadroomPressured() {
-        return hasActiveClientFrames()
-                && (this.heapFreeHeadroom < 0.08D
-                || (this.heapFreeHeadroom < effectiveHeapHeadroomMild() && this.lastGcFraction > 0.03D));
+        if (!hasActiveClientFrames()) {
+            return false;
+        }
+        if (CONCURRENT_LOW_PAUSE_GC) {
+            return this.heapFreeHeadroom < 0.10D;
+        }
+        return this.heapFreeHeadroom < 0.08D
+                || (this.heapFreeHeadroom < effectiveHeapHeadroomMild() && this.lastGcFraction > 0.03D);
     }
 
     public boolean isHeapHeadroomSevere() {
-        return hasActiveClientFrames()
-                && (this.heapFreeHeadroom < 0.05D
-                || (this.heapFreeHeadroom < effectiveHeapHeadroomSevere() && this.lastGcFraction > 0.08D));
+        if (!hasActiveClientFrames()) {
+            return false;
+        }
+        if (CONCURRENT_LOW_PAUSE_GC) {
+            return this.heapFreeHeadroom < 0.06D;
+        }
+        return this.heapFreeHeadroom < 0.05D
+                || (this.heapFreeHeadroom < effectiveHeapHeadroomSevere() && this.lastGcFraction > 0.08D);
     }
 
     public void addWorkerAllocatedBytes(long bytes) {
@@ -871,6 +976,7 @@ public final class FrameGuard {
         this.baselineMs = 16.7D;
         this.spikeRate = 0.0D;
         this.lastFrameNs = 0L;
+        this.lastAnyFrameNs = 0L;
         this.renderedFrameCount = 0L;
         this.lastFrameDtMs = 16.7D;
         this.windowAccumMs = 0.0D;
@@ -883,6 +989,7 @@ public final class FrameGuard {
         this.initialWorldLoadFrames = 0;
         this.initialLoadPending = false;
         this.initialLoadFirstFrameNs = 0L;
+        this.unfocusedInitialSinceNs = 0L;
         this.initialWorldLoadMinUntilNs = 0L;
         this.initialWorldLoadUntilNs = 0L;
         this.initialCalmStreak = 0;
@@ -936,6 +1043,7 @@ public final class FrameGuard {
             this.executor = null;
             resetSessionLocked();
             this.lastFrameNs = 0L;
+        this.lastAnyFrameNs = 0L;
             this.renderedFrameCount = 0L;
         }
         if (exec != null) {
@@ -1007,12 +1115,25 @@ public final class FrameGuard {
 
         long nowNs = System.nanoTime();
         boolean liveGameplay = framesValid || TickBudget.hasOnlinePlayers();
+        boolean idleCalm = this.effective == Level.CALM
+                && TaskQueue.inFlightCount() == 0
+                && ChunkEngine.get().featureLock().activeDispatchedCount() == 0
+                && !isServerTickPressured();
         if (ModConfig.isClientEnvironment() || liveGameplay) {
-            double gcFrac = sampleGcFraction(nowNs);
-            if (gcFrac > GC_SEVERE) {
-                level = Level.SEVERE;
-            } else if (gcFrac > GC_MILD) {
-                level = max(level, Level.MILD);
+            if (!idleCalm || this.lastGcWallNs == 0L || (nowNs - this.lastGcWallNs) >= 1_000_000_000L) {
+                double gcFrac = sampleGcFraction(nowNs);
+                if (gcFrac > GC_SEVERE) {
+                    level = Level.SEVERE;
+                } else if (gcFrac > GC_MILD) {
+                    level = max(level, Level.MILD);
+                }
+            } else {
+                double cachedGcFrac = this.lastGcFraction;
+                if (cachedGcFrac > GC_SEVERE) {
+                    level = Level.SEVERE;
+                } else if (cachedGcFrac > GC_MILD) {
+                    level = max(level, Level.MILD);
+                }
             }
         } else {
             synchronized (this.controlLock) {
@@ -1033,16 +1154,22 @@ public final class FrameGuard {
             this.lastAllocThreadIds = null;
             this.lastAllocTotalBytes = -1L;
             this.lastAllocWallNs = 0L;
-            sampleClientHeapHeadroom();
-            sampleClientWorkerAllocAdder(nowNs);
+            if (!idleCalm || this.lastClientAllocWallNs == 0L || (nowNs - this.lastClientAllocWallNs) >= 1_000_000_000L) {
+                sampleClientHeapHeadroom();
+                sampleClientWorkerAllocAdder(nowNs);
+            }
             // ignore high old-gen unless GC pauses rise
-            boolean heapSevere = this.heapFreeHeadroom < 0.05D
-                    || (this.heapFreeHeadroom < effectiveHeapHeadroomSevere() && this.lastGcFraction > 0.08D);
-            boolean heapMild = this.heapFreeHeadroom < 0.08D
-                    || (this.heapFreeHeadroom < effectiveHeapHeadroomMild() && this.lastGcFraction > 0.03D);
-            if (heapSevere || this.allocEwmaMbPerSec > effectiveAllocSevereMbPerSec()) {
+            boolean heapSevere = CONCURRENT_LOW_PAUSE_GC
+                    ? (this.heapFreeHeadroom < 0.06D)
+                    : (this.heapFreeHeadroom < 0.05D
+                    || (this.heapFreeHeadroom < effectiveHeapHeadroomSevere() && this.lastGcFraction > 0.08D));
+            boolean heapMild = CONCURRENT_LOW_PAUSE_GC
+                    ? (this.heapFreeHeadroom < 0.10D)
+                    : (this.heapFreeHeadroom < 0.08D
+                    || (this.heapFreeHeadroom < effectiveHeapHeadroomMild() && this.lastGcFraction > 0.03D));
+            if (heapSevere || isAllocationSevere()) {
                 level = Level.SEVERE;
-            } else if (heapMild || this.allocEwmaMbPerSec > effectiveAllocMildMbPerSec()) {
+            } else if (heapMild || isAllocationPressured()) {
                 level = max(level, Level.MILD);
             }
         } else {
@@ -1100,7 +1227,16 @@ public final class FrameGuard {
             return;
         }
         long usedBytes = -1L;
-        if (OLD_GEN_POOL != null) {
+        if (CONCURRENT_LOW_PAUSE_GC) {
+            // JDK 25 Generational ZGC: read total Young + Old live heap, not Old Gen alone
+            try {
+                MemoryUsage usage = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+                if (usage != null && usage.getUsed() >= 0L) {
+                    usedBytes = usage.getUsed();
+                }
+            } catch (Throwable ignored) {
+            }
+        } else if (OLD_GEN_POOL != null) {
             try {
                 MemoryUsage usage = OLD_GEN_POOL.getUsage();
                 if (usage != null && usage.getUsed() >= 0L) {
@@ -1233,12 +1369,8 @@ public final class FrameGuard {
                 int maxCap = w + Math.max(3, w / 2);
                 int rawCap = this.clientElasticCap.get();
                 int curCap = rawCap > 0 ? rawCap : maxCap;
-                double heapMild = effectiveHeapHeadroomMild();
-                double heapSevere = effectiveHeapHeadroomSevere();
-                boolean gcHeapSevere = this.heapFreeHeadroom < 0.05D
-                        || (this.heapFreeHeadroom < heapSevere && this.lastGcFraction > 0.08D);
-                boolean gcHeapMild = this.heapFreeHeadroom < 0.08D
-                        || (this.heapFreeHeadroom < heapMild && this.lastGcFraction > 0.03D);
+                boolean gcHeapSevere = isHeapHeadroomSevere();
+                boolean gcHeapMild = isHeapHeadroomPressured();
                 if (isInitialWorldLoadWindow()) {
                     int initMax = Math.max(3, (w * 2) / 3);
                     if (level == Level.SEVERE || gcHeapSevere) {
@@ -1252,8 +1384,8 @@ public final class FrameGuard {
                 } else if (level == Level.MILD || gcHeapMild || this.clientRenderPipelineBusy) {
                     int mildCap = Math.max(2, (w * 3) / 4);
                     curCap = Math.max(Math.min(curCap, mildCap), Math.max(1, w / 3));
-                } else if (calmIntervals >= 3) {
-                    curCap = Math.min(maxCap, curCap + Math.max(1, w / 4));
+                } else if (calmIntervals >= 2) {
+                    curCap = Math.min(maxCap, curCap + Math.max(1, w / 3));
                 }
                 int publishedCap = curCap;
                 while (true) {

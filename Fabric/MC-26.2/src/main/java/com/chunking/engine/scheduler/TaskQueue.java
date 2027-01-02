@@ -259,8 +259,49 @@ public final class TaskQueue {
     private static int urgentStackTop = 0;
     private static final AtomicInteger URGENT_DEPTH = new PaddedAtomicInteger();
     private static final AtomicInteger MANAGED_BLOCK_WAITERS = new PaddedAtomicInteger();
-    private static final AtomicLong PENDING_URGENT_PACKED = new PaddedAtomicLong(NO_URGENT_CHUNK);
+    private static final ThreadLocal<long[]> SYNC_CANDIDATE_STACK = ThreadLocal.withInitial(() -> new long[16]);
+    private static final ThreadLocal<int[]> SYNC_CANDIDATE_TOP = ThreadLocal.withInitial(() -> new int[1]);
     private static volatile long urgentChunkPacked = NO_URGENT_CHUNK;
+    private static final java.util.concurrent.CopyOnWriteArrayList<java.lang.ref.WeakReference<com.chunking.engine.scheduler.access.EmergencyUnloadAccess>> EMERGENCY_CHUNK_MAPS =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static volatile long lastEmergencyRelieveNs;
+
+    public static void registerEmergencyChunkMap(Object chunkMap) {
+        if (chunkMap instanceof com.chunking.engine.scheduler.access.EmergencyUnloadAccess acc) {
+            for (var ref : EMERGENCY_CHUNK_MAPS) {
+                var existing = ref.get();
+                if (existing == acc) {
+                    return;
+                }
+            }
+            EMERGENCY_CHUNK_MAPS.removeIf(ref -> ref.get() == null);
+            EMERGENCY_CHUNK_MAPS.add(new java.lang.ref.WeakReference<>(acc));
+        }
+    }
+
+    public static void maybeTriggerEmergencyRelieve(long blockStartNs) {
+        long now = System.nanoTime();
+        if ((now - blockStartNs) < 150_000_000L) {
+            return;
+        }
+        if ((now - lastEmergencyRelieveNs) < 250_000_000L) {
+            return;
+        }
+        lastEmergencyRelieveNs = now;
+        long urgent = urgentChunkPacked();
+        boolean prune = false;
+        for (var ref : EMERGENCY_CHUNK_MAPS) {
+            var acc = ref.get();
+            if (acc == null) {
+                prune = true;
+            } else {
+                acc.chunking$emergencyRelieveMemory(urgent);
+            }
+        }
+        if (prune) {
+            EMERGENCY_CHUNK_MAPS.removeIf(ref -> ref.get() == null);
+        }
+    }
 
     private static final ThreadLocal<int[]> RELEASE_REMOVED_COUNT = ThreadLocal.withInitial(() -> new int[2]);
 
@@ -316,15 +357,51 @@ public final class TaskQueue {
     }
 
     public static void recordSyncChunkCandidate(int cx, int cz) {
-        PENDING_URGENT_PACKED.set(ChunkPos.pack(cx, cz));
+        long[] stack = SYNC_CANDIDATE_STACK.get();
+        int[] topBox = SYNC_CANDIDATE_TOP.get();
+        int top = topBox[0];
+        if (top < stack.length) {
+            stack[top] = ChunkPos.pack(cx, cz);
+        }
+        topBox[0] = top + 1;
+    }
+
+    public static void updateTopSyncChunkCandidate(int cx, int cz) {
+        int[] topBox = SYNC_CANDIDATE_TOP.get();
+        int top = topBox[0];
+        if (top > 0) {
+            long[] stack = SYNC_CANDIDATE_STACK.get();
+            int idx = Math.min(top - 1, stack.length - 1);
+            stack[idx] = ChunkPos.pack(cx, cz);
+        } else {
+            recordSyncChunkCandidate(cx, cz);
+        }
     }
 
     public static void clearPendingSyncChunkCandidate() {
-        PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
+        int[] topBox = SYNC_CANDIDATE_TOP.get();
+        if (topBox[0] > 0) {
+            topBox[0]--;
+        }
+    }
+
+    public static void resetPendingSyncChunkCandidates() {
+        SYNC_CANDIDATE_TOP.get()[0] = 0;
+    }
+
+    private static long peekPendingSyncChunkCandidate() {
+        int[] topBox = SYNC_CANDIDATE_TOP.get();
+        int top = topBox[0];
+        if (top <= 0) {
+            return NO_URGENT_CHUNK;
+        }
+        long[] stack = SYNC_CANDIDATE_STACK.get();
+        int idx = Math.min(top - 1, stack.length - 1);
+        return stack[idx];
     }
 
     public static boolean enterUrgentManagedBlock() {
-        long packed = PENDING_URGENT_PACKED.getAndSet(NO_URGENT_CHUNK);
+        long packed = peekPendingSyncChunkCandidate();
         if (packed == NO_URGENT_CHUNK) {
             return false;
         }
@@ -384,7 +461,6 @@ public final class TaskQueue {
             if (urgentStackTop <= 0) {
                 urgentStackTop = 0;
                 URGENT_DEPTH.set(0);
-                PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
                 urgentChunkPacked = NO_URGENT_CHUNK;
             } else {
                 int idx = Math.min(urgentStackTop - 1, URGENT_STACK.length - 1);
@@ -413,10 +489,10 @@ public final class TaskQueue {
             urgentStackTop = 0;
             URGENT_DEPTH.set(0);
             MANAGED_BLOCK_WAITERS.set(0);
-            PENDING_URGENT_PACKED.set(NO_URGENT_CHUNK);
             urgentChunkPacked = NO_URGENT_CHUNK;
             urgentRebalancePending = false;
         }
+        SYNC_CANDIDATE_TOP.get()[0] = 0;
     }
 
     public static void captureStageFuture(CompletableFuture<?> future) {

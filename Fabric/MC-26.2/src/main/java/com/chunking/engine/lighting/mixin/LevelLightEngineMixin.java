@@ -43,12 +43,17 @@ public abstract class LevelLightEngineMixin {
         synchronized (LevelLightEngineMixin.class) {
             exec = CHUNKING$BLOCK_LIGHT_EXEC;
             if (exec == null) {
+                int cpus = Runtime.getRuntime().availableProcessors();
+                int threads = Math.max(2, Math.min(16, cpus >= 8 ? cpus / 4 : (cpus >= 6 ? 3 : 2)));
+                int prio = ModConfig.isClientEnvironment()
+                        ? Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)
+                        : Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1);
                 exec = Executors.newFixedThreadPool(
-                        Runtime.getRuntime().availableProcessors() >= 6 ? 3 : 2,
+                        threads,
                         r -> {
                             Thread t = new Thread(r, "Chunking-BlockLight-" + CHUNKING$BLOCK_LIGHT_THREAD_IDS.getAndIncrement());
                             t.setDaemon(true);
-                            t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+                            t.setPriority(prio);
                             return t;
                         }
                 );
